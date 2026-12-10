@@ -129,8 +129,10 @@ public struct VideoStreamInfo: Equatable, Sendable {
     public let codecLongName: String?
     public let codecTag: String?
     public let profile: String?
+    public let level: Int?
     public let width: Int
     public let height: Int
+    public let sampleAspectRatio: String?
     public let pixelFormat: String?
     public let bitDepth: Int?
     public let rFrameRate: Rational?
@@ -153,8 +155,10 @@ public struct VideoStreamInfo: Equatable, Sendable {
         codecLongName: String? = nil,
         codecTag: String? = nil,
         profile: String? = nil,
+        level: Int? = nil,
         width: Int,
         height: Int,
+        sampleAspectRatio: String? = nil,
         pixelFormat: String? = nil,
         bitDepth: Int? = nil,
         rFrameRate: Rational? = nil,
@@ -176,8 +180,10 @@ public struct VideoStreamInfo: Equatable, Sendable {
         self.codecLongName = codecLongName
         self.codecTag = codecTag
         self.profile = profile
+        self.level = level
         self.width = width
         self.height = height
+        self.sampleAspectRatio = sampleAspectRatio
         self.pixelFormat = pixelFormat
         self.bitDepth = bitDepth
         self.rFrameRate = rFrameRate

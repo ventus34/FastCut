@@ -145,6 +145,7 @@ private final class FFmpegProgressParser: @unchecked Sendable {
 public final class StreamCopyExporter: Sendable {
     private let runner: ProcessRunner
     private let probe: MediaProbe
+    private let verifier: ExportVerifier
     private let ffmpegURL: URL?
 
     public init(
@@ -154,7 +155,9 @@ public final class StreamCopyExporter: Sendable {
         ffprobeURL: URL? = nil
     ) {
         self.runner = runner
-        self.probe = probe ?? MediaProbe(runner: runner, ffprobeURL: ffprobeURL)
+        let resolvedProbe = probe ?? MediaProbe(runner: runner, ffprobeURL: ffprobeURL)
+        self.probe = resolvedProbe
+        self.verifier = ExportVerifier(probe: resolvedProbe)
         self.ffmpegURL = ffmpegURL
     }
 
@@ -303,6 +306,7 @@ public final class StreamCopyExporter: Sendable {
     public func export(
         plan: ExportPlan,
         sourceRange: CMTimeRange,
+        sourceMediaInfo: MediaInfo? = nil,
         onProgress: @escaping @Sendable (ExportProgress) -> Void
     ) async throws -> ExportResult {
         guard plan.canExport else {
@@ -341,6 +345,7 @@ public final class StreamCopyExporter: Sendable {
             return try await exportSeparateSegments(
                 plan: plan,
                 sourceRange: sourceRange,
+                sourceMediaInfo: sourceMediaInfo,
                 ffmpeg: ffmpeg,
                 tempDir: tempDir,
                 ext: ext,
@@ -501,11 +506,23 @@ public final class StreamCopyExporter: Sendable {
             totalSegments: plan.plannedSegments.count
         ))
 
-        let (verified, fileSize) = try await verifyFile(
-            at: tempFinalURL,
-            expectVideo: plan.operation != .extractAudio,
-            expectedAudioCount: plan.streamDecisions.filter { $0.included && $0.codecType == "audio" }.count
-        )
+        let verified: MediaInfo
+        let fileSize: Int64
+        if let sourceMediaInfo {
+            let report = try await verifier.verifyExport(
+                tempURL: tempFinalURL,
+                source: sourceMediaInfo,
+                plan: plan
+            )
+            verified = report.verifiedMediaInfo
+            fileSize = report.fileSize
+        } else {
+            (verified, fileSize) = try await verifyFile(
+                at: tempFinalURL,
+                expectVideo: plan.operation != .extractAudio,
+                expectedAudioCount: plan.streamDecisions.filter { $0.included && $0.codecType == "audio" }.count
+            )
+        }
 
         try publishAtomically(from: tempFinalURL, to: plan.outputURL)
 
@@ -541,6 +558,7 @@ public final class StreamCopyExporter: Sendable {
     private func exportSeparateSegments(
         plan: ExportPlan,
         sourceRange: CMTimeRange,
+        sourceMediaInfo: MediaInfo?,
         ffmpeg: URL,
         tempDir: URL,
         ext: String,
@@ -593,11 +611,24 @@ public final class StreamCopyExporter: Sendable {
                 }
             }
 
-            let (verified, size) = try await verifyFile(
-                at: tempOut,
-                expectVideo: true,
-                expectedAudioCount: expectedAudioCount
-            )
+            let verified: MediaInfo
+            let size: Int64
+            if let sourceMediaInfo {
+                let report = try await verifier.verifyExport(
+                    tempURL: tempOut,
+                    source: sourceMediaInfo,
+                    plan: plan,
+                    expectedDurationOverride: segment.actualRange.duration
+                )
+                verified = report.verifiedMediaInfo
+                size = report.fileSize
+            } else {
+                (verified, size) = try await verifyFile(
+                    at: tempOut,
+                    expectVideo: true,
+                    expectedAudioCount: expectedAudioCount
+                )
+            }
             if firstVerified == nil {
                 firstVerified = verified
             }

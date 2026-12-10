@@ -1,4 +1,5 @@
 import CoreMedia
+import Foundation
 import Testing
 @testable import FastCut
 
@@ -70,5 +71,60 @@ struct KeyframeIndexTests {
         #expect(index.isEmpty)
         #expect(index.previous(before: CMTime(value: 1, timescale: 1)) == nil)
         #expect(index.next(after: .zero) == nil)
+    }
+
+    @Test
+    func detectsOpenGOPLeadingFramesVsClosedGOP() {
+        // Closed GOP at 0, Open GOP CRA at 3000 followed by leading RASL frame with pts 2000 < 3000
+        let csv = """
+        0,0,K__
+        1000,1000,___
+        3000,2000,K__
+        2000,2500,___
+        4000,3000,___
+        """
+        let index = KeyframeIndex.parseCSV(csv, timeBase: Rational(numerator: 1, denominator: 1000))
+        #expect(index.points.count == 2)
+        #expect(index.points[0].safety == .verifiedClosedGOP)
+        #expect(index.points[1].safety == .openGOPWithLeadingFrames)
+        #expect(index.hasOpenGOP)
+    }
+
+    @Test
+    func streamingParserRetainsOnlyKeyframesAcrossLargePacketStreams() {
+        let parser = KeyframeStreamParser(timeBase: Rational(numerator: 1, denominator: 1000))
+        // Simulate 50,000 packets (~100 GOPs of 500 frames)
+        for frame in 0..<50_000 {
+            let pts = frame * 16
+            let flags = (frame % 500 == 0) ? "K__" : "___"
+            parser.consumeLine("\(pts),\(pts),\(flags)")
+        }
+        let index = parser.finish()
+        #expect(index.points.count == 100)
+        #expect(!index.hasOpenGOP)
+    }
+
+    @Test
+    func processRunnerStreamsLinesWithoutCapturingStdoutWhenDisabled() async throws {
+        let runner = ProcessRunner()
+        final class LineBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var lines: [String] = []
+            func append(_ line: String) {
+                lock.lock()
+                lines.append(line)
+                lock.unlock()
+            }
+        }
+        let box = LineBox()
+        let output = try await runner.run(
+            executableURL: URL(fileURLWithPath: "/usr/bin/printf"),
+            arguments: ["line1\\nline2\\nline3\\n"],
+            captureStdout: false
+        ) { line in
+            box.append(line)
+        }
+        #expect(output.stdout.isEmpty)
+        #expect(box.lines == ["line1", "line2", "line3"])
     }
 }

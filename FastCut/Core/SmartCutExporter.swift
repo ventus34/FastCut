@@ -4,6 +4,7 @@ import Foundation
 public final class SmartCutExporter: Sendable {
     private let runner: ProcessRunner
     private let probe: MediaProbe
+    private let verifier: ExportVerifier
     private let ffmpegURL: URL?
 
     public init(
@@ -13,7 +14,9 @@ public final class SmartCutExporter: Sendable {
         ffprobeURL: URL? = nil
     ) {
         self.runner = runner
-        self.probe = probe ?? MediaProbe(runner: runner, ffprobeURL: ffprobeURL)
+        let resolvedProbe = probe ?? MediaProbe(runner: runner, ffprobeURL: ffprobeURL)
+        self.probe = resolvedProbe
+        self.verifier = ExportVerifier(probe: resolvedProbe)
         self.ffmpegURL = ffmpegURL
     }
 
@@ -88,10 +91,14 @@ public final class SmartCutExporter: Sendable {
                     containerExtension: ext
                 )
 
-                let verified = try await probe.probe(url: outTemp)
-                let size = ((try? fm.attributesOfItem(atPath: outTemp.path))?[.size] as? NSNumber)?.int64Value ?? 0
-                if firstVerified == nil { firstVerified = verified }
-                totalSize += size
+                let report = try await verifier.verifyExport(
+                    tempURL: outTemp,
+                    source: mediaInfo,
+                    plan: plan,
+                    expectedDurationOverride: seg.actualRange.duration
+                )
+                if firstVerified == nil { firstVerified = report.verifiedMediaInfo }
+                totalSize += report.fileSize
                 tempOutputs.append(outTemp)
             }
 
@@ -216,16 +223,13 @@ public final class SmartCutExporter: Sendable {
             totalSegments: totalSegs
         ))
 
-        let attributes = try fm.attributesOfItem(atPath: tempFinalURL.path)
-        let fileSize = (attributes[.size] as? NSNumber)?.int64Value ?? 0
-        guard fileSize > 0 else {
-            throw StreamCopyExportError.verificationFailed("Generated Smart Cut file is empty.")
-        }
-
-        let verified = try await probe.probe(url: tempFinalURL)
-        guard verified.primaryVideo != nil else {
-            throw StreamCopyExportError.verificationFailed("Smart Cut output contains no video stream.")
-        }
+        let report = try await verifier.verifyExport(
+            tempURL: tempFinalURL,
+            source: mediaInfo,
+            plan: plan
+        )
+        let verified = report.verifiedMediaInfo
+        let fileSize = report.fileSize
 
         try publishAtomically(from: tempFinalURL, to: plan.outputURL)
 
@@ -262,18 +266,25 @@ public final class SmartCutExporter: Sendable {
             return [Piece(range: segment.requestedRange, reencode: false)]
         }
 
-        let startOnKF = start.isApproximatelyEqual(to: sourceRange.start)
-            || (keyframeIndex.nearestAtOrBefore(start)?.pts.isApproximatelyEqual(to: start) ?? false)
+        let startOnClosedKF: Bool
+        if start.isApproximatelyEqual(to: sourceRange.start) {
+            startOnClosedKF = true
+        } else if let ap = keyframeIndex.accessPoint(near: start) {
+            startOnClosedKF = ap.isClosedGOP
+        } else {
+            startOnClosedKF = false
+        }
+
         let endOnKF = end.isApproximatelyEqual(to: sourceRange.end)
             || (keyframeIndex.nearestAtOrAfter(end)?.pts.isApproximatelyEqual(to: end) ?? false)
 
-        if startOnKF && endOnKF {
+        if startOnClosedKF && endOnKF {
             return [Piece(range: segment.requestedRange, reencode: false)]
         }
 
         var pieces: [Piece] = []
         let copyStart: CMTime
-        if startOnKF {
+        if startOnClosedKF {
             copyStart = start
         } else if let nextKF = keyframeIndex.next(after: start), CMTimeCompare(nextKF.pts, end) < 0 {
             copyStart = nextKF.pts
@@ -390,13 +401,18 @@ public final class SmartCutExporter: Sendable {
                 "-c:v", "libx265",
                 "-crf", "20",
                 "-preset", "fast",
-                "-tag:v", "hvc1"
+                "-tag:v", "hvc1",
+                "-x265-params", "open-gop=0"
             ])
+            if let profile = video.profile?.lowercased(), profile.contains("main") {
+                args.append(contentsOf: ["-profile:v", "main"])
+            }
         } else {
             args.append(contentsOf: [
                 "-c:v", "libx264",
                 "-crf", "18",
-                "-preset", "fast"
+                "-preset", "fast",
+                "-x264-params", "open-gop=0"
             ])
             if let profile = video.profile?.lowercased() {
                 if profile.contains("high") {
@@ -409,10 +425,37 @@ public final class SmartCutExporter: Sendable {
             }
         }
 
+        if let level = video.level, level > 0 {
+            let formattedLevel = String(format: "%d.%d", level / 10, level % 10)
+            args.append(contentsOf: ["-level:v", formattedLevel])
+        }
+
+        if !video.hasBFrames {
+            args.append(contentsOf: ["-bf", "0"])
+        }
+
         if let pixFmt = video.pixelFormat, !pixFmt.isEmpty {
             args.append(contentsOf: ["-pix_fmt", pixFmt])
         } else {
             args.append(contentsOf: ["-pix_fmt", "yuv420p"])
+        }
+
+        if let sar = video.sampleAspectRatio,
+           !sar.isEmpty, sar != "1:1", sar != "0:1", sar != "N/A" {
+            args.append(contentsOf: ["-vf", "setsar=\(sar)"])
+        }
+
+        if let cp = video.colorPrimaries, !cp.isEmpty, cp != "unknown" {
+            args.append(contentsOf: ["-color_primaries", cp])
+        }
+        if let trc = video.colorTransfer, !trc.isEmpty, trc != "unknown" {
+            args.append(contentsOf: ["-color_trc", trc])
+        }
+        if let cs = video.colorSpace, !cs.isEmpty, cs != "unknown" {
+            args.append(contentsOf: ["-colorspace", cs])
+        }
+        if let cr = video.colorRange, !cr.isEmpty, cr != "unknown" {
+            args.append(contentsOf: ["-color_range", cr])
         }
 
         if video.timeBase.denominator > 0 {
@@ -420,9 +463,16 @@ public final class SmartCutExporter: Sendable {
         }
 
         if !audioStreams.isEmpty {
-            let firstAudioCodec = audioStreams[0].codecName.lowercased()
+            let firstAudio = audioStreams[0]
+            let firstAudioCodec = firstAudio.codecName.lowercased()
             if firstAudioCodec == "aac" {
                 args.append(contentsOf: ["-c:a", "aac", "-b:a", "192k"])
+                if let sr = firstAudio.sampleRate, sr > 0 {
+                    args.append(contentsOf: ["-ar", "\(sr)"])
+                }
+                if let ch = firstAudio.channels, ch > 0 {
+                    args.append(contentsOf: ["-ac", "\(ch)"])
+                }
             } else {
                 args.append(contentsOf: ["-c:a", "copy"])
             }

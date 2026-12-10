@@ -137,6 +137,7 @@ public struct ExportPlanner: Sendable {
 
         // Plan segments (snapped in Stream Copy, frame-exact in Smart Cut)
         var rawPlanned: [PlannedSegment] = []
+        var openGOPStartCuts: [CMTime] = []
         if !effectiveSegments.isEmpty && (!needsInteriorSnapping || (keyframeIndex != nil && keyframeIndex?.isEmpty == false)) {
             if mode == .smartCutExperimental {
                 for (idx, seg) in effectiveSegments.enumerated() {
@@ -151,6 +152,9 @@ public struct ExportPlanner: Sendable {
                         actualStart = session.sourceRange.start
                     } else if let kf = keyframeIndex?.nearestAtOrBefore(seg.start) {
                         actualStart = max(session.sourceRange.start, kf.pts)
+                        if kf.safety == .openGOPWithLeadingFrames {
+                            openGOPStartCuts.append(actualStart)
+                        }
                     } else {
                         blockingIssues.append(.noAccessPointForCut(seg.start))
                         continue
@@ -230,6 +234,15 @@ public struct ExportPlanner: Sendable {
                 ExportWarning(
                     code: "keyframe_snap",
                     message: "Stream Copy snaps cut points to verified access points without re-encoding, so kept ranges may include extra frames near boundaries."
+                )
+            )
+        }
+
+        if let firstOpenGOP = openGOPStartCuts.first, mode == .streamCopy {
+            warnings.append(
+                ExportWarning(
+                    code: "open_gop_cut",
+                    message: "Cut at \(TimeFormatting.formatTimecode(firstOpenGOP)) aligns to an open-GOP access point with leading frames (e.g. HEVC CRA); initial frames near the boundary may be skipped or glitch in some players."
                 )
             )
         }

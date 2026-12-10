@@ -11,7 +11,7 @@ struct MergeClipsSheetView: View {
 
             clipListSection
 
-            if let plan = appState.mergePlan {
+            if let plan = appState.merge.plan {
                 summaryRow(plan)
 
                 if !plan.issues.isEmpty {
@@ -19,7 +19,7 @@ struct MergeClipsSheetView: View {
                 }
             }
 
-            if let progress = appState.mergeProgress, appState.isMerging {
+            if let progress = appState.merge.progress, appState.merge.isMerging {
                 VStack(alignment: .leading, spacing: 6) {
                     ProgressView(value: progress.fractionCompleted)
                     HStack {
@@ -34,7 +34,7 @@ struct MergeClipsSheetView: View {
                 }
             }
 
-            if let error = appState.mergeError {
+            if let error = appState.merge.error {
                 Text(error)
                     .font(.system(size: 11))
                     .foregroundStyle(.red)
@@ -63,23 +63,23 @@ struct MergeClipsSheetView: View {
             }
             Spacer()
             Button("Add Clips…") {
-                appState.addMergeClips()
+                appState.merge.addClips()
             }
-            .disabled(appState.isMerging)
+            .disabled(appState.merge.isMerging)
         }
     }
 
     private var clipListSection: some View {
         ScrollView {
             VStack(spacing: 6) {
-                if appState.mergeClips.isEmpty {
+                if appState.merge.clips.isEmpty {
                     Text("No clips selected yet. Click “Add Clips…” to add two or more matching files.")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                         .padding(.vertical, 24)
                         .frame(maxWidth: .infinity)
                 } else {
-                    ForEach(Array(appState.mergeClips.enumerated()), id: \.element.id) { index, clip in
+                    ForEach(Array(appState.merge.clips.enumerated()), id: \.element.id) { index, clip in
                         HStack(spacing: 8) {
                             Text("\(index + 1).")
                                 .font(.system(size: 11, weight: .semibold).monospacedDigit())
@@ -110,31 +110,31 @@ struct MergeClipsSheetView: View {
                             Spacer()
 
                             Button {
-                                appState.moveMergeClipUp(id: clip.id)
+                                appState.merge.moveClipUp(id: clip.id)
                             } label: {
                                 Image(systemName: "chevron.up")
                                     .font(.system(size: 10))
                             }
                             .buttonStyle(.borderless)
-                            .disabled(index == 0 || appState.isMerging)
+                            .disabled(index == 0 || appState.merge.isMerging)
 
                             Button {
-                                appState.moveMergeClipDown(id: clip.id)
+                                appState.merge.moveClipDown(id: clip.id)
                             } label: {
                                 Image(systemName: "chevron.down")
                                     .font(.system(size: 10))
                             }
                             .buttonStyle(.borderless)
-                            .disabled(index == appState.mergeClips.count - 1 || appState.isMerging)
+                            .disabled(index == appState.merge.clips.count - 1 || appState.merge.isMerging)
 
                             Button {
-                                appState.removeMergeClip(id: clip.id)
+                                appState.merge.removeClip(id: clip.id)
                             } label: {
                                 Image(systemName: "trash")
                                     .font(.system(size: 10))
                             }
                             .buttonStyle(.borderless)
-                            .disabled(appState.isMerging)
+                            .disabled(appState.merge.isMerging)
                         }
                         .padding(8)
                         .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
@@ -178,13 +178,13 @@ struct MergeClipsSheetView: View {
 
     private var footer: some View {
         HStack {
-            if appState.isMerging {
+            if appState.merge.isMerging {
                 Button("Cancel Merge", role: .destructive) {
-                    appState.cancelMerge()
+                    appState.merge.cancelMerge()
                 }
             } else {
                 Button("Close") {
-                    appState.dismissMergeSheet()
+                    appState.merge.dismissSheet()
                 }
                 .keyboardShortcut(.cancelAction)
             }
@@ -195,7 +195,7 @@ struct MergeClipsSheetView: View {
                 appState.chooseDestinationAndMerge()
             }
             .keyboardShortcut(.defaultAction)
-            .disabled(appState.isMerging || appState.mergePlan?.canMerge != true)
+            .disabled(appState.merge.isMerging || appState.merge.plan?.canMerge != true)
         }
     }
 }

@@ -1,0 +1,333 @@
+import CoreMedia
+import Foundation
+
+public struct ExportVerificationIssue: Equatable, Sendable {
+    public let field: String
+    public let expected: String
+    public let actual: String
+    public let isFatal: Bool
+
+    public init(field: String, expected: String, actual: String, isFatal: Bool = true) {
+        self.field = field
+        self.expected = expected
+        self.actual = actual
+        self.isFatal = isFatal
+    }
+}
+
+public struct ExportVerificationReport: Equatable, Sendable {
+    public let outputURL: URL
+    public let fileSize: Int64
+    public let verifiedMediaInfo: MediaInfo
+    public let issues: [ExportVerificationIssue]
+
+    public var fatalIssues: [ExportVerificationIssue] {
+        issues.filter(\.isFatal)
+    }
+
+    public var isValid: Bool {
+        fatalIssues.isEmpty
+    }
+
+    public var summary: String {
+        fatalIssues
+            .map { "\($0.field): expected \($0.expected), got \($0.actual)" }
+            .joined(separator: "; ")
+    }
+}
+
+public struct ExportVerifier: Sendable {
+    private let probe: MediaProbe
+
+    public init(probe: MediaProbe = MediaProbe()) {
+        self.probe = probe
+    }
+
+    public func verifyExport(
+        tempURL: URL,
+        source: MediaInfo,
+        plan: ExportPlan,
+        expectedDurationOverride: CMTime? = nil
+    ) async throws -> ExportVerificationReport {
+        let attributes = try FileManager.default.attributesOfItem(atPath: tempURL.path)
+        let fileSize = (attributes[.size] as? NSNumber)?.int64Value ?? 0
+        guard fileSize > 0 else {
+            throw StreamCopyExportError.verificationFailed("Generated file is empty.")
+        }
+
+        let outputInfo = try await probe.probe(url: tempURL)
+        let report = Self.compare(
+            source: source,
+            output: outputInfo,
+            plan: plan,
+            fileSize: fileSize,
+            expectedDurationOverride: expectedDurationOverride
+        )
+        if !report.isValid {
+            throw StreamCopyExportError.verificationFailed(report.summary)
+        }
+        return report
+    }
+
+    public func verifyMerge(
+        tempURL: URL,
+        reference: MediaInfo,
+        plan: MergePlan
+    ) async throws -> ExportVerificationReport {
+        let attributes = try FileManager.default.attributesOfItem(atPath: tempURL.path)
+        let fileSize = (attributes[.size] as? NSNumber)?.int64Value ?? 0
+        guard fileSize > 0 else {
+            throw StreamCopyExportError.verificationFailed("Merged output file is empty.")
+        }
+
+        let outputInfo = try await probe.probe(url: tempURL)
+        let report = Self.compareMerge(
+            reference: reference,
+            output: outputInfo,
+            plan: plan,
+            fileSize: fileSize
+        )
+        if !report.isValid {
+            throw StreamCopyExportError.verificationFailed(report.summary)
+        }
+        return report
+    }
+
+    public static func compare(
+        source: MediaInfo,
+        output: MediaInfo,
+        plan: ExportPlan,
+        fileSize: Int64,
+        expectedDurationOverride: CMTime? = nil
+    ) -> ExportVerificationReport {
+        var issues: [ExportVerificationIssue] = []
+
+        if fileSize <= 0 {
+            issues.append(ExportVerificationIssue(field: "File size", expected: "> 0 B", actual: "\(fileSize) B"))
+        }
+
+        if plan.operation != .extractAudio {
+            if let srcVideo = source.primaryVideo {
+                if let outVideo = output.primaryVideo {
+                    if !codecsEquivalent(srcVideo.codecName, outVideo.codecName) {
+                        issues.append(ExportVerificationIssue(
+                            field: "Video codec",
+                            expected: srcVideo.codecName,
+                            actual: outVideo.codecName
+                        ))
+                    }
+                    if outVideo.width != srcVideo.width || outVideo.height != srcVideo.height {
+                        issues.append(ExportVerificationIssue(
+                            field: "Resolution",
+                            expected: "\(srcVideo.width)×\(srcVideo.height)",
+                            actual: "\(outVideo.width)×\(outVideo.height)"
+                        ))
+                    }
+                    if let srcPix = srcVideo.pixelFormat, let outPix = outVideo.pixelFormat,
+                       srcPix.lowercased() != outPix.lowercased() {
+                        issues.append(ExportVerificationIssue(
+                            field: "Pixel format",
+                            expected: srcPix,
+                            actual: outPix
+                        ))
+                    }
+                    if let srcDepth = srcVideo.bitDepth, let outDepth = outVideo.bitDepth,
+                       srcDepth != outDepth {
+                        issues.append(ExportVerificationIssue(
+                            field: "Bit depth",
+                            expected: "\(srcDepth)-bit",
+                            actual: "\(outDepth)-bit"
+                        ))
+                    }
+                    if plan.mode == .streamCopy {
+                        if srcVideo.hdrFormat != .sdr && outVideo.hdrFormat == .sdr {
+                            issues.append(ExportVerificationIssue(
+                                field: "HDR format",
+                                expected: srcVideo.hdrFormat.rawValue,
+                                actual: outVideo.hdrFormat.rawValue
+                            ))
+                        }
+                        if srcVideo.rotationDegrees != 0 &&
+                            ["mp4", "mov", "m4v"].contains(plan.containerExtension.lowercased()) &&
+                            abs(outVideo.rotationDegrees) != abs(srcVideo.rotationDegrees) {
+                            issues.append(ExportVerificationIssue(
+                                field: "Rotation",
+                                expected: "\(srcVideo.rotationDegrees)°",
+                                actual: "\(outVideo.rotationDegrees)°"
+                            ))
+                        }
+                    }
+                } else {
+                    issues.append(ExportVerificationIssue(
+                        field: "Video stream",
+                        expected: srcVideo.codecName,
+                        actual: "missing"
+                    ))
+                }
+            }
+        } else {
+            if !output.videoStreams.isEmpty {
+                issues.append(ExportVerificationIssue(
+                    field: "Video stream",
+                    expected: "0 streams",
+                    actual: "\(output.videoStreams.count) stream(s)"
+                ))
+            }
+        }
+
+        // Compare included audio streams
+        let includedAudioIndices = Set(
+            plan.streamDecisions
+                .filter { $0.included && $0.codecType == "audio" }
+                .map(\.streamIndex)
+        )
+        let expectedAudioStreams = source.audioStreams.filter { includedAudioIndices.contains($0.index) }
+
+        if output.audioStreams.count != expectedAudioStreams.count {
+            issues.append(ExportVerificationIssue(
+                field: "Audio stream count",
+                expected: "\(expectedAudioStreams.count)",
+                actual: "\(output.audioStreams.count)"
+            ))
+        } else {
+            for (idx, (expectedAudio, actualAudio)) in zip(expectedAudioStreams, output.audioStreams).enumerated() {
+                if plan.mode == .streamCopy && !codecsEquivalent(expectedAudio.codecName, actualAudio.codecName) {
+                    issues.append(ExportVerificationIssue(
+                        field: "Audio #\(idx + 1) codec",
+                        expected: expectedAudio.codecName,
+                        actual: actualAudio.codecName
+                    ))
+                }
+                if let expRate = expectedAudio.sampleRate, let actRate = actualAudio.sampleRate, expRate != actRate {
+                    issues.append(ExportVerificationIssue(
+                        field: "Audio #\(idx + 1) sample rate",
+                        expected: "\(expRate) Hz",
+                        actual: "\(actRate) Hz"
+                    ))
+                }
+                if let expCh = expectedAudio.channels, let actCh = actualAudio.channels, expCh != actCh {
+                    issues.append(ExportVerificationIssue(
+                        field: "Audio #\(idx + 1) channels",
+                        expected: "\(expCh)",
+                        actual: "\(actCh)"
+                    ))
+                }
+            }
+        }
+
+        // Duration sanity check
+        let targetDuration = expectedDurationOverride ?? plan.plannedOutputDuration
+        if targetDuration.isValidNumeric && targetDuration.seconds > 0 {
+            if !output.duration.isValidNumeric || output.duration.seconds <= 0 {
+                issues.append(ExportVerificationIssue(
+                    field: "Duration",
+                    expected: TimeFormatting.formatTimecode(targetDuration),
+                    actual: "00:00:00.000"
+                ))
+            } else {
+                let toleranceSec = max(0.75, targetDuration.seconds * 0.2)
+                let diff = abs(output.duration.seconds - targetDuration.seconds)
+                if diff > toleranceSec {
+                    issues.append(ExportVerificationIssue(
+                        field: "Duration",
+                        expected: TimeFormatting.formatTimecode(targetDuration),
+                        actual: TimeFormatting.formatTimecode(output.duration)
+                    ))
+                }
+            }
+        }
+
+        return ExportVerificationReport(
+            outputURL: output.url,
+            fileSize: fileSize,
+            verifiedMediaInfo: output,
+            issues: issues
+        )
+    }
+
+    public static func compareMerge(
+        reference: MediaInfo,
+        output: MediaInfo,
+        plan: MergePlan,
+        fileSize: Int64
+    ) -> ExportVerificationReport {
+        var issues: [ExportVerificationIssue] = []
+
+        if fileSize <= 0 {
+            issues.append(ExportVerificationIssue(field: "File size", expected: "> 0 B", actual: "\(fileSize) B"))
+        }
+
+        if let refVideo = reference.primaryVideo {
+            if let outVideo = output.primaryVideo {
+                if !codecsEquivalent(refVideo.codecName, outVideo.codecName) {
+                    issues.append(ExportVerificationIssue(field: "Video codec", expected: refVideo.codecName, actual: outVideo.codecName))
+                }
+                if outVideo.width != refVideo.width || outVideo.height != refVideo.height {
+                    issues.append(ExportVerificationIssue(
+                        field: "Resolution",
+                        expected: "\(refVideo.width)×\(refVideo.height)",
+                        actual: "\(outVideo.width)×\(outVideo.height)"
+                    ))
+                }
+                if let refDepth = refVideo.bitDepth, let outDepth = outVideo.bitDepth, refDepth != outDepth {
+                    issues.append(ExportVerificationIssue(field: "Bit depth", expected: "\(refDepth)-bit", actual: "\(outDepth)-bit"))
+                }
+            } else {
+                issues.append(ExportVerificationIssue(field: "Video stream", expected: refVideo.codecName, actual: "missing"))
+            }
+        }
+
+        if output.audioStreams.count != reference.audioStreams.count {
+            issues.append(ExportVerificationIssue(
+                field: "Audio stream count",
+                expected: "\(reference.audioStreams.count)",
+                actual: "\(output.audioStreams.count)"
+            ))
+        } else {
+            for (idx, (refA, outA)) in zip(reference.audioStreams, output.audioStreams).enumerated() {
+                if !codecsEquivalent(refA.codecName, outA.codecName) {
+                    issues.append(ExportVerificationIssue(field: "Audio #\(idx + 1) codec", expected: refA.codecName, actual: outA.codecName))
+                }
+                if let expRate = refA.sampleRate, let actRate = outA.sampleRate, expRate != actRate {
+                    issues.append(ExportVerificationIssue(field: "Audio #\(idx + 1) sample rate", expected: "\(expRate) Hz", actual: "\(actRate) Hz"))
+                }
+                if let expCh = refA.channels, let actCh = outA.channels, expCh != actCh {
+                    issues.append(ExportVerificationIssue(field: "Audio #\(idx + 1) channels", expected: "\(expCh)", actual: "\(actCh)"))
+                }
+            }
+        }
+
+        if plan.totalDuration.isValidNumeric && plan.totalDuration.seconds > 0 {
+            let toleranceSec = max(0.75, plan.totalDuration.seconds * 0.2)
+            let diff = abs(output.duration.seconds - plan.totalDuration.seconds)
+            if diff > toleranceSec {
+                issues.append(ExportVerificationIssue(
+                    field: "Merged duration",
+                    expected: TimeFormatting.formatTimecode(plan.totalDuration),
+                    actual: TimeFormatting.formatTimecode(output.duration)
+                ))
+            }
+        }
+
+        return ExportVerificationReport(
+            outputURL: output.url,
+            fileSize: fileSize,
+            verifiedMediaInfo: output,
+            issues: issues
+        )
+    }
+
+    private static func codecsEquivalent(_ a: String, _ b: String) -> Bool {
+        let la = canonicalCodec(a)
+        let lb = canonicalCodec(b)
+        return la == lb
+    }
+
+    private static func canonicalCodec(_ codec: String) -> String {
+        switch codec.lowercased() {
+        case "h265": return "hevc"
+        case "avc": return "h264"
+        default: return codec.lowercased()
+        }
+    }
+}

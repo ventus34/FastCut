@@ -151,7 +151,7 @@ struct FastCutApp: App {
                     appState.resetZoom()
                 }
                 .keyboardShortcut("0", modifiers: .command)
-                .disabled(appState.timelineZoom <= 1.01)
+                .disabled(appState.timeline.zoom <= 1.01)
             }
 
             CommandGroup(replacing: .help) {

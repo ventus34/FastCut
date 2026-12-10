@@ -12,9 +12,9 @@ struct TimelineView: View {
         VStack(spacing: 4) {
             GeometryReader { outerGeometry in
                 let viewportWidth = max(200, outerGeometry.size.width)
-                let trackWidth = viewportWidth * CGFloat(appState.timelineZoom)
+                let trackWidth = viewportWidth * CGFloat(appState.timeline.zoom)
 
-                ScrollView(.horizontal, showsIndicators: appState.timelineZoom > 1.05) {
+                ScrollView(.horizontal, showsIndicators: appState.timeline.zoom > 1.05) {
                     timelineCanvas(width: trackWidth)
                         .frame(width: trackWidth, height: 76)
                 }
@@ -24,17 +24,17 @@ struct TimelineView: View {
             .gesture(
                 MagnificationGesture()
                     .onChanged { value in
-                        appState.setTimelineZoom(appState.timelineMagnifyBaseZoom * Double(value))
+                        appState.setTimelineZoom(appState.timeline.magnifyBaseZoom * Double(value))
                     }
                     .onEnded { _ in
-                        appState.timelineMagnifyBaseZoom = appState.timelineZoom
+                        appState.timeline.magnifyBaseZoom = appState.timeline.zoom
                     }
             )
-            .onChange(of: appState.timelineZoom) { _, newValue in
-                appState.timelineMagnifyBaseZoom = newValue
+            .onChange(of: appState.timeline.zoom) { _, newValue in
+                appState.timeline.magnifyBaseZoom = newValue
             }
 
-            if appState.timelineZoom > 1.01 || appState.isIndexingKeyframes || appState.previewExportPlan?.hasBoundaryShifts == true {
+            if appState.timeline.zoom > 1.01 || appState.isIndexingKeyframes || appState.previewExportPlan?.hasBoundaryShifts == true {
                 timelineMetaRow
                     .padding(.horizontal, 16)
             }
@@ -68,7 +68,7 @@ struct TimelineView: View {
 
             // 2. Main Segment Track (Thumbnails + Kept/Removed + Hatching + Boundaries + Selection + Snapped Hints)
             ZStack(alignment: .topLeading) {
-                if !appState.timelineThumbnails.isEmpty {
+                if !appState.timeline.thumbnails.isEmpty {
                     thumbnailStrip(width: width)
                         .opacity(0.35)
                         .clipShape(RoundedRectangle(cornerRadius: 3))
@@ -79,13 +79,13 @@ struct TimelineView: View {
                     let rounded = Path(roundedRect: trackRect, cornerRadius: 3)
                     context.clip(to: rounded)
 
-                    if appState.timelineThumbnails.isEmpty {
+                    if appState.timeline.thumbnails.isEmpty {
                         context.fill(rounded, with: .color(Color.white.opacity(0.08)))
                     }
 
                     if let session = appState.session {
                         let startOffset = session.sourceRange.start.seconds
-                        let thumbPresent = !appState.timelineThumbnails.isEmpty
+                        let thumbPresent = !appState.timeline.thumbnails.isEmpty
 
                         // Removed segments with burgundy fill + diagonal hatch pattern
                         for removed in session.removedRanges {
@@ -199,7 +199,10 @@ struct TimelineView: View {
                     let x = CGFloat((point.pts.seconds - startOffset) / totalSeconds) * size.width
                     if x - lastDrawnX >= minSpacing {
                         let dotRect = CGRect(x: x - 2, y: 4, width: 4, height: 4)
-                        context.fill(Path(ellipseIn: dotRect), with: .color(.white.opacity(0.48)))
+                        let dotColor = point.safety == .openGOPWithLeadingFrames
+                            ? selectionColor.opacity(0.85)
+                            : Color.white.opacity(0.48)
+                        context.fill(Path(ellipseIn: dotRect), with: .color(dotColor))
                         lastDrawnX = x
                     }
                 }
@@ -208,7 +211,7 @@ struct TimelineView: View {
             .offset(y: 58)
 
             // 4. Hover scrub hairline & floating timestamp pill
-            if let hoverX = appState.timelineHoverX, let hoverTime = appState.timelineHoverTime {
+            if let hoverX = appState.timeline.hoverX, let hoverTime = appState.timeline.hoverTime {
                 Rectangle()
                     .fill(Color.white.opacity(0.35))
                     .frame(width: 1, height: 36)
@@ -235,11 +238,11 @@ struct TimelineView: View {
                 let clampedX = min(max(0, location.x), width)
                 let fraction = Double(clampedX / width)
                 let startOffset = appState.session?.sourceRange.start.seconds ?? 0
-                appState.timelineHoverX = clampedX
-                appState.timelineHoverTime = CMTime(seconds: startOffset + fraction * totalSeconds, preferredTimescale: 60_000)
+                appState.timeline.hoverX = clampedX
+                appState.timeline.hoverTime = CMTime(seconds: startOffset + fraction * totalSeconds, preferredTimescale: 60_000)
             case .ended:
-                appState.timelineHoverX = nil
-                appState.timelineHoverTime = nil
+                appState.timeline.hoverX = nil
+                appState.timeline.hoverTime = nil
             }
         }
         .gesture(
@@ -255,7 +258,7 @@ struct TimelineView: View {
     }
 
     private func thumbnailStrip(width: CGFloat) -> some View {
-        let thumbs = appState.timelineThumbnails
+        let thumbs = appState.timeline.thumbnails
         let count = max(1, thumbs.count)
         let tileWidth = width / CGFloat(count)
 
@@ -314,11 +317,11 @@ struct TimelineView: View {
 
             Spacer()
 
-            if appState.timelineZoom > 1.01 {
+            if appState.timeline.zoom > 1.01 {
                 Button {
                     appState.resetZoom()
                 } label: {
-                    Text(String(format: "%.1f× · Reset", appState.timelineZoom))
+                    Text(String(format: "%.1f× · Reset", appState.timeline.zoom))
                         .font(.system(size: 10, weight: .medium).monospacedDigit())
                         .foregroundStyle(.white.opacity(0.7))
                         .padding(.horizontal, 6)

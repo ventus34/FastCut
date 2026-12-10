@@ -11,7 +11,7 @@ struct ExportSheetView: View {
     }()
 
     private var plan: ExportPlan? {
-        appState.activeExportPlan
+        appState.export.activePlan
     }
 
     var body: some View {
@@ -22,9 +22,9 @@ struct ExportSheetView: View {
 
             operationPicker
 
-            if appState.exportOperation == .singleFile || appState.exportOperation == .separateSegments {
+            if appState.export.operation == .singleFile || appState.export.operation == .separateSegments {
                 modeAndContainerRow
-            } else if appState.exportOperation == .remuxOnly {
+            } else if appState.export.operation == .remuxOnly {
                 containerOnlyRow
             }
 
@@ -35,7 +35,7 @@ struct ExportSheetView: View {
                     smartCutSummaryBox(smart)
                 }
 
-                if appState.exportOperation != .extractAudio && appState.exportOperation != .remuxOnly {
+                if appState.export.operation != .extractAudio && appState.export.operation != .remuxOnly {
                     segmentsSection(plan)
                 }
 
@@ -50,11 +50,11 @@ struct ExportSheetView: View {
                 }
             }
 
-            if let progress = appState.exportProgress, appState.isExporting {
+            if let progress = appState.export.progress, appState.export.isExporting {
                 progressSection(progress)
             }
 
-            if let error = appState.exportError {
+            if let error = appState.export.error {
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "exclamationmark.octagon.fill")
                         .foregroundStyle(.red)
@@ -96,11 +96,11 @@ struct ExportSheetView: View {
         Picker(
             "Operation",
             selection: Binding(
-                get: { appState.exportOperation },
+                get: { appState.export.operation },
                 set: {
-                    appState.exportOperation = $0
+                    appState.export.operation = $0
                     if $0 == .remuxOnly || $0 == .extractAudio {
-                        appState.exportMode = .streamCopy
+                        appState.export.mode = .streamCopy
                     }
                     appState.refreshActiveExportPlan()
                 }
@@ -112,7 +112,7 @@ struct ExportSheetView: View {
         }
         .pickerStyle(.segmented)
         .labelsHidden()
-        .disabled(appState.isExporting)
+        .disabled(appState.export.isExporting)
     }
 
     private var modeAndContainerRow: some View {
@@ -124,9 +124,9 @@ struct ExportSheetView: View {
                 Picker(
                     "Mode",
                     selection: Binding(
-                        get: { appState.exportMode },
+                        get: { appState.export.mode },
                         set: {
-                            appState.exportMode = $0
+                            appState.export.mode = $0
                             appState.refreshActiveExportPlan()
                         }
                     )
@@ -136,7 +136,7 @@ struct ExportSheetView: View {
                     }
                 }
                 .labelsHidden()
-                .disabled(appState.isExporting)
+                .disabled(appState.export.isExporting)
             }
 
             VStack(alignment: .leading, spacing: 4) {
@@ -146,9 +146,9 @@ struct ExportSheetView: View {
                 Picker(
                     "Container",
                     selection: Binding(
-                        get: { appState.selectedOutputContainer },
+                        get: { appState.export.selectedOutputContainer },
                         set: {
-                            appState.selectedOutputContainer = $0
+                            appState.export.selectedOutputContainer = $0
                             appState.refreshActiveExportPlan()
                         }
                     )
@@ -159,7 +159,7 @@ struct ExportSheetView: View {
                 }
                 .labelsHidden()
                 .frame(width: 110)
-                .disabled(appState.isExporting)
+                .disabled(appState.export.isExporting)
             }
         }
     }
@@ -173,9 +173,9 @@ struct ExportSheetView: View {
             Picker(
                 "Container",
                 selection: Binding(
-                    get: { appState.selectedOutputContainer },
+                    get: { appState.export.selectedOutputContainer },
                     set: {
-                        appState.selectedOutputContainer = $0
+                        appState.export.selectedOutputContainer = $0
                         appState.refreshActiveExportPlan()
                     }
                 )
@@ -186,7 +186,7 @@ struct ExportSheetView: View {
             }
             .labelsHidden()
             .frame(width: 120)
-            .disabled(appState.isExporting)
+            .disabled(appState.export.isExporting)
         }
     }
 
@@ -301,7 +301,7 @@ struct ExportSheetView: View {
 
             VStack(alignment: .leading, spacing: 4) {
                 if let info = appState.mediaInfo {
-                    if let primaryVideo = info.primaryVideo, appState.exportOperation != .extractAudio {
+                    if let primaryVideo = info.primaryVideo, appState.export.operation != .extractAudio {
                         HStack(spacing: 6) {
                             Image(systemName: "checkmark.circle.fill")
                                 .font(.system(size: 10))
@@ -309,7 +309,7 @@ struct ExportSheetView: View {
                             Text("#\(primaryVideo.index) Video (\(primaryVideo.displayCodecName) · \(primaryVideo.displayDimensions))")
                                 .font(.system(size: 11, weight: .medium))
                             Spacer()
-                            Text(appState.exportMode == .smartCutExperimental ? "Smart Cut" : "Copy")
+                            Text(appState.export.mode == .smartCutExperimental ? "Smart Cut" : "Copy")
                                 .font(.system(size: 10))
                                 .foregroundStyle(.secondary)
                         }
@@ -333,13 +333,13 @@ struct ExportSheetView: View {
                             }
                         }
                         .toggleStyle(.checkbox)
-                        .disabled(appState.isExporting)
+                        .disabled(appState.export.isExporting)
                     }
 
                     let hasCompatibleSubs = info.auxiliaryStreams.contains { aux in
                         aux.codecType == "subtitle"
                     }
-                    if hasCompatibleSubs && appState.exportOperation != .extractAudio {
+                    if hasCompatibleSubs && appState.export.operation != .extractAudio {
                         Toggle(
                             "Copy compatible subtitle tracks",
                             isOn: Binding(
@@ -349,7 +349,7 @@ struct ExportSheetView: View {
                         )
                         .toggleStyle(.checkbox)
                         .font(.system(size: 11))
-                        .disabled(appState.isExporting)
+                        .disabled(appState.export.isExporting)
                     }
                 } else {
                     ForEach(plan.streamDecisions) { decision in
@@ -431,24 +431,24 @@ struct ExportSheetView: View {
 
     private var footer: some View {
         HStack {
-            if appState.isExporting {
+            if appState.export.isExporting {
                 Button("Cancel Export", role: .destructive) {
-                    appState.cancelExport()
+                    appState.export.cancelExport()
                 }
             } else {
                 Button("Cancel") {
-                    appState.dismissExportSheet()
+                    appState.export.dismissSheet()
                 }
                 .keyboardShortcut(.cancelAction)
             }
 
             Spacer()
 
-            Button(appState.exportOperation == .separateSegments ? "Choose Folder & Export…" : "Export…") {
+            Button(appState.export.operation == .separateSegments ? "Choose Folder & Export…" : "Export…") {
                 appState.chooseDestinationAndExport()
             }
             .keyboardShortcut(.defaultAction)
-            .disabled(appState.isExporting || plan?.canExport != true)
+            .disabled(appState.export.isExporting || plan?.canExport != true)
         }
     }
 }

@@ -341,4 +341,28 @@ struct ExportPlannerTests {
         )
         #expect(!mkvArgs.contains("+faststart"))
     }
+
+    @Test
+    func emitsOpenGOPWarningWhenCutSnapsToOpenGOPAccessPoint() {
+        var session = EditSession(sourceURL: sourceURL, duration: t(10))
+        session.removeRange(CMTimeRange(start: t(0), end: t(4.2)))
+
+        let points = [
+            AccessPoint(pts: t(0), safety: .verifiedClosedGOP),
+            AccessPoint(pts: t(4), safety: .openGOPWithLeadingFrames),
+            AccessPoint(pts: t(8), safety: .verifiedClosedGOP)
+        ]
+        let index = KeyframeIndex(points: points, timeBase: Rational(numerator: 1, denominator: 1000))
+
+        let plan = ExportPlanner.makePlan(
+            session: session,
+            mediaInfo: makeMediaInfo(codec: "hevc"),
+            keyframeIndex: index,
+            outputURL: outputURL,
+            ffmpegAvailable: true
+        )
+
+        #expect(plan.canExport)
+        #expect(plan.warnings.contains { $0.code == "open_gop_cut" })
+    }
 }

@@ -57,16 +57,16 @@ struct MainWindowView: View {
         }
         .sheet(
             isPresented: Binding(
-                get: { appState.isShowingExportSheet },
-                set: { if !$0 { appState.dismissExportSheet() } }
+                get: { appState.export.isShowingSheet },
+                set: { if !$0 { appState.export.dismissSheet() } }
             )
         ) {
             ExportSheetView(appState: appState)
         }
         .sheet(
             isPresented: Binding(
-                get: { appState.isShowingMergeSheet },
-                set: { if !$0 { appState.dismissMergeSheet() } }
+                get: { appState.merge.isShowingSheet },
+                set: { if !$0 { appState.merge.dismissSheet() } }
             )
         ) {
             MergeClipsSheetView(appState: appState)
@@ -91,8 +91,8 @@ struct MainWindowView: View {
                     player: appState.playbackController.player,
                     playbackStatus: appState.playbackController.status,
                     isPreviewOnly: appState.playbackController.isPreviewOnly,
-                    previewFrameImage: appState.previewFrameImage,
-                    isLoadingPreviewFrame: appState.isLoadingPreviewFrame,
+                    previewFrameImage: appState.timeline.previewFrameImage,
+                    isLoadingPreviewFrame: appState.timeline.isLoadingPreviewFrame,
                     containerName: appState.mediaInfo?.containerExtension ?? ""
                 )
 
@@ -256,26 +256,26 @@ struct MainWindowView: View {
             HStack(spacing: 4) {
                 deckIconButton(
                     systemName: "minus.magnifyingglass",
-                    disabled: appState.timelineZoom <= 1.01,
+                    disabled: appState.timeline.zoom <= 1.01,
                     help: "Zoom Out Timeline (⌘-)"
                 ) {
                     appState.zoomOut()
                 }
                 deckIconButton(
                     systemName: "plus.magnifyingglass",
-                    disabled: appState.timelineZoom >= 31.9,
+                    disabled: appState.timeline.zoom >= 31.9,
                     help: "Zoom In Timeline (⌘+)"
                 ) {
                     appState.zoomIn()
                 }
             }
 
-            if appState.lastExportedURL != nil {
+            if appState.export.lastExportedURL != nil {
                 deckIconButton(
                     systemName: "arrow.up.forward.square",
                     help: "Reveal Last Export in Finder"
                 ) {
-                    appState.revealLastExportInFinder()
+                    appState.export.revealLastExportInFinder()
                 }
             }
 

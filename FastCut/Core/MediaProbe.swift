@@ -143,8 +143,10 @@ public final class MediaProbe: Sendable {
             codecLongName: raw.codecLongName,
             codecTag: raw.codecTagString,
             profile: raw.profile,
+            level: raw.level,
             width: raw.width ?? 0,
             height: raw.height ?? 0,
+            sampleAspectRatio: raw.sampleAspectRatio,
             pixelFormat: raw.pixFmt,
             bitDepth: bitDepth,
             rFrameRate: rFrame,
@@ -291,8 +293,10 @@ private struct RawStream: Decodable {
     let codecType: String?
     let codecTagString: String?
     let profile: String?
+    let level: Int?
     let width: Int?
     let height: Int?
+    let sampleAspectRatio: String?
     let pixFmt: String?
     let bitsPerRawSample: String?
     let hasBFrames: Int?
@@ -320,8 +324,10 @@ private struct RawStream: Decodable {
         case codecType = "codec_type"
         case codecTagString = "codec_tag_string"
         case profile
+        case level
         case width
         case height
+        case sampleAspectRatio = "sample_aspect_ratio"
         case pixFmt = "pix_fmt"
         case bitsPerRawSample = "bits_per_raw_sample"
         case hasBFrames = "has_b_frames"

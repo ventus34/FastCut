@@ -91,7 +91,7 @@ final class ExporterIntegrationTests {
         #expect(singlePlan.canExport)
         #expect(!singlePlan.requiresConcatenation)
 
-        let singleResult = try await exporter.export(plan: singlePlan, sourceRange: singleSession.sourceRange) { _ in }
+        let singleResult = try await exporter.export(plan: singlePlan, sourceRange: singleSession.sourceRange, sourceMediaInfo: info) { _ in }
         #expect(singleResult.verifiedMediaInfo.primaryVideo?.codecName == "h264")
         #expect(singleResult.verifiedMediaInfo.audioStreams.count == 1)
         #expect(abs(singleResult.verifiedMediaInfo.duration.seconds - 4.0) < 0.15)
@@ -115,7 +115,7 @@ final class ExporterIntegrationTests {
         #expect(multiPlan.canExport)
         #expect(multiPlan.requiresConcatenation)
 
-        let multiResult = try await exporter.export(plan: multiPlan, sourceRange: multiSession.sourceRange) { _ in }
+        let multiResult = try await exporter.export(plan: multiPlan, sourceRange: multiSession.sourceRange, sourceMediaInfo: info) { _ in }
         #expect(multiResult.verifiedMediaInfo.primaryVideo?.codecName == "h264")
         #expect(multiResult.verifiedMediaInfo.audioStreams.count == 1)
         #expect(abs(multiResult.verifiedMediaInfo.duration.seconds - 4.0) < 0.2)
@@ -237,7 +237,7 @@ final class ExporterIntegrationTests {
         )
         #expect(plan.canExport)
 
-        let result = try await exporter.export(plan: plan, sourceRange: session.sourceRange) { _ in }
+        let result = try await exporter.export(plan: plan, sourceRange: session.sourceRange, sourceMediaInfo: info) { _ in }
         #expect(result.verifiedMediaInfo.audioStreams.isEmpty)
         #expect(abs(result.verifiedMediaInfo.primaryVideo?.rotationDegrees ?? 0) == 90)
         try await verifyDecodeClean(url: out)
@@ -276,7 +276,7 @@ final class ExporterIntegrationTests {
         )
         #expect(plan.canExport)
 
-        let result = try await exporter.export(plan: plan, sourceRange: session.sourceRange) { _ in }
+        let result = try await exporter.export(plan: plan, sourceRange: session.sourceRange, sourceMediaInfo: info) { _ in }
         #expect(result.verifiedMediaInfo.audioStreams.count == 2)
         try await verifyDecodeClean(url: out)
     }
@@ -311,7 +311,7 @@ final class ExporterIntegrationTests {
             ffmpegAvailable: true
         )
 
-        let result = try await exporter.export(plan: plan, sourceRange: session.sourceRange) { _ in }
+        let result = try await exporter.export(plan: plan, sourceRange: session.sourceRange, sourceMediaInfo: info) { _ in }
         #expect(FileManager.default.fileExists(atPath: result.outputURL.path))
         try await verifyDecodeClean(url: out)
 
@@ -514,6 +514,133 @@ final class ExporterIntegrationTests {
 
         #expect(abs(result.verifiedMediaInfo.duration.seconds - 3.0) < 0.2)
         #expect(result.verifiedMediaInfo.primaryVideo?.codecName == "h264")
+        #expect(result.verifiedMediaInfo.audioStreams.count == 1)
+        try await verifyDecodeClean(url: out)
+    }
+
+    @Test
+    func hevcOpenGOPDetectionEmitsWarningOnOpenGOPCut() async throws {
+        let source = tempDir.appendingPathComponent("hevc_opengop.mp4")
+        try await generateFixture(args: [
+            "-f", "lavfi", "-i", "testsrc=duration=5:size=320x240:rate=30",
+            "-c:v", "libx265", "-pix_fmt", "yuv420p", "-tag:v", "hvc1",
+            "-x265-params", "open-gop=1:keyint=30:min-keyint=30:scenecut=0:bframes=3",
+            source.path
+        ])
+
+        let info = try await probe.probe(url: source)
+        let index = try await KeyframeIndex.build(for: source, mediaInfo: info, runner: runner, ffprobeURL: ffprobeURL)
+        #expect(index.points.count >= 4)
+        #expect(index.hasOpenGOP)
+
+        if let openPoint = index.points.first(where: { $0.safety == .openGOPWithLeadingFrames }) {
+            var session = EditSession(sourceURL: source, duration: info.duration)
+            let cutTime = CMTimeAdd(openPoint.pts, CMTime(seconds: 0.1, preferredTimescale: 1000))
+            session.removeRange(CMTimeRange(start: .zero, end: cutTime))
+
+            let out = tempDir.appendingPathComponent("hevc_opengop_cut.mp4")
+            let plan = ExportPlanner.makePlan(
+                session: session,
+                mediaInfo: info,
+                keyframeIndex: index,
+                outputURL: out,
+                ffmpegAvailable: true
+            )
+            #expect(plan.canExport)
+            #expect(plan.warnings.contains { $0.code == "open_gop_cut" })
+        }
+    }
+
+    @Test
+    func smartCutH264WithBFramesAndHighProfileMultiCut() async throws {
+        let source = tempDir.appendingPathComponent("smartcut_bframes.mp4")
+        try await generateFixture(args: [
+            "-f", "lavfi", "-i", "testsrc=duration=6:size=640x360:rate=30",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=6:sample_rate=48000",
+            "-c:v", "libx264", "-profile:v", "high", "-pix_fmt", "yuv420p", "-bf", "2",
+            "-g", "60", "-keyint_min", "60", "-sc_threshold", "0",
+            "-c:a", "aac", "-b:a", "192k",
+            source.path
+        ])
+
+        let info = try await probe.probe(url: source)
+        let index = try await KeyframeIndex.build(for: source, mediaInfo: info, runner: runner, ffprobeURL: ffprobeURL)
+        #expect(info.primaryVideo?.hasBFrames == true)
+
+        // Multi-cut removing middle [1.5s, 3.5s) -> kept [0, 1.5s) + [3.5s, 6.0s) = 4.0s
+        var session = EditSession(sourceURL: source, duration: info.duration)
+        session.removeRange(CMTimeRange(
+            start: CMTime(seconds: 1.5, preferredTimescale: 1000),
+            end: CMTime(seconds: 3.5, preferredTimescale: 1000)
+        ))
+
+        let out = tempDir.appendingPathComponent("smartcut_bframes_multi.mp4")
+        let plan = ExportPlanner.makePlan(
+            session: session,
+            mediaInfo: info,
+            keyframeIndex: index,
+            outputURL: out,
+            ffmpegAvailable: true,
+            operation: .singleFile,
+            mode: .smartCutExperimental,
+            outputContainer: .mp4
+        )
+        #expect(plan.canExport)
+
+        let result = try await smartCutExporter.export(
+            plan: plan,
+            mediaInfo: info,
+            keyframeIndex: index,
+            sourceRange: session.sourceRange
+        ) { _ in }
+
+        #expect(abs(result.verifiedMediaInfo.duration.seconds - 4.0) < 0.25)
+        #expect(result.verifiedMediaInfo.primaryVideo?.codecName == "h264")
+        #expect(result.verifiedMediaInfo.audioStreams.count == 1)
+        try await verifyDecodeClean(url: out)
+    }
+
+    @Test
+    func smartCutHEVC8BitSDRWithBFramesDecodesCleanly() async throws {
+        let source = tempDir.appendingPathComponent("smartcut_hevc.mp4")
+        try await generateFixture(args: [
+            "-f", "lavfi", "-i", "testsrc=duration=6:size=640x360:rate=30",
+            "-f", "lavfi", "-i", "sine=frequency=523:duration=6:sample_rate=48000",
+            "-c:v", "libx265", "-pix_fmt", "yuv420p", "-tag:v", "hvc1",
+            "-x265-params", "open-gop=0:keyint=60:min-keyint=60:scenecut=0:bframes=2",
+            "-c:a", "aac", "-b:a", "192k",
+            source.path
+        ])
+
+        let info = try await probe.probe(url: source)
+        let index = try await KeyframeIndex.build(for: source, mediaInfo: info, runner: runner, ffprobeURL: ffprobeURL)
+
+        var session = EditSession(sourceURL: source, duration: info.duration)
+        session.removeRange(CMTimeRange(start: .zero, end: CMTime(seconds: 1.5, preferredTimescale: 1000)))
+        session.removeRange(CMTimeRange(start: CMTime(seconds: 4.5, preferredTimescale: 1000), end: info.duration))
+
+        let out = tempDir.appendingPathComponent("smartcut_hevc_out.mp4")
+        let plan = ExportPlanner.makePlan(
+            session: session,
+            mediaInfo: info,
+            keyframeIndex: index,
+            outputURL: out,
+            ffmpegAvailable: true,
+            operation: .singleFile,
+            mode: .smartCutExperimental,
+            outputContainer: .mp4
+        )
+        #expect(plan.canExport)
+
+        let result = try await smartCutExporter.export(
+            plan: plan,
+            mediaInfo: info,
+            keyframeIndex: index,
+            sourceRange: session.sourceRange
+        ) { _ in }
+
+        #expect(abs(result.verifiedMediaInfo.duration.seconds - 3.0) < 0.25)
+        #expect(result.verifiedMediaInfo.primaryVideo?.codecName == "hevc")
         #expect(result.verifiedMediaInfo.audioStreams.count == 1)
         try await verifyDecodeClean(url: out)
     }

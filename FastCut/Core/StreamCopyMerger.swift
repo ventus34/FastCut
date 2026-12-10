@@ -4,6 +4,7 @@ import Foundation
 public final class StreamCopyMerger: Sendable {
     private let runner: ProcessRunner
     private let probe: MediaProbe
+    private let verifier: ExportVerifier
     private let ffmpegURL: URL?
 
     public init(
@@ -13,7 +14,9 @@ public final class StreamCopyMerger: Sendable {
         ffprobeURL: URL? = nil
     ) {
         self.runner = runner
-        self.probe = probe ?? MediaProbe(runner: runner, ffprobeURL: ffprobeURL)
+        let resolvedProbe = probe ?? MediaProbe(runner: runner, ffprobeURL: ffprobeURL)
+        self.probe = resolvedProbe
+        self.verifier = ExportVerifier(probe: resolvedProbe)
         self.ffmpegURL = ffmpegURL
     }
 
@@ -106,15 +109,27 @@ public final class StreamCopyMerger: Sendable {
             totalSegments: plan.clips.count
         ))
 
-        let attrs = try fm.attributesOfItem(atPath: tempFinalURL.path)
-        let fileSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
-        guard fileSize > 0 else {
-            throw StreamCopyExportError.verificationFailed("Merged output file is empty.")
-        }
+        let verified: MediaInfo
+        let fileSize: Int64
+        if let reference = plan.clips.first?.mediaInfo {
+            let report = try await verifier.verifyMerge(
+                tempURL: tempFinalURL,
+                reference: reference,
+                plan: plan
+            )
+            verified = report.verifiedMediaInfo
+            fileSize = report.fileSize
+        } else {
+            let attrs = try fm.attributesOfItem(atPath: tempFinalURL.path)
+            fileSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+            guard fileSize > 0 else {
+                throw StreamCopyExportError.verificationFailed("Merged output file is empty.")
+            }
 
-        let verified = try await probe.probe(url: tempFinalURL)
-        guard verified.primaryVideo != nil else {
-            throw StreamCopyExportError.verificationFailed("Merged output contains no video stream.")
+            verified = try await probe.probe(url: tempFinalURL)
+            guard verified.primaryVideo != nil else {
+                throw StreamCopyExportError.verificationFailed("Merged output contains no video stream.")
+            }
         }
 
         do {
