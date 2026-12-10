@@ -41,13 +41,10 @@ struct StatusBarView: View {
             }
             .buttonStyle(.plain)
             .help("Open Video (⌘O)")
+            .accessibilityLabel("Open Video")
 
             if let info = appState.mediaInfo {
-                Text(info.statusBarSummary)
-                    .font(.system(size: 11, weight: .regular).monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.75))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                responsiveMediaDetails(info)
                     .help(buildTooltip(for: info))
             } else if appState.isProbing {
                 Text("Analyzing video…")
@@ -66,8 +63,32 @@ struct StatusBarView: View {
         }
     }
 
+    private func responsiveMediaDetails(_ info: MediaInfo) -> some View {
+        let sizeText = info.fileSize.flatMap { $0 > 0 ? Self.byteFormatter.string(fromByteCount: $0) : nil }
+        let fullText = [info.statusBarSummary, sizeText].compactMap { $0 }.joined(separator: " · ")
+
+        return ViewThatFits(in: .horizontal) {
+            Text(fullText)
+                .font(.system(size: 11).monospacedDigit())
+                .foregroundStyle(.white.opacity(0.75))
+                .lineLimit(1)
+
+            Text(info.statusBarSummary)
+                .font(.system(size: 11).monospacedDigit())
+                .foregroundStyle(.white.opacity(0.75))
+                .lineLimit(1)
+
+            if let v = info.primaryVideo {
+                Text("\(v.displayDimensions) · \(v.displayCodecName)")
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.75))
+                    .lineLimit(1)
+            }
+        }
+    }
+
     private var rightInfo: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             if let info = appState.mediaInfo {
                 Text(info.audioSummary)
                     .font(.system(size: 11))
@@ -75,6 +96,19 @@ struct StatusBarView: View {
             }
 
             streamCopyStatusBadge
+
+            Button {
+                appState.isShowingShortcutsSheet = true
+            } label: {
+                Text("?")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.75))
+                    .frame(width: 18, height: 18)
+                    .background(Color.white.opacity(0.08), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Keyboard Shortcuts (?)")
+            .accessibilityLabel("Keyboard Shortcuts")
         }
     }
 

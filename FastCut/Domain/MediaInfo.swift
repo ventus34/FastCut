@@ -1,6 +1,112 @@
 import CoreMedia
 import Foundation
 
+public enum OutputContainer: String, CaseIterable, Identifiable, Sendable {
+    case mp4
+    case mov
+    case m4v
+    case mkv
+    case webm
+
+    public var id: String { rawValue }
+    public var fileExtension: String { rawValue }
+
+    public var displayName: String {
+        rawValue.uppercased()
+    }
+
+    public var supportsFaststart: Bool {
+        self == .mp4 || self == .m4v
+    }
+
+    public var supportedVideoCodecs: Set<String> {
+        switch self {
+        case .mp4, .m4v:
+            return ["h264", "hevc", "h265", "mpeg4", "av1"]
+        case .mov:
+            return ["h264", "hevc", "h265", "prores", "mpeg4"]
+        case .mkv:
+            return ["h264", "hevc", "h265", "prores", "mpeg4", "vp8", "vp9", "av1"]
+        case .webm:
+            return ["vp8", "vp9", "av1"]
+        }
+    }
+
+    public var supportedAudioCodecs: Set<String> {
+        switch self {
+        case .mp4, .m4v:
+            return ["aac", "ac3", "eac3", "alac", "mp3", "opus"]
+        case .mov:
+            return ["aac", "alac", "ac3", "eac3", "mp3", "pcm_s16le", "pcm_s24le", "pcm_s16be", "pcm_s24be", "pcm_f32le"]
+        case .mkv:
+            return ["aac", "ac3", "eac3", "alac", "mp3", "opus", "flac", "vorbis", "dts", "pcm_s16le", "pcm_s24le", "pcm_s16be", "pcm_s24be", "pcm_f32le"]
+        case .webm:
+            return ["opus", "vorbis"]
+        }
+    }
+
+    public var supportedSubtitleCodecs: Set<String> {
+        switch self {
+        case .mp4, .m4v, .mov:
+            return ["mov_text", "tx3g"]
+        case .mkv:
+            return ["subrip", "srt", "ass", "ssa", "mov_text", "webvtt", "hdmv_pgs_subtitle"]
+        case .webm:
+            return ["webvtt"]
+        }
+    }
+}
+
+public enum AudioExtractContainer: String, Equatable, Sendable {
+    case m4a
+    case mp3
+    case opus
+    case flac
+    case wav
+    case ac3
+    case mka
+    case mov
+
+    public var fileExtension: String { rawValue }
+
+    public var displayName: String {
+        rawValue.uppercased()
+    }
+
+    public static func preferred(for audioStreams: [AudioStreamInfo]) -> AudioExtractContainer? {
+        guard !audioStreams.isEmpty else { return nil }
+        if audioStreams.count > 1 {
+            let allMP4Friendly = audioStreams.allSatisfy {
+                let c = $0.codecName.lowercased()
+                return c == "aac" || c == "alac"
+            }
+            return allMP4Friendly ? .m4a : .mka
+        }
+
+        let codec = audioStreams[0].codecName.lowercased()
+        switch codec {
+        case "aac", "alac":
+            return .m4a
+        case "mp3":
+            return .mp3
+        case "opus":
+            return .opus
+        case "flac":
+            return .flac
+        case "ac3", "eac3":
+            return .ac3
+        case "pcm_s16le", "pcm_s24le", "pcm_f32le":
+            return .wav
+        case "pcm_s16be", "pcm_s24be":
+            return .mov
+        case "vorbis", "dts":
+            return .mka
+        default:
+            return .mka
+        }
+    }
+}
+
 public enum HDRFormat: String, Equatable, Hashable, Sendable {
     case sdr
     case hlg
@@ -107,6 +213,7 @@ public struct VideoStreamInfo: Equatable, Sendable {
         case "mpeg4": return "MPEG-4"
         case "av1": return "AV1"
         case "vp9": return "VP9"
+        case "vp8": return "VP8"
         default: return codecName.uppercased()
         }
     }
@@ -172,8 +279,24 @@ public struct AudioStreamInfo: Equatable, Sendable {
         case "mp3": return "MP3"
         case "opus": return "Opus"
         case "flac": return "FLAC"
+        case "vorbis": return "Vorbis"
+        case "dts": return "DTS"
         default: return codecName.uppercased()
         }
+    }
+
+    public var detailDescription: String {
+        var parts = [displayCodecName]
+        if let channels {
+            parts.append(channels == 1 ? "Mono" : (channels == 2 ? "Stereo" : "\(channels)ch"))
+        }
+        if let sampleRate {
+            parts.append("\(sampleRate / 1000) kHz")
+        }
+        if let language, !language.isEmpty, language != "und" {
+            parts.append(language.uppercased())
+        }
+        return parts.joined(separator: " · ")
     }
 }
 
@@ -203,7 +326,8 @@ public struct AuxiliaryStreamInfo: Equatable, Sendable {
 }
 
 public struct MediaInfo: Equatable, Sendable {
-    public static let supportedMVPExtensions: Set<String> = ["mp4", "mov", "m4v"]
+    public static let supportedAVPlayerExtensions: Set<String> = ["mp4", "mov", "m4v"]
+    public static let supportedStreamCopyExtensions: Set<String> = ["mp4", "mov", "m4v", "mkv", "webm", "ts", "mts"]
 
     public let url: URL
     public let formatName: String
@@ -246,18 +370,50 @@ public struct MediaInfo: Equatable, Sendable {
     public var containerExtension: String {
         let ext = url.pathExtension.lowercased()
         if !ext.isEmpty { return ext }
-        if formatName.lowercased().contains("mp4") { return "mp4" }
-        if formatName.lowercased().contains("mov") { return "mov" }
+        let lowered = formatName.lowercased()
+        if lowered.contains("matroska") { return "mkv" }
+        if lowered.contains("webm") { return "webm" }
+        if lowered.contains("mp4") { return "mp4" }
+        if lowered.contains("mov") { return "mov" }
         return ""
     }
 
+    public var isAVPlayerNativelyPlayable: Bool {
+        let ext = containerExtension
+        guard Self.supportedAVPlayerExtensions.contains(ext),
+              let codec = primaryVideo?.codecName.lowercased() else {
+            return false
+        }
+        return ["h264", "hevc", "h265", "prores", "mpeg4"].contains(codec)
+    }
+
     public var isSupportedContainer: Bool {
-        let ext = url.pathExtension.lowercased()
-        if Self.supportedMVPExtensions.contains(ext) {
+        isSupportedForStreamCopy
+    }
+
+    public var isSupportedForStreamCopy: Bool {
+        let ext = containerExtension
+        if Self.supportedStreamCopyExtensions.contains(ext) {
             return true
         }
-        let loweredFormat = formatName.lowercased()
-        return loweredFormat.contains("mp4") || loweredFormat.contains("mov")
+        let lowered = formatName.lowercased()
+        return lowered.contains("mp4")
+            || lowered.contains("mov")
+            || lowered.contains("matroska")
+            || lowered.contains("webm")
+            || lowered.contains("mpegts")
+    }
+
+    public var defaultOutputContainer: OutputContainer {
+        switch containerExtension {
+        case "mp4": return .mp4
+        case "mov": return .mov
+        case "m4v": return .m4v
+        case "mkv": return .mkv
+        case "webm": return .webm
+        case "ts", "mts", "avi": return .mkv
+        default: return .mp4
+        }
     }
 
     public var statusBarSummary: String {

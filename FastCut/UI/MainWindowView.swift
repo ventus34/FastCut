@@ -63,6 +63,22 @@ struct MainWindowView: View {
         ) {
             ExportSheetView(appState: appState)
         }
+        .sheet(
+            isPresented: Binding(
+                get: { appState.isShowingMergeSheet },
+                set: { if !$0 { appState.dismissMergeSheet() } }
+            )
+        ) {
+            MergeClipsSheetView(appState: appState)
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { appState.isShowingShortcutsSheet },
+                set: { appState.isShowingShortcutsSheet = $0 }
+            )
+        ) {
+            ShortcutsSheetView()
+        }
     }
 
     @ViewBuilder
@@ -73,7 +89,11 @@ struct MainWindowView: View {
             VStack(spacing: 0) {
                 VideoCanvasView(
                     player: appState.playbackController.player,
-                    playbackStatus: appState.playbackController.status
+                    playbackStatus: appState.playbackController.status,
+                    isPreviewOnly: appState.playbackController.isPreviewOnly,
+                    previewFrameImage: appState.previewFrameImage,
+                    isLoadingPreviewFrame: appState.isLoadingPreviewFrame,
+                    containerName: appState.mediaInfo?.containerExtension ?? ""
                 )
 
                 Rectangle()
@@ -100,15 +120,81 @@ struct MainWindowView: View {
                 .font(.system(size: 15, weight: .medium))
                 .foregroundStyle(.white.opacity(0.75))
 
-            Text("Lossless Stream Copy trimming for MP4, MOV, and M4V")
+            Text("Lossless Stream Copy trimming for MP4, MOV, M4V, MKV, and WebM")
                 .font(.system(size: 12))
                 .foregroundStyle(.white.opacity(0.45))
 
-            Button("Open Video…") {
-                appState.openVideoPicker()
+            HStack(spacing: 10) {
+                Button("Open Video…") {
+                    appState.openVideoPicker()
+                }
+                .keyboardShortcut(.defaultAction)
+
+                Button("Merge Videos…") {
+                    appState.openMergeSheet()
+                }
             }
-            .keyboardShortcut(.defaultAction)
             .padding(.top, 4)
+
+            resumeBanner
+        }
+    }
+
+    @ViewBuilder
+    private var resumeBanner: some View {
+        switch appState.resumeAvailability {
+        case .available(let saved):
+            HStack(spacing: 8) {
+                Button {
+                    appState.resumeLastSession()
+                } label: {
+                    Text("Resume “\(saved.sourceURL.lastPathComponent)” (\(saved.segments.count) seg)")
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .help(saved.sourcePath)
+
+                Button {
+                    appState.dismissResumePrompt()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10))
+                }
+                .buttonStyle(.borderless)
+                .help("Dismiss saved session")
+            }
+            .padding(.top, 4)
+
+        case .sourceModified(let saved):
+            HStack(spacing: 8) {
+                Text("Source modified since last session: \(saved.sourceURL.lastPathComponent)")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.orange)
+                Button("Resume Anyway") {
+                    appState.resumeLastSession()
+                }
+                .controlSize(.small)
+                Button("Dismiss") {
+                    appState.dismissResumePrompt()
+                }
+                .controlSize(.small)
+            }
+            .padding(.top, 4)
+
+        case .sourceMissing(let saved):
+            HStack(spacing: 8) {
+                Text("Last file unavailable: \(saved.sourceURL.lastPathComponent)")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.45))
+                Button("Dismiss") {
+                    appState.dismissResumePrompt()
+                }
+                .controlSize(.small)
+            }
+            .padding(.top, 4)
+
+        case .none:
+            EmptyView()
         }
     }
 
@@ -171,14 +257,14 @@ struct MainWindowView: View {
                 deckIconButton(
                     systemName: "minus.magnifyingglass",
                     disabled: appState.timelineZoom <= 1.01,
-                    help: "Zoom Out Timeline"
+                    help: "Zoom Out Timeline (⌘-)"
                 ) {
                     appState.zoomOut()
                 }
                 deckIconButton(
                     systemName: "plus.magnifyingglass",
                     disabled: appState.timelineZoom >= 31.9,
-                    help: "Zoom In Timeline"
+                    help: "Zoom In Timeline (⌘+)"
                 ) {
                     appState.zoomIn()
                 }
@@ -212,7 +298,7 @@ struct MainWindowView: View {
             }
             .buttonStyle(.plain)
             .disabled(appState.session == nil)
-            .help("Review Export Plan & Export Stream Copy (⌘S)")
+            .help("Review Export Plan & Export (⌘S)")
         }
         .padding(.horizontal, 16)
         .padding(.top, 8)

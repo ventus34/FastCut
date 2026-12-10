@@ -2,15 +2,20 @@ import CoreMedia
 import Foundation
 
 public struct ExportPlanner: Sendable {
-    public static let supportedVideoCodecs: Set<String> = ["h264", "hevc", "h265", "prores", "mpeg4"]
-    public static let supportedContainers: Set<String> = ["mp4", "mov", "m4v"]
+    public static let supportedVideoCodecs: Set<String> = [
+        "h264", "hevc", "h265", "prores", "mpeg4", "vp8", "vp9", "av1"
+    ]
+    public static let supportedContainers: Set<String> = ["mp4", "mov", "m4v", "mkv", "webm"]
 
     public static func makePlan(
         session: EditSession,
         mediaInfo: MediaInfo,
         keyframeIndex: KeyframeIndex?,
         outputURL: URL,
-        ffmpegAvailable: Bool
+        ffmpegAvailable: Bool,
+        operation: ExportOperation = .singleFile,
+        mode: ExportMode = .streamCopy,
+        outputContainer: OutputContainer? = nil
     ) -> ExportPlan {
         var blockingIssues: [ExportBlockingIssue] = []
         var warnings: [ExportWarning] = []
@@ -19,12 +24,34 @@ public struct ExportPlanner: Sendable {
             blockingIssues.append(.missingFFmpeg)
         }
 
-        if outputURL.standardizedFileURL == session.sourceURL.standardizedFileURL {
+        if operation != .separateSegments,
+           outputURL.standardizedFileURL == session.sourceURL.standardizedFileURL {
             blockingIssues.append(.outputMatchesSource)
         }
 
-        if session.segments.isEmpty || session.keptDuration <= .zero {
+        let effectiveSegments: [VideoSegment]
+        if operation == .remuxOnly {
+            effectiveSegments = session.sourceRange.duration > .zero
+                ? [VideoSegment(sourceRange: session.sourceRange)]
+                : []
+        } else {
+            effectiveSegments = session.segments
+        }
+
+        if effectiveSegments.isEmpty || (operation != .remuxOnly && session.keptDuration <= .zero) {
             blockingIssues.append(.noKeptSegments)
+        }
+
+        // Audio-only extraction branch
+        if operation == .extractAudio {
+            return makeAudioExtractPlan(
+                session: session,
+                mediaInfo: mediaInfo,
+                segments: effectiveSegments,
+                outputURL: outputURL,
+                blockingIssues: blockingIssues,
+                warnings: warnings
+            )
         }
 
         guard let primaryVideo = mediaInfo.primaryVideo else {
@@ -32,8 +59,13 @@ public struct ExportPlanner: Sendable {
             return ExportPlan(
                 sourceURL: session.sourceURL,
                 outputURL: outputURL,
-                mode: .streamCopy,
-                containerExtension: resolveContainerExtension(outputURL: outputURL, mediaInfo: mediaInfo),
+                operation: operation,
+                mode: mode,
+                containerExtension: resolveContainerExtension(
+                    outputURL: outputURL,
+                    mediaInfo: mediaInfo,
+                    outputContainer: outputContainer
+                ),
                 plannedSegments: [],
                 streamDecisions: [],
                 warnings: warnings,
@@ -43,17 +75,58 @@ public struct ExportPlanner: Sendable {
             )
         }
 
-        let containerExt = resolveContainerExtension(outputURL: outputURL, mediaInfo: mediaInfo)
-        if !supportedContainers.contains(containerExt) {
+        let resolvedContainer = resolveOutputContainer(
+            outputURL: outputURL,
+            mediaInfo: mediaInfo,
+            outputContainer: outputContainer
+        )
+        let containerExt = resolvedContainer?.fileExtension
+            ?? resolveContainerExtension(outputURL: outputURL, mediaInfo: mediaInfo, outputContainer: outputContainer)
+
+        guard let container = resolvedContainer, supportedContainers.contains(containerExt) else {
             blockingIssues.append(.unsupportedContainer(containerExt))
+            return ExportPlan(
+                sourceURL: session.sourceURL,
+                outputURL: outputURL,
+                operation: operation,
+                mode: mode,
+                containerExtension: containerExt,
+                plannedSegments: [],
+                streamDecisions: [],
+                warnings: warnings,
+                blockingIssues: blockingIssues,
+                requestedOutputDuration: session.keptDuration,
+                plannedOutputDuration: .zero
+            )
         }
 
         let videoCodec = primaryVideo.codecName.lowercased()
         if !supportedVideoCodecs.contains(videoCodec) {
             blockingIssues.append(.unsupportedCodec(primaryVideo.displayCodecName))
+        } else if !container.supportedVideoCodecs.contains(videoCodec) {
+            blockingIssues.append(
+                .incompatibleStreamForContainer(
+                    streamType: "video",
+                    codec: primaryVideo.displayCodecName,
+                    container: container.displayName
+                )
+            )
         }
 
-        let needsInteriorSnapping = session.segments.contains { seg in
+        // Validate Smart Cut constraints when experimental mode is chosen
+        if mode == .smartCutExperimental {
+            if operation == .remuxOnly {
+                blockingIssues.append(.smartCutUnsupported("Remux uses Stream Copy directly."))
+            } else if videoCodec != "h264" && videoCodec != "hevc" && videoCodec != "h265" {
+                blockingIssues.append(.smartCutUnsupported("Only H.264 and HEVC are supported in Smart Cut."))
+            } else if primaryVideo.hdrFormat != .sdr || (primaryVideo.bitDepth ?? 8) > 8 {
+                blockingIssues.append(.smartCutUnsupported("10-bit and HDR sources are restricted to lossless Stream Copy."))
+            } else if container == .webm {
+                blockingIssues.append(.smartCutUnsupported("WebM is not supported for Smart Cut."))
+            }
+        }
+
+        let needsInteriorSnapping = operation != .remuxOnly && effectiveSegments.contains { seg in
             !seg.start.isApproximatelyEqual(to: session.sourceRange.start)
                 || !seg.end.isApproximatelyEqual(to: session.sourceRange.end)
         }
@@ -62,54 +135,58 @@ public struct ExportPlanner: Sendable {
             blockingIssues.append(.missingKeyframeIndex)
         }
 
-        // Compute snapped planned segments
+        // Plan segments (snapped in Stream Copy, frame-exact in Smart Cut)
         var rawPlanned: [PlannedSegment] = []
-        if !session.segments.isEmpty && (!needsInteriorSnapping || (keyframeIndex != nil && keyframeIndex?.isEmpty == false)) {
-            for (idx, seg) in session.segments.enumerated() {
-                let actualStart: CMTime
-                if seg.start.isApproximatelyEqual(to: session.sourceRange.start) {
-                    actualStart = session.sourceRange.start
-                } else if let kf = keyframeIndex?.nearestAtOrBefore(seg.start) {
-                    actualStart = max(session.sourceRange.start, kf.pts)
-                } else {
-                    blockingIssues.append(.noAccessPointForCut(seg.start))
-                    continue
-                }
-
-                let actualEnd: CMTime
-                if seg.end.isApproximatelyEqual(to: session.sourceRange.end) {
-                    actualEnd = session.sourceRange.end
-                } else if let kf = keyframeIndex?.nearestAtOrAfter(seg.end) {
-                    actualEnd = min(session.sourceRange.end, kf.pts)
-                } else {
-                    actualEnd = session.sourceRange.end
-                }
-
-                if CMTimeCompare(actualEnd, actualStart) <= 0 {
-                    continue
-                }
-
-                rawPlanned.append(
-                    PlannedSegment(
-                        index: idx,
-                        requestedRange: seg.sourceRange,
-                        actualRange: CMTimeRange(start: actualStart, end: actualEnd)
+        if !effectiveSegments.isEmpty && (!needsInteriorSnapping || (keyframeIndex != nil && keyframeIndex?.isEmpty == false)) {
+            if mode == .smartCutExperimental {
+                for (idx, seg) in effectiveSegments.enumerated() {
+                    rawPlanned.append(
+                        PlannedSegment(index: idx, requestedRange: seg.sourceRange, actualRange: seg.sourceRange)
                     )
-                )
+                }
+            } else {
+                for (idx, seg) in effectiveSegments.enumerated() {
+                    let actualStart: CMTime
+                    if operation == .remuxOnly || seg.start.isApproximatelyEqual(to: session.sourceRange.start) {
+                        actualStart = session.sourceRange.start
+                    } else if let kf = keyframeIndex?.nearestAtOrBefore(seg.start) {
+                        actualStart = max(session.sourceRange.start, kf.pts)
+                    } else {
+                        blockingIssues.append(.noAccessPointForCut(seg.start))
+                        continue
+                    }
+
+                    let actualEnd: CMTime
+                    if operation == .remuxOnly || seg.end.isApproximatelyEqual(to: session.sourceRange.end) {
+                        actualEnd = session.sourceRange.end
+                    } else if let kf = keyframeIndex?.nearestAtOrAfter(seg.end) {
+                        actualEnd = min(session.sourceRange.end, kf.pts)
+                    } else {
+                        actualEnd = session.sourceRange.end
+                    }
+
+                    if CMTimeCompare(actualEnd, actualStart) <= 0 {
+                        continue
+                    }
+
+                    rawPlanned.append(
+                        PlannedSegment(
+                            index: idx,
+                            requestedRange: seg.sourceRange,
+                            actualRange: CMTimeRange(start: actualStart, end: actualEnd)
+                        )
+                    )
+                }
             }
         }
 
-        // Merge overlapping or touching snapped segments (e.g. cut shorter than 1 GOP)
+        // Merge overlapping or touching snapped segments (except separateSegments where segments stay discrete unless overlapping)
         var mergedPlanned: [PlannedSegment] = []
         var didMergeGOP = false
         for item in rawPlanned.sorted(by: { CMTimeCompare($0.actualRange.start, $1.actualRange.start) < 0 }) {
             guard let last = mergedPlanned.last else {
                 mergedPlanned.append(
-                    PlannedSegment(
-                        index: 0,
-                        requestedRange: item.requestedRange,
-                        actualRange: item.actualRange
-                    )
+                    PlannedSegment(index: 0, requestedRange: item.requestedRange, actualRange: item.actualRange)
                 )
                 continue
             }
@@ -148,7 +225,7 @@ public struct ExportPlanner: Sendable {
         }
 
         let hasShifts = mergedPlanned.contains { !$0.isExact }
-        if hasShifts {
+        if hasShifts && mode == .streamCopy {
             warnings.append(
                 ExportWarning(
                     code: "keyframe_snap",
@@ -157,7 +234,22 @@ public struct ExportPlanner: Sendable {
             )
         }
 
-        if primaryVideo.hasBFrames && needsInteriorSnapping {
+        var smartCutSummary: SmartCutSummary?
+        if mode == .smartCutExperimental && !mergedPlanned.isEmpty {
+            smartCutSummary = computeSmartCutSummary(
+                plannedSegments: mergedPlanned,
+                sourceRange: session.sourceRange,
+                keyframeIndex: keyframeIndex
+            )
+            warnings.append(
+                ExportWarning(
+                    code: "smart_cut_experimental",
+                    message: "Experimental Smart Cut re-encodes only partial GOPs at cut boundaries; interior frames remain untouched Stream Copy."
+                )
+            )
+        }
+
+        if primaryVideo.hasBFrames && needsInteriorSnapping && mode == .streamCopy {
             warnings.append(
                 ExportWarning(
                     code: "b_frames_open_gop_note",
@@ -175,7 +267,7 @@ public struct ExportPlanner: Sendable {
             )
         }
 
-        // Build explicit stream mapping decisions
+        // Stream mapping decisions respecting explicit audio selection & target container
         var streamDecisions: [StreamMappingDecision] = []
         streamDecisions.append(
             StreamMappingDecision(
@@ -183,7 +275,9 @@ public struct ExportPlanner: Sendable {
                 codecType: "video",
                 codecName: primaryVideo.displayCodecName,
                 included: true,
-                reason: "Primary video stream copied losslessly"
+                reason: mode == .smartCutExperimental
+                    ? "Primary video stream (Stream Copy interior, re-encoded boundary GOPs)"
+                    : "Primary video stream copied losslessly"
             )
         )
 
@@ -194,28 +288,62 @@ public struct ExportPlanner: Sendable {
                     codecType: "video",
                     codecName: extraVideo.displayCodecName,
                     included: false,
-                    reason: "Secondary video stream omitted in MVP"
+                    reason: "Secondary video stream omitted"
                 )
             )
         }
 
         for audio in mediaInfo.audioStreams {
-            streamDecisions.append(
-                StreamMappingDecision(
-                    streamIndex: audio.index,
-                    codecType: "audio",
-                    codecName: audio.displayCodecName,
-                    included: true,
-                    reason: "Audio track copied losslessly"
+            let userSelected = session.isAudioStreamSelected(audio.index)
+            let audioCodec = audio.codecName.lowercased()
+            let containerCompatible = container.supportedAudioCodecs.contains(audioCodec)
+
+            if !userSelected {
+                streamDecisions.append(
+                    StreamMappingDecision(
+                        streamIndex: audio.index,
+                        codecType: "audio",
+                        codecName: audio.displayCodecName,
+                        included: false,
+                        reason: "Deselected by user"
+                    )
                 )
-            )
+            } else if !containerCompatible {
+                blockingIssues.append(
+                    .incompatibleStreamForContainer(
+                        streamType: "audio",
+                        codec: audio.displayCodecName,
+                        container: container.displayName
+                    )
+                )
+                streamDecisions.append(
+                    StreamMappingDecision(
+                        streamIndex: audio.index,
+                        codecType: "audio",
+                        codecName: audio.displayCodecName,
+                        included: false,
+                        reason: "Incompatible with \(container.displayName)"
+                    )
+                )
+            } else {
+                streamDecisions.append(
+                    StreamMappingDecision(
+                        streamIndex: audio.index,
+                        codecType: "audio",
+                        codecName: audio.displayCodecName,
+                        included: true,
+                        reason: "Audio track copied losslessly"
+                    )
+                )
+            }
         }
 
         var omittedAuxNames: [String] = []
         for aux in mediaInfo.auxiliaryStreams {
             let codec = (aux.codecName ?? aux.codecType).lowercased()
-            let isMovText = aux.codecType == "subtitle" && (codec == "mov_text" || codec == "tx3g")
-            if isMovText {
+            let isSubtitle = aux.codecType == "subtitle"
+            let compatibleSub = isSubtitle && container.supportedSubtitleCodecs.contains(codec)
+            if compatibleSub && session.includeCompatibleSubtitles {
                 streamDecisions.append(
                     StreamMappingDecision(
                         streamIndex: aux.index,
@@ -233,7 +361,9 @@ public struct ExportPlanner: Sendable {
                         codecType: aux.codecType,
                         codecName: aux.codecName ?? aux.codecType,
                         included: false,
-                        reason: "Non-A/V auxiliary stream omitted for clean MP4/MOV stream-copy remux"
+                        reason: isSubtitle && !session.includeCompatibleSubtitles
+                            ? "Subtitles deselected by user"
+                            : "Auxiliary stream omitted for clean \(container.displayName) remux"
                     )
                 )
             }
@@ -244,30 +374,219 @@ public struct ExportPlanner: Sendable {
             warnings.append(
                 ExportWarning(
                     code: "omitted_auxiliary_streams",
-                    message: "Auxiliary stream(s) [\(joined)] will not be copied into the trimmed output."
+                    message: "Auxiliary stream(s) [\(joined)] will not be copied into the output."
                 )
             )
         }
 
-        let plannedDuration = mergedPlanned.reduce(CMTime.zero) { acc, seg in
-            CMTimeAdd(acc, seg.actualRange.duration)
+        let outputFileURLs: [URL]
+        if operation == .separateSegments {
+            let folder = outputURL.hasDirectoryPath ? outputURL : outputURL.deletingLastPathComponent()
+            let stem = session.sourceURL.deletingPathExtension().lastPathComponent
+            outputFileURLs = mergedPlanned.enumerated().map { idx, _ in
+                folder.appendingPathComponent(String(format: "%@_part%02d.%@", stem, idx + 1, containerExt))
+            }
+            if outputFileURLs.contains(where: { $0.standardizedFileURL == session.sourceURL.standardizedFileURL }) {
+                blockingIssues.append(.outputMatchesSource)
+            }
+        } else {
+            outputFileURLs = [outputURL]
+        }
+
+        let requestedDuration = effectiveSegments.reduce(CMTime.zero) { CMTimeAdd($0, $1.duration) }
+        let plannedDuration = mergedPlanned.reduce(CMTime.zero) { CMTimeAdd($0, $1.actualRange.duration) }
+
+        let estimatedBytes: Int64?
+        if let fileSize = mediaInfo.fileSize, fileSize > 0, mediaInfo.duration.seconds > 0 {
+            let ratio = min(1.05, max(0.0, plannedDuration.seconds / mediaInfo.duration.seconds))
+            estimatedBytes = Int64((Double(fileSize) * ratio).rounded())
+        } else {
+            estimatedBytes = nil
         }
 
         return ExportPlan(
             sourceURL: session.sourceURL,
             outputURL: outputURL,
-            mode: .streamCopy,
+            outputFileURLs: outputFileURLs,
+            operation: operation,
+            mode: mode,
             containerExtension: containerExt,
             plannedSegments: mergedPlanned,
             streamDecisions: streamDecisions,
             warnings: warnings,
             blockingIssues: blockingIssues,
-            requestedOutputDuration: session.keptDuration,
-            plannedOutputDuration: plannedDuration
+            requestedOutputDuration: requestedDuration,
+            plannedOutputDuration: plannedDuration,
+            estimatedOutputBytes: estimatedBytes,
+            smartCutSummary: smartCutSummary
         )
     }
 
-    private static func resolveContainerExtension(outputURL: URL, mediaInfo: MediaInfo) -> String {
+    private static func makeAudioExtractPlan(
+        session: EditSession,
+        mediaInfo: MediaInfo,
+        segments: [VideoSegment],
+        outputURL: URL,
+        blockingIssues: [ExportBlockingIssue],
+        warnings: [ExportWarning]
+    ) -> ExportPlan {
+        var issues = blockingIssues
+        var warns = warnings
+        var decisions: [StreamMappingDecision] = []
+
+        for v in mediaInfo.videoStreams {
+            decisions.append(
+                StreamMappingDecision(
+                    streamIndex: v.index,
+                    codecType: "video",
+                    codecName: v.displayCodecName,
+                    included: false,
+                    reason: "Omitted for audio-only extraction"
+                )
+            )
+        }
+
+        let selectedAudio = mediaInfo.audioStreams.filter { session.isAudioStreamSelected($0.index) }
+        for audio in mediaInfo.audioStreams {
+            let selected = session.isAudioStreamSelected(audio.index)
+            decisions.append(
+                StreamMappingDecision(
+                    streamIndex: audio.index,
+                    codecType: "audio",
+                    codecName: audio.displayCodecName,
+                    included: selected,
+                    reason: selected ? "Audio track extracted losslessly" : "Deselected by user"
+                )
+            )
+        }
+
+        if selectedAudio.isEmpty {
+            issues.append(.noAudioStreamsSelected)
+        }
+
+        let resolvedAudioContainer = AudioExtractContainer.preferred(for: selectedAudio)
+        let ext = resolvedAudioContainer?.fileExtension ?? "m4a"
+        let plannedSegments = segments.enumerated().map { idx, seg in
+            PlannedSegment(index: idx, requestedRange: seg.sourceRange, actualRange: seg.sourceRange)
+        }
+        let duration = plannedSegments.reduce(CMTime.zero) { CMTimeAdd($0, $1.actualRange.duration) }
+
+        if plannedSegments.count > 1 {
+            warns.append(
+                ExportWarning(
+                    code: "audio_concat",
+                    message: "Multiple kept segments will be joined losslessly into a single audio file."
+                )
+            )
+        }
+
+        let totalAudioBitrate = selectedAudio.compactMap(\.bitRate).reduce(0, +)
+        let estimatedBytes: Int64? = totalAudioBitrate > 0 && duration.seconds > 0
+            ? Int64((Double(totalAudioBitrate) / 8.0) * duration.seconds)
+            : nil
+
+        return ExportPlan(
+            sourceURL: session.sourceURL,
+            outputURL: outputURL,
+            outputFileURLs: [outputURL],
+            operation: .extractAudio,
+            mode: .streamCopy,
+            containerExtension: ext,
+            plannedSegments: plannedSegments,
+            streamDecisions: decisions,
+            warnings: warns,
+            blockingIssues: issues,
+            requestedOutputDuration: duration,
+            plannedOutputDuration: duration,
+            estimatedOutputBytes: estimatedBytes
+        )
+    }
+
+    private static func computeSmartCutSummary(
+        plannedSegments: [PlannedSegment],
+        sourceRange: CMTimeRange,
+        keyframeIndex: KeyframeIndex?
+    ) -> SmartCutSummary {
+        guard let keyframeIndex, !keyframeIndex.isEmpty else {
+            let total = plannedSegments.reduce(CMTime.zero) { CMTimeAdd($0, $1.actualRange.duration) }
+            return SmartCutSummary(streamCopiedDuration: total, reencodedBoundaryDuration: .zero, reencodedBoundaryCount: 0)
+        }
+
+        var copied = CMTime.zero
+        var reencoded = CMTime.zero
+        var boundaryCount = 0
+
+        for seg in plannedSegments {
+            let start = seg.actualRange.start
+            let end = seg.actualRange.end
+
+            let startOnKF = start.isApproximatelyEqual(to: sourceRange.start)
+                || (keyframeIndex.nearestAtOrBefore(start)?.pts.isApproximatelyEqual(to: start) ?? false)
+            let endOnKF = end.isApproximatelyEqual(to: sourceRange.end)
+                || (keyframeIndex.nearestAtOrAfter(end)?.pts.isApproximatelyEqual(to: end) ?? false)
+
+            let copyStart: CMTime
+            if startOnKF {
+                copyStart = start
+            } else if let nextKF = keyframeIndex.next(after: start), CMTimeCompare(nextKF.pts, end) < 0 {
+                copyStart = nextKF.pts
+                reencoded = CMTimeAdd(reencoded, CMTimeSubtract(copyStart, start))
+                boundaryCount += 1
+            } else {
+                // Entire short segment lies inside a single GOP
+                reencoded = CMTimeAdd(reencoded, seg.actualRange.duration)
+                boundaryCount += 1
+                continue
+            }
+
+            let copyEnd: CMTime
+            if endOnKF {
+                copyEnd = end
+            } else if let prevKF = keyframeIndex.nearestAtOrBefore(end), CMTimeCompare(prevKF.pts, copyStart) > 0 {
+                copyEnd = prevKF.pts
+                reencoded = CMTimeAdd(reencoded, CMTimeSubtract(end, copyEnd))
+                boundaryCount += 1
+            } else {
+                copyEnd = copyStart
+                reencoded = CMTimeAdd(reencoded, CMTimeSubtract(end, copyStart))
+                boundaryCount += 1
+            }
+
+            if CMTimeCompare(copyEnd, copyStart) > 0 {
+                copied = CMTimeAdd(copied, CMTimeSubtract(copyEnd, copyStart))
+            }
+        }
+
+        return SmartCutSummary(
+            streamCopiedDuration: copied,
+            reencodedBoundaryDuration: reencoded,
+            reencodedBoundaryCount: boundaryCount
+        )
+    }
+
+    private static func resolveOutputContainer(
+        outputURL: URL,
+        mediaInfo: MediaInfo,
+        outputContainer: OutputContainer?
+    ) -> OutputContainer? {
+        if let outputContainer {
+            return outputContainer
+        }
+        let ext = outputURL.pathExtension.lowercased()
+        if let fromURL = OutputContainer(rawValue: ext) {
+            return fromURL
+        }
+        return mediaInfo.defaultOutputContainer
+    }
+
+    private static func resolveContainerExtension(
+        outputURL: URL,
+        mediaInfo: MediaInfo,
+        outputContainer: OutputContainer?
+    ) -> String {
+        if let outputContainer {
+            return outputContainer.fileExtension
+        }
         let outExt = outputURL.pathExtension.lowercased()
         if !outExt.isEmpty {
             return outExt

@@ -4,6 +4,7 @@ import AppKit
 public final class KeyboardMonitor {
     public struct Actions {
         public let togglePlayPause: () -> Void
+        public let toggleSkipRemoved: () -> Void
         public let previousFrame: () -> Void
         public let nextFrame: () -> Void
         public let jumpBackward: () -> Void
@@ -19,13 +20,19 @@ public final class KeyboardMonitor {
         public let redo: () -> Void
         public let openExport: () -> Void
         public let openFile: () -> Void
+        public let openMerge: () -> Void
         public let jumpStart: () -> Void
         public let jumpEnd: () -> Void
+        public let zoomIn: () -> Void
+        public let zoomOut: () -> Void
+        public let resetZoom: () -> Void
+        public let toggleShortcuts: () -> Void
         public let toggleFullScreen: () -> Void
         public let shouldIgnoreEvents: () -> Bool
 
         public init(
             togglePlayPause: @escaping () -> Void,
+            toggleSkipRemoved: @escaping () -> Void = {},
             previousFrame: @escaping () -> Void,
             nextFrame: @escaping () -> Void,
             jumpBackward: @escaping () -> Void,
@@ -41,12 +48,18 @@ public final class KeyboardMonitor {
             redo: @escaping () -> Void,
             openExport: @escaping () -> Void,
             openFile: @escaping () -> Void,
+            openMerge: @escaping () -> Void = {},
             jumpStart: @escaping () -> Void,
             jumpEnd: @escaping () -> Void,
+            zoomIn: @escaping () -> Void = {},
+            zoomOut: @escaping () -> Void = {},
+            resetZoom: @escaping () -> Void = {},
+            toggleShortcuts: @escaping () -> Void = {},
             toggleFullScreen: @escaping () -> Void,
             shouldIgnoreEvents: @escaping () -> Bool = { false }
         ) {
             self.togglePlayPause = togglePlayPause
+            self.toggleSkipRemoved = toggleSkipRemoved
             self.previousFrame = previousFrame
             self.nextFrame = nextFrame
             self.jumpBackward = jumpBackward
@@ -62,8 +75,13 @@ public final class KeyboardMonitor {
             self.redo = redo
             self.openExport = openExport
             self.openFile = openFile
+            self.openMerge = openMerge
             self.jumpStart = jumpStart
             self.jumpEnd = jumpEnd
+            self.zoomIn = zoomIn
+            self.zoomOut = zoomOut
+            self.resetZoom = resetZoom
+            self.toggleShortcuts = toggleShortcuts
             self.toggleFullScreen = toggleFullScreen
             self.shouldIgnoreEvents = shouldIgnoreEvents
         }
@@ -122,6 +140,18 @@ public final class KeyboardMonitor {
             case "o":
                 if !event.isARepeat { actions.openFile() }
                 return nil
+            case "=", "+":
+                actions.zoomIn()
+                return nil
+            case "-":
+                actions.zoomOut()
+                return nil
+            case "0":
+                if !event.isARepeat { actions.resetZoom() }
+                return nil
+            case "/":
+                if !event.isARepeat { actions.toggleShortcuts() }
+                return nil
             default:
                 return event
             }
@@ -133,10 +163,18 @@ public final class KeyboardMonitor {
                 if !event.isARepeat { actions.redo() }
                 return nil
             }
+            if key == "m" {
+                if !event.isARepeat { actions.openMerge() }
+                return nil
+            }
             return event
         }
 
         if relevantModifiers == .shift {
+            if event.characters == "?" {
+                if !event.isARepeat { actions.toggleShortcuts() }
+                return nil
+            }
             switch event.keyCode {
             case 123: // Shift + Left Arrow
                 actions.jumpBackward()
@@ -202,8 +240,14 @@ public final class KeyboardMonitor {
         case "k":
             if !event.isARepeat { actions.keepOnlySelection() }
             return nil
+        case "p":
+            if !event.isARepeat { actions.toggleSkipRemoved() }
+            return nil
         case "f":
             if !event.isARepeat { actions.toggleFullScreen() }
+            return nil
+        case "?":
+            if !event.isARepeat { actions.toggleShortcuts() }
             return nil
         default:
             return event

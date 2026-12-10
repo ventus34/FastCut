@@ -12,6 +12,9 @@ final class ExporterIntegrationTests {
     private let runner = ProcessRunner()
     private let probe: MediaProbe
     private let exporter: StreamCopyExporter
+    private let smartCutExporter: SmartCutExporter
+    private let merger: StreamCopyMerger
+    private let frameExtractor: FramePreviewExtractor
 
     init() throws {
         tempDir = FileManager.default.temporaryDirectory
@@ -22,6 +25,9 @@ final class ExporterIntegrationTests {
         ffprobeURL = try #require(ToolLocator.locate("ffprobe"), "ffprobe must be installed to run integration tests")
         probe = MediaProbe(runner: runner, ffprobeURL: ffprobeURL)
         exporter = StreamCopyExporter(runner: runner, probe: probe, ffmpegURL: ffmpegURL, ffprobeURL: ffprobeURL)
+        smartCutExporter = SmartCutExporter(runner: runner, probe: probe, ffmpegURL: ffmpegURL, ffprobeURL: ffprobeURL)
+        merger = StreamCopyMerger(runner: runner, probe: probe, ffmpegURL: ffmpegURL, ffprobeURL: ffprobeURL)
+        frameExtractor = FramePreviewExtractor(runner: runner, ffmpegURL: ffmpegURL)
     }
 
     deinit {
@@ -47,12 +53,11 @@ final class ExporterIntegrationTests {
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
-    // MARK: - Tests
+    // MARK: - V0.1 Core Stream Copy Tests
 
     @Test
     func h264AACClosedGOPSingleTrimAndMultiSegmentCut() async throws {
         let source = tempDir.appendingPathComponent("h264_closed.mp4")
-        // 6s video with forced 1s keyframes (GOP=30 at 30fps) + AAC audio
         try await generateFixture(args: [
             "-f", "lavfi", "-i", "testsrc=duration=6:size=640x360:rate=30",
             "-f", "lavfi", "-i", "sine=frequency=440:duration=6:sample_rate=48000",
@@ -116,7 +121,6 @@ final class ExporterIntegrationTests {
         #expect(abs(multiResult.verifiedMediaInfo.duration.seconds - 4.0) < 0.2)
         try await verifyDecodeClean(url: multiOut)
 
-        // Source remains untouched byte-for-byte
         #expect(try sha256(of: source) == sourceHashBefore)
     }
 
@@ -314,5 +318,203 @@ final class ExporterIntegrationTests {
         let contents = try FileManager.default.contentsOfDirectory(atPath: subDir.path)
         let leftoverTemps = contents.filter { $0.hasPrefix(".fastcut-tmp-") }
         #expect(leftoverTemps.isEmpty)
+    }
+
+    // MARK: - V0.2 & V0.3 Extended Operations Tests
+
+    @Test
+    func mkvStreamCopyPreviewFrameAndRemuxToMP4() async throws {
+        let source = tempDir.appendingPathComponent("sample.mkv")
+        try await generateFixture(args: [
+            "-f", "lavfi", "-i", "testsrc=duration=5:size=640x360:rate=30",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=5:sample_rate=48000",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-bf", "0",
+            "-g", "30", "-keyint_min", "30", "-sc_threshold", "0",
+            "-c:a", "aac",
+            source.path
+        ])
+
+        let info = try await probe.probe(url: source)
+        #expect(!info.isAVPlayerNativelyPlayable)
+        #expect(info.isSupportedForStreamCopy)
+
+        // On-demand PNG frame preview for MKV
+        let frameData = try await frameExtractor.extractFrameData(url: source, at: CMTime(seconds: 2.0, preferredTimescale: 600))
+        #expect(frameData.count > 100)
+        // PNG magic bytes: 89 50 4E 47
+        #expect(Array(frameData.prefix(4)) == [0x89, 0x50, 0x4E, 0x47])
+
+        // 1. Multi-cut MKV -> MKV
+        let index = try await KeyframeIndex.build(for: source, mediaInfo: info, runner: runner, ffprobeURL: ffprobeURL)
+        var session = EditSession(sourceURL: source, duration: info.duration)
+        session.removeRange(CMTimeRange(start: CMTime(seconds: 2, preferredTimescale: 1000), end: CMTime(seconds: 3, preferredTimescale: 1000)))
+
+        let mkvOut = tempDir.appendingPathComponent("trimmed.mkv")
+        let mkvPlan = ExportPlanner.makePlan(
+            session: session,
+            mediaInfo: info,
+            keyframeIndex: index,
+            outputURL: mkvOut,
+            ffmpegAvailable: true,
+            operation: .singleFile,
+            outputContainer: .mkv
+        )
+        #expect(mkvPlan.canExport)
+        let mkvResult = try await exporter.export(plan: mkvPlan, sourceRange: session.sourceRange) { _ in }
+        #expect(abs(mkvResult.verifiedMediaInfo.duration.seconds - 4.0) < 0.25)
+        try await verifyDecodeClean(url: mkvOut)
+
+        // 2. Lossless Remux MKV -> MP4
+        let remuxOut = tempDir.appendingPathComponent("remuxed.mp4")
+        let remuxPlan = ExportPlanner.makePlan(
+            session: session,
+            mediaInfo: info,
+            keyframeIndex: index,
+            outputURL: remuxOut,
+            ffmpegAvailable: true,
+            operation: .remuxOnly,
+            outputContainer: .mp4
+        )
+        #expect(remuxPlan.canExport)
+        let remuxResult = try await exporter.export(plan: remuxPlan, sourceRange: session.sourceRange) { _ in }
+        #expect(remuxResult.verifiedMediaInfo.primaryVideo?.codecName == "h264")
+        #expect(abs(remuxResult.verifiedMediaInfo.duration.seconds - 5.0) < 0.2)
+        try await verifyDecodeClean(url: remuxOut)
+    }
+
+    @Test
+    func separateSegmentsAndLosslessAudioExtraction() async throws {
+        let source = tempDir.appendingPathComponent("multi_ops.mp4")
+        try await generateFixture(args: [
+            "-f", "lavfi", "-i", "testsrc=duration=6:size=640x360:rate=30",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=6:sample_rate=48000",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-bf", "0",
+            "-g", "30", "-keyint_min", "30", "-sc_threshold", "0",
+            "-c:a", "aac",
+            source.path
+        ])
+
+        let info = try await probe.probe(url: source)
+        let index = try await KeyframeIndex.build(for: source, mediaInfo: info, runner: runner, ffprobeURL: ffprobeURL)
+
+        var session = EditSession(sourceURL: source, duration: info.duration)
+        session.removeRange(CMTimeRange(start: CMTime(seconds: 2, preferredTimescale: 1000), end: CMTime(seconds: 4, preferredTimescale: 1000)))
+
+        // 1. Separate segments
+        let segDir = tempDir.appendingPathComponent("segments_out", isDirectory: true)
+        try FileManager.default.createDirectory(at: segDir, withIntermediateDirectories: true)
+
+        let sepPlan = ExportPlanner.makePlan(
+            session: session,
+            mediaInfo: info,
+            keyframeIndex: index,
+            outputURL: segDir,
+            ffmpegAvailable: true,
+            operation: .separateSegments,
+            outputContainer: .mp4
+        )
+        #expect(sepPlan.canExport)
+        let sepResult = try await exporter.export(plan: sepPlan, sourceRange: session.sourceRange) { _ in }
+        #expect(sepResult.outputURLs.count == 2)
+        for segURL in sepResult.outputURLs {
+            #expect(FileManager.default.fileExists(atPath: segURL.path))
+            try await verifyDecodeClean(url: segURL)
+        }
+
+        // 2. Lossless Audio Extraction (.m4a)
+        let audioOut = tempDir.appendingPathComponent("extracted.m4a")
+        let audioPlan = ExportPlanner.makePlan(
+            session: session,
+            mediaInfo: info,
+            keyframeIndex: index,
+            outputURL: audioOut,
+            ffmpegAvailable: true,
+            operation: .extractAudio
+        )
+        #expect(audioPlan.canExport)
+        let audioResult = try await exporter.export(plan: audioPlan, sourceRange: session.sourceRange) { _ in }
+        #expect(audioResult.verifiedMediaInfo.videoStreams.isEmpty)
+        #expect(audioResult.verifiedMediaInfo.audioStreams.count == 1)
+        #expect(audioResult.verifiedMediaInfo.audioStreams[0].codecName == "aac")
+        try await verifyDecodeClean(url: audioOut)
+    }
+
+    @Test
+    func streamCopyMergeJoinsCompatibleClipsWithUnicodePaths() async throws {
+        let clip1 = tempDir.appendingPathComponent("część '1'.mp4")
+        let clip2 = tempDir.appendingPathComponent("część '2'.mp4")
+        for (url, freq) in [(clip1, 440), (clip2, 660)] {
+            try await generateFixture(args: [
+                "-f", "lavfi", "-i", "testsrc=duration=2:size=640x360:rate=30",
+                "-f", "lavfi", "-i", "sine=frequency=\(freq):duration=2:sample_rate=48000",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "30",
+                "-c:a", "aac",
+                url.path
+            ])
+        }
+
+        let info1 = try await probe.probe(url: clip1)
+        let info2 = try await probe.probe(url: clip2)
+        let mergedOut = tempDir.appendingPathComponent("połączony 'film'.mp4")
+
+        let plan = MergePlanner.makePlan(
+            clips: [MergeClip(url: clip1, mediaInfo: info1), MergeClip(url: clip2, mediaInfo: info2)],
+            outputURL: mergedOut,
+            ffmpegAvailable: true
+        )
+        #expect(plan.canMerge)
+
+        let result = try await merger.merge(plan: plan) { _ in }
+        #expect(abs(result.verifiedMediaInfo.duration.seconds - 4.0) < 0.2)
+        #expect(result.verifiedMediaInfo.audioStreams.count == 1)
+        try await verifyDecodeClean(url: mergedOut)
+    }
+
+    @Test
+    func experimentalSmartCutReencodesOnlyBoundariesAndDecodesCleanly() async throws {
+        let source = tempDir.appendingPathComponent("smartcut_src.mp4")
+        // 6s video with 2s GOP (keyframes at 0, 2, 4s)
+        try await generateFixture(args: [
+            "-f", "lavfi", "-i", "testsrc=duration=6:size=640x360:rate=30",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=6:sample_rate=48000",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-bf", "0",
+            "-g", "60", "-keyint_min", "60", "-sc_threshold", "0",
+            "-c:a", "aac", "-b:a", "192k",
+            source.path
+        ])
+
+        let info = try await probe.probe(url: source)
+        let index = try await KeyframeIndex.build(for: source, mediaInfo: info, runner: runner, ffprobeURL: ffprobeURL)
+
+        // Keep [1.5s, 4.5s) -> crosses keyframes at 2s and 4s!
+        var session = EditSession(sourceURL: source, duration: info.duration)
+        session.removeRange(CMTimeRange(start: .zero, end: CMTime(seconds: 1.5, preferredTimescale: 1000)))
+        session.removeRange(CMTimeRange(start: CMTime(seconds: 4.5, preferredTimescale: 1000), end: info.duration))
+
+        let out = tempDir.appendingPathComponent("smartcut_out.mp4")
+        let plan = ExportPlanner.makePlan(
+            session: session,
+            mediaInfo: info,
+            keyframeIndex: index,
+            outputURL: out,
+            ffmpegAvailable: true,
+            operation: .singleFile,
+            mode: .smartCutExperimental,
+            outputContainer: .mp4
+        )
+        #expect(plan.canExport)
+        #expect(plan.smartCutSummary != nil)
+
+        let result = try await smartCutExporter.export(
+            plan: plan,
+            mediaInfo: info,
+            keyframeIndex: index,
+            sourceRange: session.sourceRange
+        ) { _ in }
+
+        #expect(abs(result.verifiedMediaInfo.duration.seconds - 3.0) < 0.2)
+        #expect(result.verifiedMediaInfo.primaryVideo?.codecName == "h264")
+        #expect(result.verifiedMediaInfo.audioStreams.count == 1)
+        try await verifyDecodeClean(url: out)
     }
 }

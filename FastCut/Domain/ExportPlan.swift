@@ -1,13 +1,57 @@
 import CoreMedia
 import Foundation
 
-public enum ExportMode: String, Equatable, Sendable {
+public enum ExportOperation: String, CaseIterable, Identifiable, Sendable {
+    case singleFile
+    case separateSegments
+    case extractAudio
+    case remuxOnly
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .singleFile: return "Single File"
+        case .separateSegments: return "Segments"
+        case .extractAudio: return "Audio Only"
+        case .remuxOnly: return "Remux"
+        }
+    }
+}
+
+public enum ExportMode: String, CaseIterable, Identifiable, Sendable {
     case streamCopy
+    case smartCutExperimental
+
+    public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
         case .streamCopy: return "Stream Copy"
+        case .smartCutExperimental: return "Smart Cut (Experimental)"
         }
+    }
+}
+
+public struct SmartCutSummary: Equatable, Sendable {
+    public let streamCopiedDuration: CMTime
+    public let reencodedBoundaryDuration: CMTime
+    public let reencodedBoundaryCount: Int
+
+    public init(
+        streamCopiedDuration: CMTime,
+        reencodedBoundaryDuration: CMTime,
+        reencodedBoundaryCount: Int
+    ) {
+        self.streamCopiedDuration = streamCopiedDuration
+        self.reencodedBoundaryDuration = reencodedBoundaryDuration
+        self.reencodedBoundaryCount = reencodedBoundaryCount
+    }
+
+    public var streamCopyPercentage: Double {
+        let total = streamCopiedDuration.seconds + reencodedBoundaryDuration.seconds
+        guard total > 0 else { return 100 }
+        return min(100, max(0, (streamCopiedDuration.seconds / total) * 100.0))
     }
 }
 
@@ -93,6 +137,9 @@ public enum ExportBlockingIssue: Equatable, Sendable {
     case noAccessPointForCut(CMTime)
     case outputMatchesSource
     case unsupportedCodec(String)
+    case incompatibleStreamForContainer(streamType: String, codec: String, container: String)
+    case noAudioStreamsSelected
+    case smartCutUnsupported(String)
 
     public var message: String {
         switch self {
@@ -101,7 +148,7 @@ public enum ExportBlockingIssue: Equatable, Sendable {
         case .missingFFmpeg:
             return "FFmpeg executable was not found."
         case .unsupportedContainer(let ext):
-            return "Container “\(ext.isEmpty ? "unknown" : ext)” is not supported for Stream Copy in MVP."
+            return "Container “\(ext.isEmpty ? "unknown" : ext)” is not supported for this export."
         case .noVideoStream:
             return "Source file has no readable video stream."
         case .missingKeyframeIndex:
@@ -111,7 +158,13 @@ public enum ExportBlockingIssue: Equatable, Sendable {
         case .outputMatchesSource:
             return "Output path cannot overwrite the source file."
         case .unsupportedCodec(let codec):
-            return "Video codec “\(codec)” is not validated for Stream Copy in MVP."
+            return "Video codec “\(codec)” is not supported for this operation."
+        case .incompatibleStreamForContainer(let streamType, let codec, let container):
+            return "\(streamType.capitalized) codec “\(codec)” cannot be stream-copied into \(container.uppercased())."
+        case .noAudioStreamsSelected:
+            return "No audio streams are available or selected for audio extraction."
+        case .smartCutUnsupported(let reason):
+            return "Experimental Smart Cut unavailable: \(reason)"
         }
     }
 
@@ -122,7 +175,7 @@ public enum ExportBlockingIssue: Equatable, Sendable {
         case .missingFFmpeg:
             return "Install FFmpeg (e.g. brew install ffmpeg) or set FASTCUT_FFMPEG_PATH."
         case .unsupportedContainer:
-            return "MVP supports MP4, MOV, and M4V containers."
+            return "Supported output containers are MP4, MOV, M4V, MKV, and WebM (depending on codecs)."
         case .noVideoStream:
             return "Open a valid video file."
         case .missingKeyframeIndex:
@@ -132,7 +185,13 @@ public enum ExportBlockingIssue: Equatable, Sendable {
         case .outputMatchesSource:
             return "Choose a different file name or folder."
         case .unsupportedCodec:
-            return "MVP Stream Copy supports H.264, HEVC, ProRes, and MPEG-4."
+            return "Try MKV container for wider codec compatibility."
+        case .incompatibleStreamForContainer:
+            return "Switch the output container (for example MKV) or deselect the incompatible track."
+        case .noAudioStreamsSelected:
+            return "Select at least one audio stream or use a source file with audio."
+        case .smartCutUnsupported:
+            return "Use lossless Stream Copy mode instead."
         }
     }
 }
@@ -140,6 +199,8 @@ public enum ExportBlockingIssue: Equatable, Sendable {
 public struct ExportPlan: Equatable, Sendable {
     public let sourceURL: URL
     public let outputURL: URL
+    public let outputFileURLs: [URL]
+    public let operation: ExportOperation
     public let mode: ExportMode
     public let containerExtension: String
     public let plannedSegments: [PlannedSegment]
@@ -148,10 +209,14 @@ public struct ExportPlan: Equatable, Sendable {
     public let blockingIssues: [ExportBlockingIssue]
     public let requestedOutputDuration: CMTime
     public let plannedOutputDuration: CMTime
+    public let estimatedOutputBytes: Int64?
+    public let smartCutSummary: SmartCutSummary?
 
     public init(
         sourceURL: URL,
         outputURL: URL,
+        outputFileURLs: [URL] = [],
+        operation: ExportOperation = .singleFile,
         mode: ExportMode = .streamCopy,
         containerExtension: String,
         plannedSegments: [PlannedSegment],
@@ -159,10 +224,14 @@ public struct ExportPlan: Equatable, Sendable {
         warnings: [ExportWarning],
         blockingIssues: [ExportBlockingIssue],
         requestedOutputDuration: CMTime,
-        plannedOutputDuration: CMTime
+        plannedOutputDuration: CMTime,
+        estimatedOutputBytes: Int64? = nil,
+        smartCutSummary: SmartCutSummary? = nil
     ) {
         self.sourceURL = sourceURL
         self.outputURL = outputURL
+        self.outputFileURLs = outputFileURLs.isEmpty ? [outputURL] : outputFileURLs
+        self.operation = operation
         self.mode = mode
         self.containerExtension = containerExtension
         self.plannedSegments = plannedSegments
@@ -171,6 +240,8 @@ public struct ExportPlan: Equatable, Sendable {
         self.blockingIssues = blockingIssues
         self.requestedOutputDuration = requestedOutputDuration
         self.plannedOutputDuration = plannedOutputDuration
+        self.estimatedOutputBytes = estimatedOutputBytes
+        self.smartCutSummary = smartCutSummary
     }
 
     public var canExport: Bool {
@@ -178,7 +249,7 @@ public struct ExportPlan: Equatable, Sendable {
     }
 
     public var requiresConcatenation: Bool {
-        plannedSegments.count > 1
+        operation != .separateSegments && plannedSegments.count > 1
     }
 
     public var hasBoundaryShifts: Bool {

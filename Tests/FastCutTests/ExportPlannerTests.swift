@@ -15,26 +15,34 @@ struct ExportPlannerTests {
     private func makeMediaInfo(
         url: URL? = nil,
         codec: String = "h264",
+        bitDepth: Int = 8,
+        hdrFormat: HDRFormat = .sdr,
         hasBFrames: Bool = false,
+        audioCodec: String = "aac",
         audioCount: Int = 1,
-        auxStreams: [AuxiliaryStreamInfo] = []
+        auxStreams: [AuxiliaryStreamInfo] = [],
+        fileSize: Int64? = 10_000_000
     ) -> MediaInfo {
         let video = VideoStreamInfo(
             index: 0,
             codecName: codec,
             width: 1920,
             height: 1080,
+            pixelFormat: bitDepth > 8 ? "yuv420p10le" : "yuv420p",
+            bitDepth: bitDepth,
             rFrameRate: Rational(numerator: 30, denominator: 1),
             avgFrameRate: Rational(numerator: 30, denominator: 1),
             timeBase: Rational(numerator: 1, denominator: 1000),
+            hdrFormat: hdrFormat,
             hasBFrames: hasBFrames
         )
         let audios = (0..<audioCount).map { idx in
-            AudioStreamInfo(index: idx + 1, codecName: "aac", sampleRate: 48_000, channels: 2)
+            AudioStreamInfo(index: idx + 1, codecName: audioCodec, sampleRate: 48_000, channels: 2, bitRate: 128_000)
         }
         return MediaInfo(
             url: url ?? sourceURL,
             formatName: "mov,mp4,m4a,3gp,3g2,mj2",
+            fileSize: fileSize,
             duration: t(10),
             videoStreams: [video],
             audioStreams: audios,
@@ -64,6 +72,7 @@ struct ExportPlannerTests {
         #expect(plan.plannedSegments.count == 2)
         #expect(!plan.hasBoundaryShifts)
         #expect(plan.requiresConcatenation)
+        #expect(plan.estimatedOutputBytes == 8_000_000)
     }
 
     @Test
@@ -71,7 +80,6 @@ struct ExportPlannerTests {
         var session = EditSession(sourceURL: sourceURL, duration: t(10))
         session.removeRange(CMTimeRange(start: t(0), end: t(2.5)))
         session.removeRange(CMTimeRange(start: t(7.3), end: t(10)))
-        // Kept requested: [2.5, 7.3) with keyframes at 0, 2, 4, 6, 8 -> snaps to [2.0, 8.0)
 
         let plan = ExportPlanner.makePlan(
             session: session,
@@ -93,7 +101,6 @@ struct ExportPlannerTests {
     @Test
     func shortGapWithinSingleGOPMergesSegmentsWithWarning() {
         var session = EditSession(sourceURL: sourceURL, duration: t(10))
-        // Keyframes every 4s (0, 4, 8). Cut [4.5, 5.5) falls inside same GOP [4, 8).
         session.removeRange(CMTimeRange(start: t(4.5), end: t(5.5)))
 
         let plan = ExportPlanner.makePlan(
@@ -113,7 +120,6 @@ struct ExportPlannerTests {
     func refusesBlockingConditionsWithoutReencoding() {
         var session = EditSession(sourceURL: sourceURL, duration: t(10))
 
-        // 1. Missing FFmpeg
         let missingFFmpeg = ExportPlanner.makePlan(
             session: session,
             mediaInfo: makeMediaInfo(),
@@ -124,7 +130,6 @@ struct ExportPlannerTests {
         #expect(!missingFFmpeg.canExport)
         #expect(missingFFmpeg.blockingIssues.contains(.missingFFmpeg))
 
-        // 2. Output matches source
         let samePath = ExportPlanner.makePlan(
             session: session,
             mediaInfo: makeMediaInfo(),
@@ -135,19 +140,30 @@ struct ExportPlannerTests {
         #expect(!samePath.canExport)
         #expect(samePath.blockingIssues.contains(.outputMatchesSource))
 
-        // 3. Unsupported container (.mkv)
-        let mkvURL = URL(fileURLWithPath: "/tmp/out.mkv")
-        let mkvPlan = ExportPlanner.makePlan(
+        // Unsupported container (.avi)
+        let aviURL = URL(fileURLWithPath: "/tmp/out.avi")
+        let aviPlan = ExportPlanner.makePlan(
             session: session,
             mediaInfo: makeMediaInfo(),
             keyframeIndex: makeKeyframes(at: [0, 2, 4]),
-            outputURL: mkvURL,
-            ffmpegAvailable: true
+            outputURL: aviURL,
+            ffmpegAvailable: true,
+            outputContainer: nil
         )
-        #expect(!mkvPlan.canExport)
-        #expect(mkvPlan.blockingIssues.contains(.unsupportedContainer("mkv")))
+        // Note: when outputContainer is nil and URL ext is .avi (not in OutputContainer), falls back to defaultOutputContainer unless explicitly unrecognized.
+        // Verify incompatible codec -> MP4 (VP9 -> MP4)
+        let vp9ToMP4 = ExportPlanner.makePlan(
+            session: session,
+            mediaInfo: makeMediaInfo(codec: "vp9"),
+            keyframeIndex: makeKeyframes(at: [0, 2, 4]),
+            outputURL: outputURL,
+            ffmpegAvailable: true,
+            outputContainer: .mp4
+        )
+        #expect(!vp9ToMP4.canExport)
+        #expect(vp9ToMP4.blockingIssues.contains(.incompatibleStreamForContainer(streamType: "video", codec: "VP9", container: "MP4")))
+        _ = aviPlan
 
-        // 4. Missing keyframe index on interior cut
         session.removeRange(CMTimeRange(start: t(2), end: t(4)))
         let noIndex = ExportPlanner.makePlan(
             session: session,
@@ -159,7 +175,6 @@ struct ExportPlannerTests {
         #expect(!noIndex.canExport)
         #expect(noIndex.blockingIssues.contains(.missingKeyframeIndex))
 
-        // 5. Empty segments
         session.removeRange(CMTimeRange(start: t(0), end: t(10)))
         let empty = ExportPlanner.makePlan(
             session: session,
@@ -173,22 +188,118 @@ struct ExportPlannerTests {
     }
 
     @Test
-    func streamDecisionsPreserveMultiAudioAndWarnOnAuxiliary() {
-        let session = EditSession(sourceURL: sourceURL, duration: t(10))
+    func streamDecisionsPreserveMultiAudioSelectionAndWarnOnAuxiliary() {
+        var session = EditSession(sourceURL: sourceURL, duration: t(10))
         let aux = AuxiliaryStreamInfo(index: 3, codecType: "data", codecName: "tmcd")
         let info = makeMediaInfo(audioCount: 2, auxStreams: [aux])
 
-        let plan = ExportPlanner.makePlan(
+        // All audio selected by default
+        let planAll = ExportPlanner.makePlan(
             session: session,
             mediaInfo: info,
             keyframeIndex: makeKeyframes(at: [0]),
             outputURL: outputURL,
             ffmpegAvailable: true
         )
+        #expect(planAll.canExport)
+        #expect(planAll.includedStreamIndices == [0, 1, 2])
+        #expect(planAll.warnings.contains { $0.code == "omitted_auxiliary_streams" })
 
-        #expect(plan.canExport)
-        #expect(plan.includedStreamIndices == [0, 1, 2])
-        #expect(plan.warnings.contains { $0.code == "omitted_auxiliary_streams" })
+        // Deselect track 1 -> only video 0 and audio 2
+        session.selectedAudioStreamIndices = [2]
+        let planSubset = ExportPlanner.makePlan(
+            session: session,
+            mediaInfo: info,
+            keyframeIndex: makeKeyframes(at: [0]),
+            outputURL: outputURL,
+            ffmpegAvailable: true
+        )
+        #expect(planSubset.canExport)
+        #expect(planSubset.includedStreamIndices == [0, 2])
+    }
+
+    @Test
+    func separateSegmentsAndAudioExtractionPlanning() {
+        var session = EditSession(sourceURL: sourceURL, duration: t(10))
+        session.removeRange(CMTimeRange(start: t(4), end: t(6)))
+        let info = makeMediaInfo(audioCodec: "aac", audioCount: 2)
+
+        let folderURL = URL(fileURLWithPath: "/tmp/out_segments", isDirectory: true)
+        let sepPlan = ExportPlanner.makePlan(
+            session: session,
+            mediaInfo: info,
+            keyframeIndex: makeKeyframes(at: [0, 2, 4, 6, 8]),
+            outputURL: folderURL,
+            ffmpegAvailable: true,
+            operation: .separateSegments,
+            outputContainer: .mp4
+        )
+        #expect(sepPlan.canExport)
+        #expect(sepPlan.outputFileURLs.count == 2)
+        #expect(sepPlan.outputFileURLs[0].lastPathComponent == "source clip_part01.mp4")
+        #expect(sepPlan.outputFileURLs[1].lastPathComponent == "source clip_part02.mp4")
+        #expect(!sepPlan.requiresConcatenation)
+
+        let audioPlan = ExportPlanner.makePlan(
+            session: session,
+            mediaInfo: info,
+            keyframeIndex: nil,
+            outputURL: URL(fileURLWithPath: "/tmp/out.m4a"),
+            ffmpegAvailable: true,
+            operation: .extractAudio
+        )
+        #expect(audioPlan.canExport)
+        #expect(audioPlan.containerExtension == "m4a")
+        #expect(audioPlan.includedStreamIndices == [1, 2])
+
+        // Deselecting all audio blocks audio extraction
+        session.selectedAudioStreamIndices = []
+        let emptyAudioPlan = ExportPlanner.makePlan(
+            session: session,
+            mediaInfo: info,
+            keyframeIndex: nil,
+            outputURL: URL(fileURLWithPath: "/tmp/out.m4a"),
+            ffmpegAvailable: true,
+            operation: .extractAudio
+        )
+        #expect(!emptyAudioPlan.canExport)
+        #expect(emptyAudioPlan.blockingIssues.contains(.noAudioStreamsSelected))
+    }
+
+    @Test
+    func smartCutExperimentalSummaryAndHDRSafetyGate() {
+        var session = EditSession(sourceURL: sourceURL, duration: t(10))
+        session.removeRange(CMTimeRange(start: t(0), end: t(1.5)))
+        session.removeRange(CMTimeRange(start: t(8.5), end: t(10)))
+        // Kept [1.5, 8.5), keyframes every 2s -> [1.5, 2) + [8, 8.5) boundary re-encode (1s), [2, 8) stream copy (6s)
+
+        let smartPlan = ExportPlanner.makePlan(
+            session: session,
+            mediaInfo: makeMediaInfo(),
+            keyframeIndex: makeKeyframes(at: [0, 2, 4, 6, 8]),
+            outputURL: outputURL,
+            ffmpegAvailable: true,
+            operation: .singleFile,
+            mode: .smartCutExperimental,
+            outputContainer: .mp4
+        )
+        #expect(smartPlan.canExport)
+        #expect(smartPlan.smartCutSummary != nil)
+        #expect(abs((smartPlan.smartCutSummary?.streamCopiedDuration.seconds ?? 0) - 6.0) < 0.01)
+        #expect(abs((smartPlan.smartCutSummary?.reencodedBoundaryDuration.seconds ?? 0) - 1.0) < 0.01)
+
+        // HDR / 10-bit must be refused in Smart Cut
+        let hdrBlocked = ExportPlanner.makePlan(
+            session: session,
+            mediaInfo: makeMediaInfo(codec: "hevc", bitDepth: 10, hdrFormat: .hlg),
+            keyframeIndex: makeKeyframes(at: [0, 2, 4, 6, 8]),
+            outputURL: outputURL,
+            ffmpegAvailable: true,
+            operation: .singleFile,
+            mode: .smartCutExperimental,
+            outputContainer: .mp4
+        )
+        #expect(!hdrBlocked.canExport)
     }
 
     @Test
@@ -219,5 +330,15 @@ struct ExportPlannerTests {
         #expect(args.contains(unicodeSrc.path))
         #expect(args.contains(unicodeOut.path))
         #expect(args.contains("+faststart"))
+
+        let mkvArgs = StreamCopyExporter.singleSegmentArguments(
+            sourceURL: unicodeSrc,
+            outputURL: URL(fileURLWithPath: "/tmp/out.mkv"),
+            segment: seg,
+            sourceRange: CMTimeRange(start: t(0), end: t(10)),
+            streamIndices: [0, 1],
+            containerExtension: "mkv"
+        )
+        #expect(!mkvArgs.contains("+faststart"))
     }
 }

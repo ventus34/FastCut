@@ -3,6 +3,13 @@ import SwiftUI
 struct ExportSheetView: View {
     let appState: AppState
 
+    private static let byteFormatter: ByteCountFormatter = {
+        let f = ByteCountFormatter()
+        f.allowedUnits = [.useKB, .useMB, .useGB]
+        f.countStyle = .file
+        return f
+    }()
+
     private var plan: ExportPlan? {
         appState.activeExportPlan
     }
@@ -13,12 +20,26 @@ struct ExportSheetView: View {
 
             Divider()
 
+            operationPicker
+
+            if appState.exportOperation == .singleFile || appState.exportOperation == .separateSegments {
+                modeAndContainerRow
+            } else if appState.exportOperation == .remuxOnly {
+                containerOnlyRow
+            }
+
             if let plan {
                 summaryRow(plan)
 
-                segmentsSection(plan)
+                if let smart = plan.smartCutSummary {
+                    smartCutSummaryBox(smart)
+                }
 
-                streamsSection(plan)
+                if appState.exportOperation != .extractAudio && appState.exportOperation != .remuxOnly {
+                    segmentsSection(plan)
+                }
+
+                streamsSelectionSection(plan)
 
                 if !plan.warnings.isEmpty {
                     warningsSection(plan.warnings)
@@ -30,18 +51,7 @@ struct ExportSheetView: View {
             }
 
             if let progress = appState.exportProgress, appState.isExporting {
-                VStack(alignment: .leading, spacing: 6) {
-                    ProgressView(value: progress.fractionCompleted)
-                    HStack {
-                        Text(progress.stageDescription)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text("\(Int((progress.fractionCompleted * 100).rounded()))%")
-                            .font(.system(size: 11).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                }
+                progressSection(progress)
             }
 
             if let error = appState.exportError {
@@ -63,13 +73,13 @@ struct ExportSheetView: View {
             footer
         }
         .padding(20)
-        .frame(width: 500)
+        .frame(width: 540)
         .preferredColorScheme(.dark)
     }
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("Export Video — Stream Copy")
+            Text("Export Media")
                 .font(.system(size: 15, weight: .semibold))
 
             if let url = appState.sourceURL {
@@ -79,6 +89,104 @@ struct ExportSheetView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
+        }
+    }
+
+    private var operationPicker: some View {
+        Picker(
+            "Operation",
+            selection: Binding(
+                get: { appState.exportOperation },
+                set: {
+                    appState.exportOperation = $0
+                    if $0 == .remuxOnly || $0 == .extractAudio {
+                        appState.exportMode = .streamCopy
+                    }
+                    appState.refreshActiveExportPlan()
+                }
+            )
+        ) {
+            ForEach(ExportOperation.allCases) { op in
+                Text(op.displayName).tag(op)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .disabled(appState.isExporting)
+    }
+
+    private var modeAndContainerRow: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Mode")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Picker(
+                    "Mode",
+                    selection: Binding(
+                        get: { appState.exportMode },
+                        set: {
+                            appState.exportMode = $0
+                            appState.refreshActiveExportPlan()
+                        }
+                    )
+                ) {
+                    ForEach(ExportMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                .labelsHidden()
+                .disabled(appState.isExporting)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Container")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Picker(
+                    "Container",
+                    selection: Binding(
+                        get: { appState.selectedOutputContainer },
+                        set: {
+                            appState.selectedOutputContainer = $0
+                            appState.refreshActiveExportPlan()
+                        }
+                    )
+                ) {
+                    ForEach(OutputContainer.allCases) { container in
+                        Text(container.displayName).tag(container)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 110)
+                .disabled(appState.isExporting)
+            }
+        }
+    }
+
+    private var containerOnlyRow: some View {
+        HStack {
+            Text("Target Container")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.secondary)
+            Spacer()
+            Picker(
+                "Container",
+                selection: Binding(
+                    get: { appState.selectedOutputContainer },
+                    set: {
+                        appState.selectedOutputContainer = $0
+                        appState.refreshActiveExportPlan()
+                    }
+                )
+            ) {
+                ForEach(OutputContainer.allCases) { container in
+                    Text(container.displayName).tag(container)
+                }
+            }
+            .labelsHidden()
+            .frame(width: 120)
+            .disabled(appState.isExporting)
         }
     }
 
@@ -108,11 +216,15 @@ struct ExportSheetView: View {
             Spacer()
 
             VStack(alignment: .trailing, spacing: 2) {
-                Text("Mode")
+                Text("Estimated Size · Output")
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
-                Text("No Re-encoding · \(plan.plannedSegments.count) segment\(plan.plannedSegments.count == 1 ? "" : "s")")
-                    .font(.system(size: 11, weight: .medium))
+                let sizeLabel = plan.estimatedOutputBytes.map { "~\(Self.byteFormatter.string(fromByteCount: $0))" } ?? "—"
+                let segLabel = plan.operation == .separateSegments
+                    ? "\(plan.plannedSegments.count) files"
+                    : "\(plan.containerExtension.uppercased())"
+                Text("\(sizeLabel) · \(segLabel)")
+                    .font(.system(size: 11, weight: .medium).monospacedDigit())
                     .foregroundStyle(.white.opacity(0.85))
             }
         }
@@ -120,9 +232,23 @@ struct ExportSheetView: View {
         .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
     }
 
+    private func smartCutSummaryBox(_ smart: SmartCutSummary) -> some View {
+        HStack {
+            Text(String(format: "Stream Copy: %.0f%%", smart.streamCopyPercentage))
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Color(red: 114.0 / 255.0, green: 201.0 / 255.0, blue: 156.0 / 255.0))
+            Spacer()
+            Text("Boundary re-encode: \(TimeFormatting.formatTimecode(smart.reencodedBoundaryDuration)) (\(smart.reencodedBoundaryCount) region\(smart.reencodedBoundaryCount == 1 ? "" : "s"))")
+                .font(.system(size: 11).monospacedDigit())
+                .foregroundStyle(.orange)
+        }
+        .padding(8)
+        .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+    }
+
     private func segmentsSection(_ plan: ExportPlan) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Kept Segments (Requested vs. Actual Stream Copy)")
+            Text("Kept Segments (\(plan.plannedSegments.count))")
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(.secondary)
 
@@ -136,7 +262,7 @@ struct ExportSheetView: View {
                                 .frame(width: 24, alignment: .leading)
 
                             VStack(alignment: .leading, spacing: 1) {
-                                Text("Actual: \(TimeFormatting.formatTimecode(seg.actualRange.start)) → \(TimeFormatting.formatTimecode(seg.actualRange.end))")
+                                Text("\(TimeFormatting.formatTimecode(seg.actualRange.start)) → \(TimeFormatting.formatTimecode(seg.actualRange.end))")
                                     .font(.system(size: 11, weight: .medium).monospacedDigit())
                                 if !seg.isExact {
                                     Text("Requested: \(TimeFormatting.formatTimecode(seg.requestedRange.start)) → \(TimeFormatting.formatTimecode(seg.requestedRange.end))")
@@ -163,28 +289,72 @@ struct ExportSheetView: View {
                     }
                 }
             }
-            .frame(maxHeight: 130)
+            .frame(maxHeight: 110)
         }
     }
 
-    private func streamsSection(_ plan: ExportPlan) -> some View {
+    private func streamsSelectionSection(_ plan: ExportPlan) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Streams")
+            Text("Streams & Audio Tracks")
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(.secondary)
 
-            VStack(alignment: .leading, spacing: 3) {
-                ForEach(plan.streamDecisions) { decision in
-                    HStack(spacing: 6) {
-                        Image(systemName: decision.included ? "checkmark.circle.fill" : "minus.circle")
-                            .font(.system(size: 10))
-                            .foregroundStyle(decision.included ? Color.green.opacity(0.85) : Color.orange.opacity(0.85))
-                        Text("#\(decision.streamIndex) \(decision.codecType.capitalized) (\(decision.codecName))")
-                            .font(.system(size: 11, weight: .medium))
-                        Spacer()
-                        Text(decision.included ? "Copy" : "Omit")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 4) {
+                if let info = appState.mediaInfo {
+                    if let primaryVideo = info.primaryVideo, appState.exportOperation != .extractAudio {
+                        HStack(spacing: 6) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 10))
+                                .foregroundStyle(Color.green.opacity(0.85))
+                            Text("#\(primaryVideo.index) Video (\(primaryVideo.displayCodecName) · \(primaryVideo.displayDimensions))")
+                                .font(.system(size: 11, weight: .medium))
+                            Spacer()
+                            Text(appState.exportMode == .smartCutExperimental ? "Smart Cut" : "Copy")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    ForEach(info.audioStreams, id: \.index) { audio in
+                        let isSelected = appState.session?.isAudioStreamSelected(audio.index) ?? true
+                        Toggle(
+                            isOn: Binding(
+                                get: { isSelected },
+                                set: { _ in appState.toggleAudioStream(audio.index) }
+                            )
+                        ) {
+                            HStack {
+                                Text("#\(audio.index) Audio (\(audio.detailDescription))")
+                                    .font(.system(size: 11, weight: .medium))
+                                Spacer()
+                                Text(isSelected ? "Copy" : "Skip")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .toggleStyle(.checkbox)
+                        .disabled(appState.isExporting)
+                    }
+
+                    let hasCompatibleSubs = info.auxiliaryStreams.contains { aux in
+                        aux.codecType == "subtitle"
+                    }
+                    if hasCompatibleSubs && appState.exportOperation != .extractAudio {
+                        Toggle(
+                            "Copy compatible subtitle tracks",
+                            isOn: Binding(
+                                get: { appState.session?.includeCompatibleSubtitles ?? true },
+                                set: { appState.setIncludeCompatibleSubtitles($0) }
+                            )
+                        )
+                        .toggleStyle(.checkbox)
+                        .font(.system(size: 11))
+                        .disabled(appState.isExporting)
+                    }
+                } else {
+                    ForEach(plan.streamDecisions) { decision in
+                        Text("#\(decision.streamIndex) \(decision.codecType) (\(decision.codecName))")
+                            .font(.system(size: 11))
                     }
                 }
             }
@@ -229,6 +399,36 @@ struct ExportSheetView: View {
         .background(Color.red.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
     }
 
+    private func progressSection(_ progress: ExportProgress) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ProgressView(value: progress.fractionCompleted)
+            HStack {
+                Text(progress.stageDescription)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                let details = buildProgressStats(progress)
+                Text(details)
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func buildProgressStats(_ progress: ExportProgress) -> String {
+        var parts = ["\(Int((progress.fractionCompleted * 100).rounded()))%"]
+        if let bytes = progress.bytesWritten, bytes > 0 {
+            parts.append(Self.byteFormatter.string(fromByteCount: bytes))
+        }
+        if let speed = progress.speedMultiplier {
+            parts.append(String(format: "%.1f×", speed))
+        }
+        if let eta = progress.estimatedRemainingSeconds {
+            parts.append(String(format: "~%.0fs left", eta))
+        }
+        return parts.joined(separator: " · ")
+    }
+
     private var footer: some View {
         HStack {
             if appState.isExporting {
@@ -244,7 +444,7 @@ struct ExportSheetView: View {
 
             Spacer()
 
-            Button("Export…") {
+            Button(appState.exportOperation == .separateSegments ? "Choose Folder & Export…" : "Export…") {
                 appState.chooseDestinationAndExport()
             }
             .keyboardShortcut(.defaultAction)

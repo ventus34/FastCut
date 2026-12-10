@@ -1,0 +1,98 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag (e.g. v1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Universal Release
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+
+      - name: Install FFmpeg
+        run: brew install ffmpeg
+
+      - name: Show toolchain versions
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Run unit and integration tests
+        run: swift test --enable-swift-testing
+
+      - name: Build Universal FastCut.app
+        env:
+          APP_BUILD: ${{ github.run_number }}
+          SWIFT_BUILD_FLAGS: "--arch arm64 --arch x86_64"
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          RELEASE_TAG="${INPUT_TAG:-$GITHUB_REF_NAME}"
+          VERSION="${RELEASE_TAG#v}"
+          echo "RELEASE_TAG=$RELEASE_TAG" >> "$GITHUB_ENV"
+          echo "APP_VERSION=$VERSION" >> "$GITHUB_ENV"
+          APP_VERSION="$VERSION" ./scripts/build-app.sh
+
+      - name: Verify universal binary and signature
+        run: |
+          lipo -info build/FastCut.app/Contents/MacOS/FastCut
+          codesign --verify --deep --strict build/FastCut.app
+          codesign -d --entitlements - --xml build/FastCut.app
+
+      - name: Package .zip and .dmg
+        run: |
+          ZIP_NAME="FastCut-${APP_VERSION}-macos-universal.zip"
+          DMG_NAME="FastCut-${APP_VERSION}-macos-universal.dmg"
+
+          ditto -c -k --sequesterRsrc --keepParent build/FastCut.app "build/$ZIP_NAME"
+
+          STAGING_DIR="build/dmg-staging"
+          rm -rf "$STAGING_DIR"
+          mkdir -p "$STAGING_DIR"
+          cp -R build/FastCut.app "$STAGING_DIR/"
+          ln -s /Applications "$STAGING_DIR/Applications"
+
+          hdiutil create \
+            -volname "FastCut" \
+            -srcfolder "$STAGING_DIR" \
+            -ov \
+            -format UDZO \
+            "build/$DMG_NAME"
+
+          rm -rf "$STAGING_DIR"
+
+          (cd build && shasum -a 256 "$ZIP_NAME" "$DMG_NAME" > SHA256SUMS.txt)
+          cat build/SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git fetch --no-tags origin "refs/tags/$RELEASE_TAG"
+          if [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" != "$(git rev-parse HEAD)" ]]; then
+            echo "::error::Release tag $RELEASE_TAG does not match the built commit"
+            exit 1
+          fi
+
+          gh release create "$RELEASE_TAG" \
+            "build/FastCut-${APP_VERSION}-macos-universal.zip" \
+            "build/FastCut-${APP_VERSION}-macos-universal.dmg" \
+            "build/SHA256SUMS.txt" \
+            --verify-tag \
+            --title "FastCut ${RELEASE_TAG}" \
+            --generate-notes

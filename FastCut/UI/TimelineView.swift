@@ -16,17 +16,37 @@ struct TimelineView: View {
 
                 ScrollView(.horizontal, showsIndicators: appState.timelineZoom > 1.05) {
                     timelineCanvas(width: trackWidth)
-                        .frame(width: trackWidth, height: 74)
+                        .frame(width: trackWidth, height: 76)
                 }
             }
-            .frame(height: 74)
+            .frame(height: 76)
             .padding(.horizontal, 16)
+            .gesture(
+                MagnificationGesture()
+                    .onChanged { value in
+                        appState.setTimelineZoom(appState.timelineMagnifyBaseZoom * Double(value))
+                    }
+                    .onEnded { _ in
+                        appState.timelineMagnifyBaseZoom = appState.timelineZoom
+                    }
+            )
+            .onChange(of: appState.timelineZoom) { _, newValue in
+                appState.timelineMagnifyBaseZoom = newValue
+            }
 
             if appState.timelineZoom > 1.01 || appState.isIndexingKeyframes || appState.previewExportPlan?.hasBoundaryShifts == true {
                 timelineMetaRow
                     .padding(.horizontal, 16)
             }
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Timeline")
+        .accessibilityValue(timelineAccessibilityValue)
+    }
+
+    private var timelineAccessibilityValue: String {
+        guard let session = appState.session else { return "Empty" }
+        return "\(session.segments.count) kept segment(s), output duration \(TimeFormatting.formatTimecode(session.keptDuration)) of \(TimeFormatting.formatTimecode(session.duration))"
     }
 
     private func timelineCanvas(width: CGFloat) -> some View {
@@ -35,7 +55,7 @@ struct TimelineView: View {
         return ZStack(alignment: .topLeading) {
             // 1. Top Ruler Ticks
             Canvas { context, size in
-                let tickCount = max(12, min(120, Int((size.width / 28.0).rounded())))
+                let tickCount = max(12, min(160, Int((size.width / 28.0).rounded())))
                 for i in 0...tickCount {
                     let x = size.width * CGFloat(i) / CGFloat(tickCount)
                     let isMajor = i % 4 == 0
@@ -46,114 +66,123 @@ struct TimelineView: View {
             }
             .frame(width: width, height: 12)
 
-            // 2. Main Segment Track (Kept vs Removed + Hatching + Boundaries + Selection + Snapped Hints)
-            Canvas { context, size in
-                let trackRect = CGRect(x: 0, y: 0, width: size.width, height: 34)
-                let rounded = Path(roundedRect: trackRect, cornerRadius: 3)
-                context.clip(to: rounded)
+            // 2. Main Segment Track (Thumbnails + Kept/Removed + Hatching + Boundaries + Selection + Snapped Hints)
+            ZStack(alignment: .topLeading) {
+                if !appState.timelineThumbnails.isEmpty {
+                    thumbnailStrip(width: width)
+                        .opacity(0.35)
+                        .clipShape(RoundedRectangle(cornerRadius: 3))
+                }
 
-                // Base background
-                context.fill(rounded, with: .color(Color.white.opacity(0.08)))
+                Canvas { context, size in
+                    let trackRect = CGRect(x: 0, y: 0, width: size.width, height: 34)
+                    let rounded = Path(roundedRect: trackRect, cornerRadius: 3)
+                    context.clip(to: rounded)
 
-                if let session = appState.session {
-                    let startOffset = session.sourceRange.start.seconds
-
-                    // Removed segments with burgundy fill + diagonal hatch pattern (not color-only)
-                    for removed in session.removedRanges {
-                        let x0 = CGFloat((removed.start.seconds - startOffset) / totalSeconds) * size.width
-                        let x1 = CGFloat((removed.end.seconds - startOffset) / totalSeconds) * size.width
-                        let rect = CGRect(x: x0, y: 0, width: max(1, x1 - x0), height: size.height)
-                        context.fill(Path(rect), with: .color(removedColor))
-
-                        // Diagonal hatch pattern inside removed region
-                        var hatch = Path()
-                        let step: CGFloat = 8
-                        var hx = rect.minX - size.height
-                        while hx < rect.maxX + size.height {
-                            hatch.move(to: CGPoint(x: hx, y: size.height))
-                            hatch.addLine(to: CGPoint(x: hx + size.height, y: 0))
-                            hx += step
-                        }
-                        context.drawLayer { layerCtx in
-                            layerCtx.clip(to: Path(rect))
-                            layerCtx.stroke(hatch, with: .color(.black.opacity(0.28)), lineWidth: 1.2)
-                        }
+                    if appState.timelineThumbnails.isEmpty {
+                        context.fill(rounded, with: .color(Color.white.opacity(0.08)))
                     }
 
-                    // Kept segments in sage green
-                    for segment in session.segments {
-                        let x0 = CGFloat((segment.start.seconds - startOffset) / totalSeconds) * size.width
-                        let x1 = CGFloat((segment.end.seconds - startOffset) / totalSeconds) * size.width
-                        let rect = CGRect(x: x0, y: 0, width: max(1, x1 - x0), height: size.height)
-                        context.fill(Path(rect), with: .color(keptColor))
-                    }
+                    if let session = appState.session {
+                        let startOffset = session.sourceRange.start.seconds
+                        let thumbPresent = !appState.timelineThumbnails.isEmpty
 
-                    // Crisp white boundary dividers
-                    for segment in session.segments {
-                        let x0 = CGFloat((segment.start.seconds - startOffset) / totalSeconds) * size.width
-                        let x1 = CGFloat((segment.end.seconds - startOffset) / totalSeconds) * size.width
-                        if segment.start > session.sourceRange.start {
-                            context.fill(
-                                Path(CGRect(x: x0 - 1, y: 0, width: 2, height: size.height)),
-                                with: .color(.white.opacity(0.92))
-                            )
-                        }
-                        if segment.end < session.sourceRange.end {
-                            context.fill(
-                                Path(CGRect(x: x1 - 1, y: 0, width: 2, height: size.height)),
-                                with: .color(.white.opacity(0.92))
-                            )
-                        }
-                    }
+                        // Removed segments with burgundy fill + diagonal hatch pattern
+                        for removed in session.removedRanges {
+                            let x0 = CGFloat((removed.start.seconds - startOffset) / totalSeconds) * size.width
+                            let x1 = CGFloat((removed.end.seconds - startOffset) / totalSeconds) * size.width
+                            let rect = CGRect(x: x0, y: 0, width: max(1, x1 - x0), height: size.height)
+                            context.fill(Path(rect), with: .color(removedColor.opacity(thumbPresent ? 0.72 : 1.0)))
 
-                    // Snapped boundary indicators when Stream Copy shifts cuts to keyframes
-                    if let plan = appState.previewExportPlan {
-                        for planned in plan.plannedSegments where !planned.isExact {
-                            if !planned.startDelta.isApproximatelyEqual(to: .zero) {
-                                let sx = CGFloat((planned.actualRange.start.seconds - startOffset) / totalSeconds) * size.width
-                                var dash = Path()
-                                dash.move(to: CGPoint(x: sx, y: 0))
-                                dash.addLine(to: CGPoint(x: sx, y: size.height))
-                                context.stroke(
-                                    dash,
-                                    with: .color(selectionColor.opacity(0.9)),
-                                    style: StrokeStyle(lineWidth: 1.5, dash: [3, 2])
+                            var hatch = Path()
+                            let step: CGFloat = 8
+                            var hx = rect.minX - size.height
+                            while hx < rect.maxX + size.height {
+                                hatch.move(to: CGPoint(x: hx, y: size.height))
+                                hatch.addLine(to: CGPoint(x: hx + size.height, y: 0))
+                                hx += step
+                            }
+                            context.drawLayer { layerCtx in
+                                layerCtx.clip(to: Path(rect))
+                                layerCtx.stroke(hatch, with: .color(.black.opacity(0.32)), lineWidth: 1.2)
+                            }
+                        }
+
+                        // Kept segments in sage green tint
+                        for segment in session.segments {
+                            let x0 = CGFloat((segment.start.seconds - startOffset) / totalSeconds) * size.width
+                            let x1 = CGFloat((segment.end.seconds - startOffset) / totalSeconds) * size.width
+                            let rect = CGRect(x: x0, y: 0, width: max(1, x1 - x0), height: size.height)
+                            context.fill(Path(rect), with: .color(keptColor.opacity(thumbPresent ? 0.58 : 1.0)))
+                        }
+
+                        // Crisp white boundary dividers
+                        for segment in session.segments {
+                            let x0 = CGFloat((segment.start.seconds - startOffset) / totalSeconds) * size.width
+                            let x1 = CGFloat((segment.end.seconds - startOffset) / totalSeconds) * size.width
+                            if segment.start > session.sourceRange.start {
+                                context.fill(
+                                    Path(CGRect(x: x0 - 1, y: 0, width: 2, height: size.height)),
+                                    with: .color(.white.opacity(0.92))
                                 )
                             }
-                            if !planned.endDelta.isApproximatelyEqual(to: .zero) {
-                                let ex = CGFloat((planned.actualRange.end.seconds - startOffset) / totalSeconds) * size.width
-                                var dash = Path()
-                                dash.move(to: CGPoint(x: ex, y: 0))
-                                dash.addLine(to: CGPoint(x: ex, y: size.height))
-                                context.stroke(
-                                    dash,
-                                    with: .color(selectionColor.opacity(0.9)),
-                                    style: StrokeStyle(lineWidth: 1.5, dash: [3, 2])
+                            if segment.end < session.sourceRange.end {
+                                context.fill(
+                                    Path(CGRect(x: x1 - 1, y: 0, width: 2, height: size.height)),
+                                    with: .color(.white.opacity(0.92))
                                 )
                             }
                         }
-                    }
 
-                    // Active A-B selection overlay
-                    if let sel = session.selection {
-                        let x0 = CGFloat((sel.start.seconds - startOffset) / totalSeconds) * size.width
-                        let x1 = CGFloat((sel.end.seconds - startOffset) / totalSeconds) * size.width
-                        let selRect = CGRect(x: x0, y: 0, width: max(2, x1 - x0), height: size.height)
-                        context.fill(Path(selRect), with: .color(selectionColor.opacity(0.28)))
-                        context.stroke(Path(selRect), with: .color(selectionColor.opacity(0.9)), lineWidth: 1.5)
-                    }
+                        // Snapped boundary indicators when Stream Copy shifts cuts to keyframes
+                        if let plan = appState.previewExportPlan {
+                            for planned in plan.plannedSegments where !planned.isExact {
+                                if !planned.startDelta.isApproximatelyEqual(to: .zero) {
+                                    let sx = CGFloat((planned.actualRange.start.seconds - startOffset) / totalSeconds) * size.width
+                                    var dash = Path()
+                                    dash.move(to: CGPoint(x: sx, y: 0))
+                                    dash.addLine(to: CGPoint(x: sx, y: size.height))
+                                    context.stroke(
+                                        dash,
+                                        with: .color(selectionColor.opacity(0.9)),
+                                        style: StrokeStyle(lineWidth: 1.5, dash: [3, 2])
+                                    )
+                                }
+                                if !planned.endDelta.isApproximatelyEqual(to: .zero) {
+                                    let ex = CGFloat((planned.actualRange.end.seconds - startOffset) / totalSeconds) * size.width
+                                    var dash = Path()
+                                    dash.move(to: CGPoint(x: ex, y: 0))
+                                    dash.addLine(to: CGPoint(x: ex, y: size.height))
+                                    context.stroke(
+                                        dash,
+                                        with: .color(selectionColor.opacity(0.9)),
+                                        style: StrokeStyle(lineWidth: 1.5, dash: [3, 2])
+                                    )
+                                }
+                            }
+                        }
 
-                    // Individual A and B pins
-                    if let a = session.markA {
-                        let ax = CGFloat((a.seconds - startOffset) / totalSeconds) * size.width
-                        context.fill(Path(CGRect(x: ax - 1, y: 0, width: 2, height: size.height)), with: .color(selectionColor))
+                        // Active A-B selection overlay
+                        if let sel = session.selection {
+                            let x0 = CGFloat((sel.start.seconds - startOffset) / totalSeconds) * size.width
+                            let x1 = CGFloat((sel.end.seconds - startOffset) / totalSeconds) * size.width
+                            let selRect = CGRect(x: x0, y: 0, width: max(2, x1 - x0), height: size.height)
+                            context.fill(Path(selRect), with: .color(selectionColor.opacity(0.28)))
+                            context.stroke(Path(selRect), with: .color(selectionColor.opacity(0.9)), lineWidth: 1.5)
+                        }
+
+                        // Individual A and B pins
+                        if let a = session.markA {
+                            let ax = CGFloat((a.seconds - startOffset) / totalSeconds) * size.width
+                            context.fill(Path(CGRect(x: ax - 1, y: 0, width: 2, height: size.height)), with: .color(selectionColor))
+                        }
+                        if let b = session.markB {
+                            let bx = CGFloat((b.seconds - startOffset) / totalSeconds) * size.width
+                            context.fill(Path(CGRect(x: bx - 1, y: 0, width: 2, height: size.height)), with: .color(selectionColor))
+                        }
+                    } else {
+                        context.fill(rounded, with: .color(keptColor.opacity(0.45)))
                     }
-                    if let b = session.markB {
-                        let bx = CGFloat((b.seconds - startOffset) / totalSeconds) * size.width
-                        context.fill(Path(CGRect(x: bx - 1, y: 0, width: 2, height: size.height)), with: .color(selectionColor))
-                    }
-                } else {
-                    context.fill(rounded, with: .color(keptColor.opacity(0.45)))
                 }
             }
             .frame(width: width, height: 34)
@@ -178,10 +207,41 @@ struct TimelineView: View {
             .frame(width: width, height: 12)
             .offset(y: 58)
 
-            // 4. Playhead Line & Triangle Cap
+            // 4. Hover scrub hairline & floating timestamp pill
+            if let hoverX = appState.timelineHoverX, let hoverTime = appState.timelineHoverTime {
+                Rectangle()
+                    .fill(Color.white.opacity(0.35))
+                    .frame(width: 1, height: 36)
+                    .position(x: hoverX, y: 18 + 17)
+                    .allowsHitTesting(false)
+
+                Text(TimeFormatting.formatTimecode(hoverTime))
+                    .font(.system(size: 10, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(Color.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 3))
+                    .position(x: min(max(38, hoverX), width - 38), y: 8)
+                    .allowsHitTesting(false)
+            }
+
+            // 5. Playhead Line & Triangle Cap
             playheadOverlay(width: width, totalSeconds: totalSeconds)
         }
         .contentShape(Rectangle())
+        .onContinuousHover { phase in
+            switch phase {
+            case .active(let location):
+                let clampedX = min(max(0, location.x), width)
+                let fraction = Double(clampedX / width)
+                let startOffset = appState.session?.sourceRange.start.seconds ?? 0
+                appState.timelineHoverX = clampedX
+                appState.timelineHoverTime = CMTime(seconds: startOffset + fraction * totalSeconds, preferredTimescale: 60_000)
+            case .ended:
+                appState.timelineHoverX = nil
+                appState.timelineHoverTime = nil
+            }
+        }
         .gesture(
             DragGesture(minimumDistance: 0)
                 .onChanged { value in
@@ -192,6 +252,23 @@ struct TimelineView: View {
                     appState.seek(to: target)
                 }
         )
+    }
+
+    private func thumbnailStrip(width: CGFloat) -> some View {
+        let thumbs = appState.timelineThumbnails
+        let count = max(1, thumbs.count)
+        let tileWidth = width / CGFloat(count)
+
+        return HStack(spacing: 0) {
+            ForEach(thumbs) { item in
+                Image(decorative: item.image, scale: 1.0)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: tileWidth, height: 34)
+                    .clipped()
+            }
+        }
+        .frame(width: width, height: 34, alignment: .leading)
     }
 
     private func playheadOverlay(width: CGFloat, totalSeconds: Double) -> some View {
@@ -238,9 +315,18 @@ struct TimelineView: View {
             Spacer()
 
             if appState.timelineZoom > 1.01 {
-                Text(String(format: "%.1f× zoom", appState.timelineZoom))
-                    .font(.system(size: 10).monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.55))
+                Button {
+                    appState.resetZoom()
+                } label: {
+                    Text(String(format: "%.1f× · Reset", appState.timelineZoom))
+                        .font(.system(size: 10, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.7))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+                }
+                .buttonStyle(.plain)
+                .help("Reset Timeline Zoom (⌘0)")
             }
         }
     }

@@ -17,9 +17,14 @@ public final class PlaybackController {
 
     public private(set) var status: PlaybackStatus = .idle
     public private(set) var isPlaying: Bool = false
+    public private(set) var isPreviewOnly: Bool = false
     public private(set) var currentTime: CMTime = .zero
     public private(set) var duration: CMTime = .zero
     public private(set) var nominalFrameDuration: CMTime = CMTime(value: 1, timescale: 30)
+
+    public var skipRemovedDuringPlayback: Bool = false
+    public var keptSegmentsProvider: (() -> [VideoSegment])?
+    public var onPreviewTimeChanged: ((CMTime) -> Void)?
 
     private var loadGeneration: Int = 0
     private var loadTask: Task<Void, Never>?
@@ -31,6 +36,7 @@ public final class PlaybackController {
     private var isSeeking = false
     private var pendingSeekTime: CMTime?
     private var pendingSeekExact = true
+    private var lastSkipJumpDate: Date = .distantPast
 
     public init() {
         player.actionAtItemEnd = .pause
@@ -47,6 +53,7 @@ public final class PlaybackController {
         player.replaceCurrentItem(with: nil)
         status = .loading
         isPlaying = false
+        isPreviewOnly = false
         currentTime = .zero
         duration = .zero
         pendingSeekTime = nil
@@ -60,7 +67,7 @@ public final class PlaybackController {
                 guard !Task.isCancelled, self.loadGeneration == generation else { return }
 
                 if !isPlayable {
-                    self.status = .failed("AVFoundation cannot play this media format.")
+                    self.status = .failed("AVFoundation cannot play this container natively.")
                     return
                 }
 
@@ -87,7 +94,28 @@ public final class PlaybackController {
         }
     }
 
+    public func configurePreviewOnly(duration: CMTime, nominalFPS: Double?) {
+        loadGeneration += 1
+        loadTask?.cancel()
+        cleanupItemObservers()
+
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        isPlaying = false
+        isPreviewOnly = true
+        self.duration = duration.isValidNumeric ? duration : .zero
+        if let nominalFPS, nominalFPS > 0 {
+            self.nominalFrameDuration = CMTime(seconds: 1.0 / nominalFPS, preferredTimescale: 60_000)
+        }
+        currentTime = .zero
+        status = .ready
+        onPreviewTimeChanged?(.zero)
+    }
+
     public func togglePlayPause() {
+        if isPreviewOnly {
+            return
+        }
         if isPlaying {
             pause()
         } else {
@@ -96,11 +124,21 @@ public final class PlaybackController {
     }
 
     public func play() {
-        guard status == .ready else { return }
-        if duration.isValidNumeric, duration > .zero,
-           CMTimeCompare(currentTime, CMTimeSubtract(duration, CMTime(value: 20, timescale: 1000))) >= 0 {
+        guard status == .ready, !isPreviewOnly else { return }
+
+        if skipRemovedDuringPlayback, let segments = keptSegmentsProvider?(), !segments.isEmpty {
+            if let nextRange = Self.nextKeptRange(atOrAfter: currentTime, in: segments) {
+                if CMTimeCompare(currentTime, nextRange.start) < 0 {
+                    seek(to: nextRange.start, exact: true)
+                }
+            } else if let firstStart = segments.first?.start {
+                seek(to: firstStart, exact: true)
+            }
+        } else if duration.isValidNumeric, duration > .zero,
+                  CMTimeCompare(currentTime, CMTimeSubtract(duration, CMTime(value: 20, timescale: 1000))) >= 0 {
             seek(to: .zero, exact: true)
         }
+
         player.play()
         isPlaying = true
     }
@@ -115,6 +153,11 @@ public final class PlaybackController {
         let clamped = clampToDuration(time)
         currentTime = clamped
 
+        if isPreviewOnly {
+            onPreviewTimeChanged?(clamped)
+            return
+        }
+
         if isSeeking {
             pendingSeekTime = clamped
             pendingSeekExact = exact
@@ -128,7 +171,7 @@ public final class PlaybackController {
         guard status == .ready, count != 0 else { return }
         pause()
 
-        if let item = player.currentItem {
+        if !isPreviewOnly, let item = player.currentItem {
             if (count > 0 && item.canStepForward) || (count < 0 && item.canStepBackward) {
                 item.step(byCount: count)
                 Task { @MainActor [weak self] in
@@ -173,6 +216,49 @@ public final class PlaybackController {
         rateObservation = nil
         player.pause()
         player.replaceCurrentItem(with: nil)
+    }
+
+    public static func nextKeptRange(atOrAfter time: CMTime, in segments: [VideoSegment]) -> CMTimeRange? {
+        for segment in segments {
+            if CMTimeCompare(time, segment.end) < 0 {
+                let start = CMTimeCompare(time, segment.start) > 0 ? time : segment.start
+                return CMTimeRange(start: start, end: segment.end)
+            }
+        }
+        return nil
+    }
+
+    private func handleSkipRemovedIfNeeded(at playbackTime: CMTime) {
+        guard isPlaying,
+              skipRemovedDuringPlayback,
+              !isSeeking,
+              let segments = keptSegmentsProvider?(),
+              !segments.isEmpty else {
+            return
+        }
+
+        // Brief cooldown after a skip seek prevents jitter while AVPlayer updates its clock
+        if Date().timeIntervalSince(lastSkipJumpDate) < 0.12 {
+            return
+        }
+
+        let tolerance = CMTime(value: 25, timescale: 1000)
+        let inKeptSegment = segments.contains { seg in
+            CMTimeCompare(playbackTime, CMTimeSubtract(seg.start, tolerance)) >= 0
+                && CMTimeCompare(playbackTime, CMTimeSubtract(seg.end, tolerance)) < 0
+        }
+        if inKeptSegment {
+            return
+        }
+
+        if let nextRange = Self.nextKeptRange(atOrAfter: CMTimeAdd(playbackTime, tolerance), in: segments) {
+            lastSkipJumpDate = Date()
+            seek(to: nextRange.start, exact: true)
+        } else if let lastEnd = segments.last?.end {
+            lastSkipJumpDate = Date()
+            pause()
+            seek(to: lastEnd, exact: true)
+        }
     }
 
     private func performSeek(to target: CMTime, exact: Bool) {
@@ -255,7 +341,9 @@ public final class PlaybackController {
             Task { @MainActor [weak self] in
                 guard let self, self.loadGeneration == generation else { return }
                 if !self.isSeeking && time.isValidNumeric {
-                    self.currentTime = self.clampToDuration(time)
+                    let clamped = self.clampToDuration(time)
+                    self.currentTime = clamped
+                    self.handleSkipRemovedIfNeeded(at: clamped)
                 }
             }
         }

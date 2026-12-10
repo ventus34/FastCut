@@ -1,14 +1,21 @@
 # FastCut
 
+[![CI](https://github.com/ventus34/FastCut/actions/workflows/ci.yml/badge.svg)](https://github.com/ventus34/FastCut/actions/workflows/ci.yml)
+
 Minimalist, keyboard-first macOS 14.0+ native video trimmer for fast lossless cuts without re-encoding, built in the spirit of [FastCull](https://github.com/ventus34/FastCull) and Avidemux Copy mode.
 
-## Features (V0.1 MVP)
+## Features
 
 - **Lossless Stream Copy Export**: Uses FFmpeg (`-c copy`) to trim and remove segments without re-encoding video or audio streams. Never silently falls back to transcoding.
-- **Native Playback & Precision Scrubbing**: `AVPlayerLayer` hardware-accelerated preview with coalesced scrubbing, single-frame stepping, and verified access-point navigation.
-- **Multi-Cut Timeline**: Mark `A` / `B` ranges, remove multiple middle sections or keep only a selected range, and undo/redo up to 100 steps without modifying the source file.
-- **Explicit Boundary Transparency**: Shows exact vs. keyframe-snapped segment boundaries, stream mapping decisions (including multi-track audio and omitted auxiliary streams), and warnings before export.
-- **Safe Atomic Output**: Writes to a temporary directory on the destination volume, verifies output streams with `ffprobe`, publishes atomically, and cleans up temporary files on error or cancellation.
+- **Native Playback & MKV/WebM Preview Mode**: `AVPlayerLayer` hardware-accelerated playback for `MP4`/`MOV`/`M4V` with coalesced scrubbing, single-frame stepping, and skip-removed playback (`P`). Non-AVFoundation containers (`MKV`, `WebM`, `TS`/`MTS`) use on-demand FFmpeg frame extraction while preserving full Stream Copy cutting.
+- **Timeline Ergonomics**: Asynchronous timeline thumbnail strip, hover scrub timestamp preview, pinch/button/keyboard zoom (`⌘+` / `⌘-` / `⌘0`), kept vs. removed visual hatching, and dashed Stream Copy boundary hints.
+- **Session Resume**: Automatically saves your last session with file size & modification checks so you can resume right where you left off.
+- **Extended Lossless Operations**:
+  - **Single File** or **Separate Segments** (`_part01`, `_part02`, …).
+  - **Container Remuxing** across `MP4`, `MOV`, `M4V`, `MKV`, and `WebM` with explicit codec compatibility checks.
+  - **Lossless Audio Extraction** (`M4A`, `MP3`, `Opus`, `FLAC`, `WAV`, `AC3`, `MKA`) with multi-track selection.
+  - **Merge Compatible Videos** (`⇧⌘M`) with pre-merge codec/resolution/pixel-format/audio validation.
+  - **Experimental Smart Cut** (opt-in only for 8-bit SDR H.264/HEVC): re-encodes only partial boundary GOPs while stream-copying the interior body.
 
 ## Keyboard Shortcuts
 
@@ -18,16 +25,19 @@ Minimalist, keyboard-first macOS 14.0+ native video trimmer for fast lossless cu
 | `←` / `→` | Step backward / forward one frame |
 | `Shift + ←` / `Shift + →` | Jump ±5 seconds |
 | `↑` / `↓` | Jump to previous / next keyframe |
-| `A` | Set selection start (Mark A) |
-| `B` | Set selection end (Mark B) |
+| `Home` / `End` | Jump to start / end |
+| `A` / `B` | Set selection start / end at playhead |
 | `D` / `Backspace` | Remove selected range |
 | `K` | Keep only selected range |
 | `Esc` | Clear A/B selection |
-| `Home` / `End` | Jump to start / end |
+| `P` | Toggle Skip Removed Sections during playback |
+| `Cmd + +` / `Cmd + -` / `Cmd + 0` | Zoom in / out / reset timeline |
 | `Cmd + Z` / `Cmd + Shift + Z` | Undo / Redo |
-| `Cmd + S` | Review plan & export (Stream Copy) |
 | `Cmd + O` | Open video file |
+| `Cmd + S` | Review plan & export |
+| `Cmd + Shift + M` | Merge compatible videos |
 | `F` | Toggle full screen |
+| `?` / `Cmd + /` | Show keyboard shortcuts |
 
 ## Requirements & FFmpeg Notes
 
@@ -37,12 +47,12 @@ Minimalist, keyboard-first macOS 14.0+ native video trimmer for fast lossless cu
   ```bash
   brew install ffmpeg
   ```
-- **MVP Scope & Limitations**:
-  - Supported containers: `MP4`, `MOV`, `M4V` with `H.264`, `HEVC`, `ProRes`, or `MPEG-4` video streams.
-  - Stream Copy cuts snap to verified keyframes/access points; exact frame-level cuts inside a GOP without re-encoding are intentionally refused/snapped rather than silently re-encoded.
+- **Limitations**:
+  - Stream Copy cuts snap to verified keyframes/access points; exact frame-level cuts inside a GOP require explicit opt-in to **Smart Cut (Experimental)**.
+  - Smart Cut is intentionally restricted to 8-bit SDR H.264/HEVC; 10-bit and HDR sources remain strictly lossless Stream Copy.
   - Note on FFmpeg distribution: If bundling FFmpeg binaries in future releases, review FFmpeg's LGPL/GPL build configuration and license obligations.
 
-## Build & Test
+## Build, Test & Releases
 
 ```bash
 # Build debug binary
@@ -62,3 +72,6 @@ swift test --disable-xctest --enable-swift-testing \
 ./scripts/build-app.sh
 open build/FastCut.app
 ```
+
+- **CI ([ci.yml](.github/workflows/ci.yml))**: Runs `swift test --enable-swift-testing`, builds `FastCut.app`, verifies `codesign`, and uploads `FastCut-macos.zip`.
+- **Releases ([release.yml](.github/workflows/release.yml))**: Pushing a tag `v*` builds a Universal Binary (`arm64` + `x86_64`), packages `.zip` and `.dmg` installers with `SHA256SUMS.txt`, and publishes a GitHub Release.

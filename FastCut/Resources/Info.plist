@@ -30,16 +30,27 @@
     <array>
         <dict>
             <key>CFBundleTypeName</key>
-            <string>MPEG-4 Movie</string>
+            <string>Video Files</string>
             <key>CFBundleTypeRole</key>
             <string>Editor</string>
             <key>LSHandlerRank</key>
             <string>Alternate</string>
+            <key>CFBundleTypeExtensions</key>
+            <array>
+                <string>mp4</string>
+                <string>mov</string>
+                <string>m4v</string>
+                <string>mkv</string>
+                <string>webm</string>
+                <string>ts</string>
+                <string>mts</string>
+            </array>
             <key>LSItemContentTypes</key>
             <array>
                 <string>public.mpeg-4</string>
                 <string>com.apple.quicktime-movie</string>
                 <string>com.apple.m4v-video</string>
+                <string>public.movie</string>
             </array>
         </dict>
     </array>

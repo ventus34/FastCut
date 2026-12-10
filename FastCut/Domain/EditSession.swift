@@ -7,6 +7,9 @@ public struct EditSession: Equatable, Sendable {
     public var segments: [VideoSegment]
     public var markA: CMTime?
     public var markB: CMTime?
+    /// `nil` means include all audio streams; non-nil explicitly selects specific stream indices.
+    public var selectedAudioStreamIndices: Set<Int>?
+    public var includeCompatibleSubtitles: Bool = true
 
     public init(sourceURL: URL, duration: CMTime, startTime: CMTime = .zero) {
         self.sourceURL = sourceURL
@@ -21,6 +24,8 @@ public struct EditSession: Equatable, Sendable {
         }
         self.markA = nil
         self.markB = nil
+        self.selectedAudioStreamIndices = nil
+        self.includeCompatibleSubtitles = true
     }
 
     public var duration: CMTime {
@@ -80,6 +85,11 @@ public struct EditSession: Equatable, Sendable {
         return !CMTimeRangeEqual(only.sourceRange, sourceRange)
     }
 
+    public func isAudioStreamSelected(_ index: Int) -> Bool {
+        guard let selectedAudioStreamIndices else { return true }
+        return selectedAudioStreamIndices.contains(index)
+    }
+
     public mutating func setMarkA(_ time: CMTime) {
         guard time.isValidNumeric else { return }
         markA = time.clamped(to: sourceRange)
@@ -119,14 +129,12 @@ public struct EditSession: Equatable, Sendable {
             }
 
             changed = true
-            // Left remainder: [segment.start, intersection.start)
             if CMTimeCompare(segment.start, intersection.start) < 0 {
                 let leftRange = CMTimeRange(start: segment.start, end: intersection.start)
                 if leftRange.duration > .zero {
                     updated.append(VideoSegment(sourceRange: leftRange))
                 }
             }
-            // Right remainder: [intersection.end, segment.end)
             if CMTimeCompare(intersection.end, segment.end) < 0 {
                 let rightRange = CMTimeRange(start: intersection.end, end: segment.end)
                 if rightRange.duration > .zero {
@@ -211,7 +219,6 @@ public struct EditSession: Equatable, Sendable {
                 merged.append(segment)
                 continue
             }
-            // Merge overlapping or touching segments
             if CMTimeCompare(segment.start, last.end) <= 0 {
                 let newEnd = CMTimeCompare(segment.end, last.end) > 0 ? segment.end : last.end
                 merged[merged.count - 1] = VideoSegment(
@@ -231,6 +238,24 @@ public struct EditSession: Equatable, Sendable {
         return segments.contains { segment in
             CMTimeCompare(sourceTime, segment.start) >= 0 && CMTimeCompare(sourceTime, segment.end) < 0
         }
+    }
+
+    public func segmentContaining(_ sourceTime: CMTime) -> VideoSegment? {
+        guard sourceTime.isValidNumeric else { return nil }
+        return segments.first { segment in
+            CMTimeCompare(sourceTime, segment.start) >= 0 && CMTimeCompare(sourceTime, segment.end) < 0
+        }
+    }
+
+    public func nextKeptRange(atOrAfter sourceTime: CMTime) -> CMTimeRange? {
+        guard sourceTime.isValidNumeric else { return nil }
+        for segment in segments {
+            if CMTimeCompare(sourceTime, segment.end) < 0 {
+                let start = CMTimeCompare(sourceTime, segment.start) > 0 ? sourceTime : segment.start
+                return CMTimeRange(start: start, end: segment.end)
+            }
+        }
+        return nil
     }
 
     public func outputTime(forSourceTime sourceTime: CMTime) -> CMTime? {
@@ -265,5 +290,7 @@ public struct EditSession: Equatable, Sendable {
             && lhs.segments == rhs.segments
             && lhs.markA == rhs.markA
             && lhs.markB == rhs.markB
+            && lhs.selectedAudioStreamIndices == rhs.selectedAudioStreamIndices
+            && lhs.includeCompatibleSubtitles == rhs.includeCompatibleSubtitles
     }
 }

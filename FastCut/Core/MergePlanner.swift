@@ -1,0 +1,203 @@
+import CoreMedia
+import Foundation
+
+public struct MergePlanner: Sendable {
+    public static func makePlan(
+        clips: [MergeClip],
+        outputURL: URL,
+        ffmpegAvailable: Bool
+    ) -> MergePlan {
+        var issues: [MergeCompatibilityIssue] = []
+
+        if !ffmpegAvailable {
+            issues.append(
+                MergeCompatibilityIssue(
+                    clipIndex: 0,
+                    clipName: "FFmpeg",
+                    message: "FFmpeg executable was not found.",
+                    isBlocking: true
+                )
+            )
+        }
+
+        if clips.count < 2 {
+            issues.append(
+                MergeCompatibilityIssue(
+                    clipIndex: 0,
+                    clipName: "Selection",
+                    message: "Add at least two clips to merge.",
+                    isBlocking: true
+                )
+            )
+        }
+
+        for (index, clip) in clips.enumerated() {
+            if clip.url.standardizedFileURL == outputURL.standardizedFileURL {
+                issues.append(
+                    MergeCompatibilityIssue(
+                        clipIndex: index,
+                        clipName: clip.url.lastPathComponent,
+                        message: "Output path cannot overwrite one of the input clips.",
+                        isBlocking: true
+                    )
+                )
+            }
+            if let error = clip.probeError {
+                issues.append(
+                    MergeCompatibilityIssue(
+                        clipIndex: index,
+                        clipName: clip.url.lastPathComponent,
+                        message: "Probe failed: \(error)",
+                        isBlocking: true
+                    )
+                )
+            } else if clip.mediaInfo == nil {
+                issues.append(
+                    MergeCompatibilityIssue(
+                        clipIndex: index,
+                        clipName: clip.url.lastPathComponent,
+                        message: "Metadata is still loading.",
+                        isBlocking: true
+                    )
+                )
+            }
+        }
+
+        let probedClips = clips.enumerated().compactMap { idx, clip -> (Int, MergeClip, MediaInfo)? in
+            guard let info = clip.mediaInfo else { return nil }
+            return (idx, clip, info)
+        }
+
+        var totalDuration = CMTime.zero
+        var totalBytes: Int64 = 0
+        var hasSizes = true
+
+        if let (_, _, refInfo) = probedClips.first {
+            guard let refVideo = refInfo.primaryVideo else {
+                issues.append(
+                    MergeCompatibilityIssue(
+                        clipIndex: 0,
+                        clipName: refInfo.url.lastPathComponent,
+                        message: "Reference clip has no video stream.",
+                        isBlocking: true
+                    )
+                )
+                return MergePlan(
+                    clips: clips,
+                    outputURL: outputURL,
+                    containerExtension: resolveExtension(outputURL: outputURL, firstClip: clips.first),
+                    totalDuration: .zero,
+                    estimatedOutputBytes: nil,
+                    issues: issues
+                )
+            }
+
+            for (index, clip, info) in probedClips {
+                totalDuration = CMTimeAdd(totalDuration, info.duration)
+                if let size = info.fileSize {
+                    totalBytes += size
+                } else {
+                    hasSizes = false
+                }
+
+                guard let v = info.primaryVideo else {
+                    issues.append(
+                        MergeCompatibilityIssue(
+                            clipIndex: index,
+                            clipName: clip.url.lastPathComponent,
+                            message: "Clip has no video stream.",
+                            isBlocking: true
+                        )
+                    )
+                    continue
+                }
+
+                if v.codecName.lowercased() != refVideo.codecName.lowercased() {
+                    issues.append(
+                        MergeCompatibilityIssue(
+                            clipIndex: index,
+                            clipName: clip.url.lastPathComponent,
+                            message: "Video codec mismatch (\(v.displayCodecName) vs \(refVideo.displayCodecName)).",
+                            isBlocking: true
+                        )
+                    )
+                }
+
+                if v.width != refVideo.width || v.height != refVideo.height {
+                    issues.append(
+                        MergeCompatibilityIssue(
+                            clipIndex: index,
+                            clipName: clip.url.lastPathComponent,
+                            message: "Resolution mismatch (\(v.width)×\(v.height) vs \(refVideo.width)×\(refVideo.height)).",
+                            isBlocking: true
+                        )
+                    )
+                }
+
+                if v.pixelFormat != refVideo.pixelFormat || v.bitDepth != refVideo.bitDepth {
+                    issues.append(
+                        MergeCompatibilityIssue(
+                            clipIndex: index,
+                            clipName: clip.url.lastPathComponent,
+                            message: "Pixel format or bit depth differs (\(v.pixelFormat ?? "?") vs \(refVideo.pixelFormat ?? "?")).",
+                            isBlocking: true
+                        )
+                    )
+                }
+
+                if info.audioStreams.count != refInfo.audioStreams.count {
+                    issues.append(
+                        MergeCompatibilityIssue(
+                            clipIndex: index,
+                            clipName: clip.url.lastPathComponent,
+                            message: "Audio stream count mismatch (\(info.audioStreams.count) vs \(refInfo.audioStreams.count)).",
+                            isBlocking: true
+                        )
+                    )
+                } else {
+                    for (aIdx, (a, refA)) in zip(info.audioStreams, refInfo.audioStreams).enumerated() {
+                        if a.codecName.lowercased() != refA.codecName.lowercased()
+                            || a.sampleRate != refA.sampleRate
+                            || a.channels != refA.channels {
+                            issues.append(
+                                MergeCompatibilityIssue(
+                                    clipIndex: index,
+                                    clipName: clip.url.lastPathComponent,
+                                    message: "Audio track #\(aIdx + 1) parameters mismatch (\(a.detailDescription) vs \(refA.detailDescription)).",
+                                    isBlocking: true
+                                )
+                            )
+                        }
+                    }
+                }
+
+                if let fps = v.nominalFPS, let refFPS = refVideo.nominalFPS, abs(fps - refFPS) > 0.25 {
+                    issues.append(
+                        MergeCompatibilityIssue(
+                            clipIndex: index,
+                            clipName: clip.url.lastPathComponent,
+                            message: "Frame rate differs (\(TimeFormatting.formatFPS(fps)) vs \(TimeFormatting.formatFPS(refFPS))).",
+                            isBlocking: false
+                        )
+                    )
+                }
+            }
+        }
+
+        return MergePlan(
+            clips: clips,
+            outputURL: outputURL,
+            containerExtension: resolveExtension(outputURL: outputURL, firstClip: clips.first),
+            totalDuration: totalDuration,
+            estimatedOutputBytes: hasSizes ? totalBytes : nil,
+            issues: issues
+        )
+    }
+
+    private static func resolveExtension(outputURL: URL, firstClip: MergeClip?) -> String {
+        let ext = outputURL.pathExtension.lowercased()
+        if !ext.isEmpty { return ext }
+        let clipExt = firstClip?.url.pathExtension.lowercased() ?? "mp4"
+        return clipExt.isEmpty ? "mp4" : clipExt
+    }
+}

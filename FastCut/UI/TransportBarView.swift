@@ -8,6 +8,10 @@ struct TransportBarView: View {
         appState.playbackController.status == .ready
     }
 
+    private var isPreviewOnly: Bool {
+        appState.playbackController.isPreviewOnly
+    }
+
     var body: some View {
         HStack(spacing: 12) {
             // Left: Current timecode + active A/B indicators
@@ -15,6 +19,7 @@ struct TransportBarView: View {
                 Text(TimeFormatting.formatTimecode(appState.currentTime))
                     .font(.system(size: 13, weight: .medium).monospacedDigit())
                     .foregroundStyle(.white.opacity(0.92))
+                    .accessibilityLabel("Playhead \(TimeFormatting.formatTimecode(appState.currentTime))")
 
                 if let markA = appState.session?.markA {
                     markBadge(label: "A", time: markA)
@@ -48,16 +53,17 @@ struct TransportBarView: View {
                 } label: {
                     Image(systemName: appState.playbackController.isPlaying ? "pause.fill" : "play.fill")
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.white.opacity(isReady ? 0.95 : 0.35))
+                        .foregroundStyle(.white.opacity(isReady && !isPreviewOnly ? 0.95 : 0.3))
                         .frame(width: 28, height: 28)
                         .background(
                             Circle()
-                                .strokeBorder(Color.white.opacity(isReady ? 0.65 : 0.2), lineWidth: 1.4)
+                                .strokeBorder(Color.white.opacity(isReady && !isPreviewOnly ? 0.65 : 0.2), lineWidth: 1.4)
                         )
                 }
                 .buttonStyle(.plain)
-                .disabled(!isReady)
-                .help("Play / Pause (Space)")
+                .disabled(!isReady || isPreviewOnly)
+                .help(isPreviewOnly ? "Continuous playback unavailable in preview-only container" : "Play / Pause (Space)")
+                .accessibilityLabel(appState.playbackController.isPlaying ? "Pause" : "Play")
 
                 transportIconButton(
                     systemName: "chevron.right",
@@ -73,6 +79,32 @@ struct TransportBarView: View {
                     disabled: !isReady
                 ) {
                     appState.jumpToNextKeyframe()
+                }
+
+                if appState.session?.hasEdits == true && !isPreviewOnly {
+                    Button {
+                        appState.toggleSkipRemovedDuringPlayback()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "forward.frame")
+                                .font(.system(size: 9, weight: .semibold))
+                            Text("Skip Cuts")
+                                .font(.system(size: 10, weight: .medium))
+                        }
+                        .foregroundStyle(appState.skipRemovedDuringPlayback ? .black : .white.opacity(0.8))
+                        .padding(.horizontal, 7)
+                        .frame(height: 20)
+                        .background(
+                            appState.skipRemovedDuringPlayback
+                                ? Color(red: 114.0 / 255.0, green: 201.0 / 255.0, blue: 156.0 / 255.0)
+                                : Color.white.opacity(0.08),
+                            in: RoundedRectangle(cornerRadius: 4)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Skip removed sections during playback (P)")
+                    .accessibilityLabel("Skip removed sections during playback")
+                    .accessibilityValue(appState.skipRemovedDuringPlayback ? "On" : "Off")
                 }
             }
 
@@ -123,5 +155,6 @@ struct TransportBarView: View {
         .buttonStyle(.plain)
         .disabled(disabled)
         .help(help)
+        .accessibilityLabel(help)
     }
 }

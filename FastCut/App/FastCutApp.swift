@@ -26,10 +26,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard appState.isExporting else {
-            appState.playbackController.shutdown()
-            return .terminateNow
-        }
         appState.prepareToTerminate {
             sender.reply(toApplicationShouldTerminate: true)
         }
@@ -57,12 +53,27 @@ struct FastCutApp: App {
                 }
                 .keyboardShortcut("o", modifiers: .command)
 
+                Button("Merge Compatible Videos…") {
+                    appState.openMergeSheet()
+                }
+                .keyboardShortcut("m", modifiers: [.command, .shift])
+
                 Divider()
 
                 Button("Export (Stream Copy)…") {
-                    appState.openExportSheet()
+                    appState.openExportSheet(initialOperation: .singleFile)
                 }
                 .keyboardShortcut("s", modifiers: .command)
+                .disabled(appState.session == nil)
+
+                Button("Remux Container…") {
+                    appState.openExportSheet(initialOperation: .remuxOnly)
+                }
+                .disabled(appState.session == nil)
+
+                Button("Extract Audio…") {
+                    appState.openExportSheet(initialOperation: .extractAudio)
+                }
                 .disabled(appState.session == nil)
             }
 
@@ -114,6 +125,40 @@ struct FastCutApp: App {
                     appState.resetEdits()
                 }
                 .disabled(appState.session?.hasEdits != true)
+            }
+
+            CommandMenu("Playback") {
+                Button(appState.skipRemovedDuringPlayback ? "Disable Skip Removed Sections" : "Skip Removed Sections") {
+                    appState.toggleSkipRemovedDuringPlayback()
+                }
+                .disabled(appState.session == nil)
+
+                Divider()
+
+                Button("Zoom In Timeline") {
+                    appState.zoomIn()
+                }
+                .keyboardShortcut("=", modifiers: .command)
+                .disabled(appState.session == nil)
+
+                Button("Zoom Out Timeline") {
+                    appState.zoomOut()
+                }
+                .keyboardShortcut("-", modifiers: .command)
+                .disabled(appState.session == nil)
+
+                Button("Reset Timeline Zoom") {
+                    appState.resetZoom()
+                }
+                .keyboardShortcut("0", modifiers: .command)
+                .disabled(appState.timelineZoom <= 1.01)
+            }
+
+            CommandGroup(replacing: .help) {
+                Button("Keyboard Shortcuts") {
+                    appState.isShowingShortcutsSheet = true
+                }
+                .keyboardShortcut("/", modifiers: .command)
             }
         }
     }
