@@ -50,7 +50,7 @@ public enum OutputContainer: String, CaseIterable, Identifiable, Sendable {
         case .mp4, .m4v, .mov:
             return ["mov_text", "tx3g"]
         case .mkv:
-            return ["subrip", "srt", "ass", "ssa", "mov_text", "webvtt", "hdmv_pgs_subtitle"]
+            return ["subrip", "srt", "ass", "ssa", "webvtt", "hdmv_pgs_subtitle"]
         case .webm:
             return ["webvtt"]
         }

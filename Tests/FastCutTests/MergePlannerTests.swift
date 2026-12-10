@@ -13,7 +13,9 @@ struct MergePlannerTests {
         pixFmt: String = "yuv420p",
         audioRate: Int? = 48_000,
         channels: Int? = 2,
-        durationSec: Double = 10
+        durationSec: Double = 10,
+        videoTimescale: Int64 = 90_000,
+        audioTimescale: Int64 = 48_000
     ) -> MergeClip {
         let url = URL(fileURLWithPath: "/tmp/\(name)")
         let video = VideoStreamInfo(
@@ -25,11 +27,12 @@ struct MergePlannerTests {
             bitDepth: 8,
             rFrameRate: Rational(numerator: 30, denominator: 1),
             avgFrameRate: Rational(numerator: 30, denominator: 1),
-            timeBase: Rational(numerator: 1, denominator: 90_000)
+            timeBase: Rational(numerator: 1, denominator: videoTimescale)
         )
         let audios: [AudioStreamInfo]
         if let audioRate, let channels {
-            audios = [AudioStreamInfo(index: 1, codecName: "aac", sampleRate: audioRate, channels: channels)]
+            audios = [AudioStreamInfo(index: 1, codecName: "aac", sampleRate: audioRate, channels: channels,
+                                      timeBase: Rational(numerator: 1, denominator: audioTimescale))]
         } else {
             audios = []
         }
@@ -96,6 +99,19 @@ struct MergePlannerTests {
             ffmpegAvailable: true
         )
         #expect(!overwritePlan.canMerge)
+    }
+
+    @Test
+    func rejectsDifferentPacketTimeBasesWithMatchingCodecsAndRates() {
+        let base = makeClip(name: "time-base-a.mp4", videoTimescale: 12_800)
+        let videoMismatch = makeClip(name: "time-base-b.mp4", videoTimescale: 14_400)
+        let audioMismatch = makeClip(name: "time-base-c.mp4", videoTimescale: 12_800, audioTimescale: 90_000)
+        let out = URL(fileURLWithPath: "/tmp/time-base-out.mp4")
+        let plan = MergePlanner.makePlan(clips: [base, videoMismatch, audioMismatch],
+                                         outputURL: out, ffmpegAvailable: true)
+        #expect(!plan.canMerge)
+        #expect(plan.blockingIssues.contains { $0.clipIndex == 1 && $0.message.contains("Video time base") })
+        #expect(plan.blockingIssues.contains { $0.clipIndex == 2 && $0.message.contains("Audio track #1 time base") })
     }
 
     @Test

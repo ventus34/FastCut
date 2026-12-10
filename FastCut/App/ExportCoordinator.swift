@@ -118,7 +118,7 @@ public final class ExportCoordinator {
             panel.prompt = "Export Here"
             panel.message = "Choose destination folder for \(currentPlan.plannedSegments.count) segment files"
             guard panel.runModal() == .OK, let dirURL = panel.url else { return }
-            chosenURL = dirURL
+            chosenURL = URL(fileURLWithPath: dirURL.path, isDirectory: true)
         } else {
             let panel = NSSavePanel()
             panel.directoryURL = session.sourceURL.deletingLastPathComponent()
@@ -145,12 +145,11 @@ public final class ExportCoordinator {
             mode: mode,
             outputContainer: selectedOutputContainer
         )
-        activePlan = finalPlan
-
         guard finalPlan.canExport else {
             error = finalPlan.blockingIssues.first?.message
             return
         }
+        activePlan = finalPlan
 
         startExport(
             plan: finalPlan,
@@ -205,7 +204,6 @@ public final class ExportCoordinator {
                         }
                     }
                 }
-                guard !Task.isCancelled else { return }
                 self.isExporting = false
                 self.progress = nil
                 self.lastExportedURL = result.outputURL
@@ -231,8 +229,10 @@ public final class ExportCoordinator {
         }
     }
 
-    public func cancelExport() {
+    @discardableResult
+    public func cancelExport() -> Task<Void, Never>? {
         exportTask?.cancel()
+        return exportTask
     }
 
     public func resetLastExportedURL() {

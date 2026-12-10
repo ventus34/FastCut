@@ -6,12 +6,30 @@ public struct EditSnapshot: Equatable, Sendable {
     public let markA: CMTime?
     public let markB: CMTime?
     public let actionDescription: String
+    private let sourceRange: CMTimeRange
+    private let hasEdits: Bool
 
     public init(session: EditSession, actionDescription: String) {
         self.segments = session.segments
         self.markA = session.markA
         self.markB = session.markB
         self.actionDescription = actionDescription
+        self.sourceRange = session.sourceRange
+        self.hasEdits = session.hasEdits
+    }
+
+    fileprivate func restore(in session: inout EditSession) {
+        if CMTimeRangeEqual(sourceRange, session.sourceRange) {
+            session.segments = segments
+        } else if hasEdits {
+            session.segments = EditSession.normalize(segments, within: session.sourceRange)
+        } else if session.duration > .zero {
+            session.segments = [VideoSegment(sourceRange: session.sourceRange)]
+        } else {
+            session.segments = []
+        }
+        session.markA = markA?.clamped(to: session.sourceRange)
+        session.markB = markB?.clamped(to: session.sourceRange)
     }
 }
 
@@ -42,9 +60,7 @@ public struct EditHistory: Sendable {
     public mutating func undo(currentSession: inout EditSession) -> String? {
         guard let snapshot = undoStack.popLast() else { return nil }
         redoStack.append(EditSnapshot(session: currentSession, actionDescription: snapshot.actionDescription))
-        currentSession.segments = snapshot.segments
-        currentSession.markA = snapshot.markA
-        currentSession.markB = snapshot.markB
+        snapshot.restore(in: &currentSession)
         return snapshot.actionDescription
     }
 
@@ -52,9 +68,7 @@ public struct EditHistory: Sendable {
     public mutating func redo(currentSession: inout EditSession) -> String? {
         guard let snapshot = redoStack.popLast() else { return nil }
         undoStack.append(EditSnapshot(session: currentSession, actionDescription: snapshot.actionDescription))
-        currentSession.segments = snapshot.segments
-        currentSession.markA = snapshot.markA
-        currentSession.markB = snapshot.markB
+        snapshot.restore(in: &currentSession)
         return snapshot.actionDescription
     }
 

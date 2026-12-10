@@ -32,6 +32,19 @@ public struct EditSession: Equatable, Sendable {
         sourceRange.duration
     }
 
+    func withSourceDuration(_ duration: CMTime) -> EditSession {
+        guard duration.isValidNumeric, duration > .zero, duration != sourceRange.duration else { return self }
+        var updated = EditSession(sourceURL: sourceURL, duration: duration, startTime: sourceRange.start)
+        if hasEdits {
+            updated.segments = Self.normalize(segments, within: updated.sourceRange)
+        }
+        updated.markA = markA?.clamped(to: updated.sourceRange)
+        updated.markB = markB?.clamped(to: updated.sourceRange)
+        updated.selectedAudioStreamIndices = selectedAudioStreamIndices
+        updated.includeCompatibleSubtitles = includeCompatibleSubtitles
+        return updated
+    }
+
     public var selection: CMTimeRange? {
         guard let a = markA, let b = markB, a.isValidNumeric, b.isValidNumeric else {
             return nil

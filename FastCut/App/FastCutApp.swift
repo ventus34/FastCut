@@ -29,7 +29,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appState.prepareToTerminate {
             sender.reply(toApplicationShouldTerminate: true)
         }
-        return .terminateLater
     }
 }
 

@@ -1,7 +1,7 @@
 import CoreMedia
 import Foundation
 
-public struct Rational: Equatable, Hashable, Sendable {
+public struct Rational: Equatable, Hashable, Sendable, CustomStringConvertible {
     public let numerator: Int64
     public let denominator: Int64
 
@@ -35,6 +35,8 @@ public struct Rational: Equatable, Hashable, Sendable {
     public var isValid: Bool {
         denominator > 0
     }
+
+    public var description: String { "\(numerator)/\(denominator)" }
 
     public var doubleValue: Double {
         guard denominator != 0 else { return 0 }

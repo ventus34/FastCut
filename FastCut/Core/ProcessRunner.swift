@@ -81,6 +81,7 @@ public enum ProcessError: Error, LocalizedError, Sendable {
 private final class ProcessExecutionState: @unchecked Sendable {
     private let lock = NSLock()
     private var process: Process?
+    private var didLaunch = false
     private var cancelled = false
     private var resumed = false
     private var stdoutData = Data()
@@ -103,13 +104,23 @@ private final class ProcessExecutionState: @unchecked Sendable {
         return cancelled
     }
 
-    func markCancelled() {
-        let procToKill: Process?
+    func processDidLaunch() {
         lock.lock()
-        cancelled = true
-        procToKill = process
+        didLaunch = true
+        let procToKill = cancelled ? process : nil
         lock.unlock()
+        stop(procToKill)
+    }
 
+    func markCancelled() {
+        lock.lock()
+        let procToKill = !cancelled && didLaunch ? process : nil
+        cancelled = true
+        lock.unlock()
+        stop(procToKill)
+    }
+
+    private func stop(_ procToKill: Process?) {
         if let procToKill, procToKill.isRunning {
             procToKill.terminate()
             let pid = procToKill.processIdentifier
@@ -293,6 +304,7 @@ public final class ProcessRunner: Sendable {
 
                 do {
                     try process.run()
+                    state.processDidLaunch()
                 } catch {
                     try? stdoutHandle.close()
                     try? stderrHandle.close()

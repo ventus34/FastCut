@@ -132,15 +132,7 @@ public final class StreamCopyMerger: Sendable {
             }
         }
 
-        do {
-            if fm.fileExists(atPath: plan.outputURL.path) {
-                _ = try fm.replaceItemAt(plan.outputURL, withItemAt: tempFinalURL)
-            } else {
-                try fm.moveItem(at: tempFinalURL, to: plan.outputURL)
-            }
-        } catch {
-            throw StreamCopyExportError.destinationPublishFailed(error.localizedDescription)
-        }
+        try OutputFiles.publish(tempFinalURL, to: plan.outputURL, protecting: plan.clips.map(\.url))
 
         onProgress(ExportProgress(
             fractionCompleted: 1.0,

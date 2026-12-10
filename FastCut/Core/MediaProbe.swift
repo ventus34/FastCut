@@ -44,6 +44,39 @@ public final class MediaProbe: Sendable {
         return try Self.parse(jsonData: output.stdout, url: url)
     }
 
+    struct SubtitlePacket: Sendable {
+        let streamIndex: Int
+        let start: CMTime
+        let duration: CMTime
+
+        func overlaps(_ range: CMTimeRange) -> Bool {
+            guard start < range.end else { return false }
+            return duration > .zero ? CMTimeAdd(start, duration) > range.start : start >= range.start
+        }
+    }
+
+    func subtitlePackets(in source: MediaInfo) async throws -> [SubtitlePacket] {
+        guard let binary = ffprobeURL ?? ToolLocator.locate("ffprobe") else {
+            throw MediaProbeError.ffprobeNotFound
+        }
+        let args = [
+            "-v", "error", "-select_streams", "s", "-show_packets",
+            "-show_entries", "packet=stream_index,pts_time,dts_time,duration_time",
+            "-of", "json", source.url.path
+        ]
+        let output = try await runner.run(executableURL: binary, arguments: args)
+        let packets = try JSONDecoder().decode(RawSubtitlePackets.self, from: output.stdout).packets
+        return packets.compactMap { packet in
+            guard let start = Self.parseCMTime(secondsString: packet.pts)
+                ?? Self.parseCMTime(secondsString: packet.dts) else { return nil }
+            return SubtitlePacket(
+                streamIndex: packet.streamIndex,
+                start: CMTimeSubtract(start, source.startTime),
+                duration: Self.parseCMTime(secondsString: packet.duration) ?? .zero
+            )
+        }
+    }
+
     public static func parse(jsonData: Data, url: URL) throws -> MediaInfo {
         let decoded: RawProbeOutput
         do {
@@ -190,10 +223,10 @@ public final class MediaProbe: Sendable {
     private static func parseCMTime(secondsString: String?) -> CMTime? {
         guard let secondsString,
               let seconds = Double(secondsString),
-              seconds.isFinite else {
+              let micros = Int64(exactly: (seconds * 1_000_000).rounded()) else {
             return nil
         }
-        return CMTime(seconds: seconds, preferredTimescale: 90_000)
+        return CMTime(value: micros, timescale: 1_000_000)
     }
 
     private static func inferBitDepth(bitsPerRawSample: String?, pixelFormat: String?) -> Int? {
@@ -262,6 +295,24 @@ public final class MediaProbe: Sendable {
 }
 
 // MARK: - Decodable ffprobe JSON models
+
+private struct RawSubtitlePackets: Decodable {
+    struct Packet: Decodable {
+        let streamIndex: Int
+        let pts: String?
+        let dts: String?
+        let duration: String?
+
+        enum CodingKeys: String, CodingKey {
+            case streamIndex = "stream_index"
+            case pts = "pts_time"
+            case dts = "dts_time"
+            case duration = "duration_time"
+        }
+    }
+
+    let packets: [Packet]
+}
 
 private struct RawProbeOutput: Decodable {
     let streams: [RawStream]?

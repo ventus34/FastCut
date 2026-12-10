@@ -54,12 +54,14 @@ public struct AccessPoint: Equatable, Hashable, Sendable {
 public final class KeyframeStreamParser: @unchecked Sendable {
     private let lock = NSLock()
     private let timeBase: Rational
+    private let inputStart: CMTime
     private var primaryPoints: [AccessPoint] = []
     private var fallbackDiscardablePoints: [AccessPoint] = []
     private var lastPrimaryKeyPTS: CMTime?
 
-    public init(timeBase: Rational) {
+    public init(timeBase: Rational, inputStart: CMTime = .zero) {
         self.timeBase = timeBase
+        self.inputStart = inputStart
     }
 
     public func consumeLine(_ line: String) {
@@ -85,7 +87,7 @@ public final class KeyframeStreamParser: @unchecked Sendable {
             if let lastPTS = lastPrimaryKeyPTS,
                let pktTicks = ptsTicks,
                !primaryPoints.isEmpty {
-                let pktTime = timeBase.cmTime(forTicks: pktTicks)
+                let pktTime = CMTimeSubtract(timeBase.cmTime(forTicks: pktTicks), inputStart)
                 if pktTime.isValidNumeric && CMTimeCompare(pktTime, lastPTS) < 0 {
                     let idx = primaryPoints.count - 1
                     let existing = primaryPoints[idx]
@@ -103,9 +105,9 @@ public final class KeyframeStreamParser: @unchecked Sendable {
         }
 
         guard let resolvedTicks = ptsTicks ?? dtsTicks else { return }
-        let ptsTime = timeBase.cmTime(forTicks: resolvedTicks)
+        let ptsTime = CMTimeSubtract(timeBase.cmTime(forTicks: resolvedTicks), inputStart)
         guard ptsTime.isValidNumeric else { return }
-        let dtsTime = dtsTicks.map { timeBase.cmTime(forTicks: $0) }
+        let dtsTime = dtsTicks.map { CMTimeSubtract(timeBase.cmTime(forTicks: $0), inputStart) }
 
         let isDiscardable = flagsField.contains("D")
         if isDiscardable {
@@ -192,7 +194,11 @@ public struct KeyframeIndex: Equatable, Sendable {
         return low < points.count ? points[low] : nil
     }
 
-    public func nearestAtOrBefore(_ time: CMTime, tolerance: CMTime = .fastCutTolerance) -> AccessPoint? {
+    public func nearestAtOrBefore(
+        _ time: CMTime,
+        tolerance: CMTime = .fastCutTolerance,
+        closedGOPOnly: Bool = false
+    ) -> AccessPoint? {
         guard !points.isEmpty, time.isValidNumeric else { return nil }
         let threshold = CMTimeAdd(time, tolerance)
         var low = 0
@@ -206,10 +212,17 @@ public struct KeyframeIndex: Equatable, Sendable {
             }
         }
         let idx = low - 1
+        if closedGOPOnly, idx >= 0 {
+            return points[...idx].last(where: \.isClosedGOP)
+        }
         return idx >= 0 ? points[idx] : nil
     }
 
-    public func nearestAtOrAfter(_ time: CMTime, tolerance: CMTime = .fastCutTolerance) -> AccessPoint? {
+    public func nearestAtOrAfter(
+        _ time: CMTime,
+        tolerance: CMTime = .fastCutTolerance,
+        closedGOPOnly: Bool = false
+    ) -> AccessPoint? {
         guard !points.isEmpty, time.isValidNumeric else { return nil }
         let threshold = CMTimeSubtract(time, tolerance)
         var low = 0
@@ -221,6 +234,9 @@ public struct KeyframeIndex: Equatable, Sendable {
             } else {
                 high = mid
             }
+        }
+        if closedGOPOnly {
+            return points[low...].first(where: \.isClosedGOP)
         }
         return low < points.count ? points[low] : nil
     }
@@ -248,13 +264,14 @@ public struct KeyframeIndex: Equatable, Sendable {
 
         let args = [
             "-v", "error",
-            "-select_streams", "v:0",
+            "-select_streams", "\(video.index)",
             "-show_entries", "packet=pts,dts,flags",
             "-print_format", "csv=p=0",
             url.path
         ]
 
-        let parser = KeyframeStreamParser(timeBase: video.timeBase)
+        // Packet timestamps include the demuxer start. The playhead and FFmpeg's input seek are relative to it.
+        let parser = KeyframeStreamParser(timeBase: video.timeBase, inputStart: mediaInfo.startTime)
         _ = try await runner.run(
             executableURL: binary,
             arguments: args,

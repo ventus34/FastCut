@@ -47,7 +47,8 @@ public struct ExportVerifier: Sendable {
         tempURL: URL,
         source: MediaInfo,
         plan: ExportPlan,
-        expectedDurationOverride: CMTime? = nil
+        expectedDurationOverride: CMTime? = nil,
+        expectedSubtitles: [AuxiliaryStreamInfo]? = nil
     ) async throws -> ExportVerificationReport {
         let attributes = try FileManager.default.attributesOfItem(atPath: tempURL.path)
         let fileSize = (attributes[.size] as? NSNumber)?.int64Value ?? 0
@@ -61,7 +62,8 @@ public struct ExportVerifier: Sendable {
             output: outputInfo,
             plan: plan,
             fileSize: fileSize,
-            expectedDurationOverride: expectedDurationOverride
+            expectedDurationOverride: expectedDurationOverride,
+            expectedSubtitles: expectedSubtitles
         )
         if !report.isValid {
             throw StreamCopyExportError.verificationFailed(report.summary)
@@ -98,7 +100,8 @@ public struct ExportVerifier: Sendable {
         output: MediaInfo,
         plan: ExportPlan,
         fileSize: Int64,
-        expectedDurationOverride: CMTime? = nil
+        expectedDurationOverride: CMTime? = nil,
+        expectedSubtitles: [AuxiliaryStreamInfo]? = nil
     ) -> ExportVerificationReport {
         var issues: [ExportVerificationIssue] = []
 
@@ -147,15 +150,14 @@ public struct ExportVerifier: Sendable {
                                 actual: outVideo.hdrFormat.rawValue
                             ))
                         }
-                        if srcVideo.rotationDegrees != 0 &&
-                            ["mp4", "mov", "m4v"].contains(plan.containerExtension.lowercased()) &&
-                            abs(outVideo.rotationDegrees) != abs(srcVideo.rotationDegrees) {
-                            issues.append(ExportVerificationIssue(
-                                field: "Rotation",
-                                expected: "\(srcVideo.rotationDegrees)°",
-                                actual: "\(outVideo.rotationDegrees)°"
-                            ))
-                        }
+                    }
+                    if ["mp4", "mov", "m4v"].contains(plan.containerExtension.lowercased()),
+                       (srcVideo.rotationDegrees - outVideo.rotationDegrees) % 360 != 0 {
+                        issues.append(ExportVerificationIssue(
+                            field: "Rotation",
+                            expected: "\(srcVideo.rotationDegrees)°",
+                            actual: "\(outVideo.rotationDegrees)°"
+                        ))
                     }
                 } else {
                     issues.append(ExportVerificationIssue(
@@ -171,6 +173,19 @@ public struct ExportVerifier: Sendable {
                     field: "Video stream",
                     expected: "0 streams",
                     actual: "\(output.videoStreams.count) stream(s)"
+                ))
+            }
+        }
+
+        if let expectedSubtitles {
+            let actualSubtitles = output.auxiliaryStreams.filter { $0.codecType == "subtitle" }
+            let expectedCodecs = expectedSubtitles.map { canonicalCodec($0.codecName ?? "") }
+            let actualCodecs = actualSubtitles.map { canonicalCodec($0.codecName ?? "") }
+            if expectedCodecs != actualCodecs {
+                issues.append(ExportVerificationIssue(
+                    field: "Subtitle tracks",
+                    expected: "\(expectedCodecs.count) (\(expectedCodecs.joined(separator: ", ")))",
+                    actual: "\(actualCodecs.count) (\(actualCodecs.joined(separator: ", ")))"
                 ))
             }
         }
@@ -298,9 +313,10 @@ public struct ExportVerifier: Sendable {
         }
 
         if plan.totalDuration.isValidNumeric && plan.totalDuration.seconds > 0 {
-            let toleranceSec = max(0.75, plan.totalDuration.seconds * 0.2)
+            let frameTolerance = 2.0 / (reference.primaryVideo?.nominalFPS ?? 25.0)
+            let toleranceSec = max(0.25, frameTolerance) + 0.002 * Double(plan.clips.count)
             let diff = abs(output.duration.seconds - plan.totalDuration.seconds)
-            if diff > toleranceSec {
+            if !output.duration.isValidNumeric || output.duration <= .zero || diff > toleranceSec {
                 issues.append(ExportVerificationIssue(
                     field: "Merged duration",
                     expected: TimeFormatting.formatTimecode(plan.totalDuration),
@@ -327,6 +343,8 @@ public struct ExportVerifier: Sendable {
         switch codec.lowercased() {
         case "h265": return "hevc"
         case "avc": return "h264"
+        case "tx3g": return "mov_text"
+        case "srt": return "subrip"
         default: return codec.lowercased()
         }
     }

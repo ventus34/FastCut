@@ -146,11 +146,11 @@ public final class MergeCoordinator {
             outputURL: outURL,
             ffmpegAvailable: ffmpegAvailableProvider()
         )
-        plan = finalPlan
         guard finalPlan.canMerge else {
             error = finalPlan.blockingIssues.first?.message
             return
         }
+        plan = finalPlan
 
         error = nil
         isMerging = true
@@ -169,7 +169,6 @@ public final class MergeCoordinator {
                         self?.progress = update
                     }
                 }
-                guard !Task.isCancelled else { return }
                 self.isMerging = false
                 self.progress = nil
                 self.lastMergedURL = result.outputURL
@@ -191,8 +190,10 @@ public final class MergeCoordinator {
         }
     }
 
-    public func cancelMerge() {
+    @discardableResult
+    public func cancelMerge() -> Task<Void, Never>? {
         mergeTask?.cancel()
+        return mergeTask
     }
 
     private func isCancelledError(_ error: ProcessError) -> Bool {

@@ -47,6 +47,18 @@ final class ExporterIntegrationTests {
         )
     }
 
+    private func videoFrameHashes(in url: URL) async throws -> [String] {
+        let output = try await runner.run(
+            executableURL: ffmpegURL,
+            arguments: ["-nostdin", "-v", "error", "-xerror", "-i", url.path, "-map", "0:v:0",
+                        "-fps_mode", "passthrough", "-f", "framemd5", "-"]
+        )
+        return String(decoding: output.stdout, as: UTF8.self).split(whereSeparator: \.isNewline).compactMap { line in
+            guard !line.hasPrefix("#") else { return nil }
+            return line.split(separator: ",").last?.trimmingCharacters(in: .whitespaces)
+        }
+    }
+
     private func sha256(of url: URL) throws -> String {
         let data = try Data(contentsOf: url)
         let digest = SHA256.hash(data: data)
@@ -142,8 +154,8 @@ final class ExporterIntegrationTests {
 
         var session = EditSession(sourceURL: source, duration: info.duration)
         session.removeRange(CMTimeRange(
-            start: CMTime(seconds: 2.3, preferredTimescale: 1000),
-            end: CMTime(seconds: 3.7, preferredTimescale: 1000)
+            start: CMTime(seconds: 1.8, preferredTimescale: 1000),
+            end: CMTime(seconds: 4.2, preferredTimescale: 1000)
         ))
 
         let out = tempDir.appendingPathComponent("h264_bframes_cut.mp4")
@@ -156,10 +168,87 @@ final class ExporterIntegrationTests {
         )
         #expect(plan.canExport)
         #expect(plan.warnings.contains { $0.code == "b_frames_open_gop_note" })
+        #expect(plan.plannedSegments.count == 2)
 
         let result = try await exporter.export(plan: plan, sourceRange: session.sourceRange) { _ in }
         #expect(result.verifiedMediaInfo.primaryVideo?.codecName == "h264")
-        try await verifyDecodeClean(url: out)
+        let sourceFrames = try await videoFrameHashes(in: source)
+        let outputFrames = try await videoFrameHashes(in: out)
+        #expect(outputFrames == Array(sourceFrames.prefix(60)) + Array(sourceFrames.suffix(60)))
+    }
+
+    @Test
+    func transportStreamCutUsesTheSameClockAsThePlayhead() async throws {
+        let source = tempDir.appendingPathComponent("source.ts")
+        try await generateFixture(args: [
+            "-f", "lavfi", "-i", "testsrc2=duration=6:size=128x72:rate=25",
+            "-c:v", "libx264", "-bf", "0", "-g", "25", "-sc_threshold", "0", source.path
+        ])
+        let info = try await probe.probe(url: source)
+        let index = try await KeyframeIndex.build(for: source, mediaInfo: info, runner: runner, ffprobeURL: ffprobeURL)
+        #expect(info.startTime.seconds > 0)
+        #expect(index.points.first?.pts.seconds == 0)
+        let output = tempDir.appendingPathComponent("cut.mkv")
+
+        var early = EditSession(sourceURL: source, duration: info.duration)
+        early.setMarkA(CMTime(value: 4, timescale: 10))
+        early.setMarkB(CMTime(value: 12, timescale: 10))
+        early.keepOnlySelection()
+        let earlyPlan = ExportPlanner.makePlan(session: early, mediaInfo: info, keyframeIndex: index,
+                                              outputURL: output, ffmpegAvailable: true)
+        #expect(earlyPlan.canExport)
+        #expect(earlyPlan.plannedSegments.first?.actualRange.start.seconds == 0)
+
+        var session = EditSession(sourceURL: source, duration: info.duration)
+        session.setMarkA(CMTime(value: 2, timescale: 1))
+        session.setMarkB(CMTime(value: 4, timescale: 1))
+        session.keepOnlySelection()
+        let plan = ExportPlanner.makePlan(session: session, mediaInfo: info, keyframeIndex: index,
+                                         outputURL: output, ffmpegAvailable: true)
+        _ = try await exporter.export(plan: plan, sourceRange: session.sourceRange, sourceMediaInfo: info) { _ in }
+        let sourceFrames = try await videoFrameHashes(in: source)
+        let outputFrames = try await videoFrameHashes(in: output)
+        #expect(outputFrames == Array(sourceFrames[50..<100]))
+    }
+
+    @Test
+    func audioExtractionCopiesOnlyPacketsWithinAnInteriorSelection() async throws {
+        let source = tempDir.appendingPathComponent("audio-with-long-gops.mp4")
+        try await generateFixture(args: [
+            "-f", "lavfi", "-i", "testsrc2=duration=6:size=128x72:rate=25",
+            "-f", "lavfi", "-i", "sine=frequency=446:duration=6:sample_rate=48000",
+            "-c:v", "libx264", "-bf", "0", "-g", "25", "-sc_threshold", "0", "-c:a", "aac", source.path
+        ])
+        let info = try await probe.probe(url: source)
+        let output = tempDir.appendingPathComponent("interior.m4a")
+        var session = EditSession(sourceURL: source, duration: info.duration)
+        session.setMarkA(CMTime(value: 245, timescale: 100))
+        session.setMarkB(CMTime(value: 435, timescale: 100))
+        session.keepOnlySelection()
+        let plan = ExportPlanner.makePlan(session: session, mediaInfo: info, keyframeIndex: nil, outputURL: output,
+                                         ffmpegAvailable: true, operation: .extractAudio)
+        _ = try await exporter.export(plan: plan, sourceRange: session.sourceRange, sourceMediaInfo: info) { _ in }
+
+        struct Packet: Decodable {
+            let pts_time: String
+            let data_hash: String
+        }
+        struct Probe: Decodable { let packets: [Packet] }
+        func audioPackets(_ url: URL) async throws -> [Packet] {
+            let result = try await runner.run(
+                executableURL: ffprobeURL,
+                arguments: ["-v", "error", "-select_streams", "a:0", "-show_packets", "-show_data_hash", "md5",
+                            "-show_entries", "packet=pts_time,data_hash", "-of", "json", url.path]
+            )
+            return try JSONDecoder().decode(Probe.self, from: result.stdout).packets
+        }
+        let expected = try await audioPackets(source).filter { packet in
+            guard let time = Double(packet.pts_time) else { return false }
+            return time >= 2.45 && time < 4.35
+        }
+        let extracted = try await audioPackets(output)
+        #expect(!expected.isEmpty)
+        #expect(extracted.map(\.data_hash) == expected.map(\.data_hash))
     }
 
     @Test
@@ -420,6 +509,18 @@ final class ExporterIntegrationTests {
             #expect(FileManager.default.fileExists(atPath: segURL.path))
             try await verifyDecodeClean(url: segURL)
         }
+        let repeatPlan = ExportPlanner.makePlan(
+            session: session, mediaInfo: info, keyframeIndex: index, outputURL: segDir,
+            ffmpegAvailable: true, operation: .separateSegments, outputContainer: .mp4
+        )
+        #expect(!repeatPlan.canExport)
+        #expect(repeatPlan.blockingIssues.contains(.destinationExists(sepResult.outputURLs[0])))
+        let before = try sepResult.outputURLs.map(sha256)
+        // A plan made before the files appeared must also fail at execution time.
+        await #expect(throws: StreamCopyExportError.self) {
+            _ = try await exporter.export(plan: sepPlan, sourceRange: session.sourceRange) { _ in }
+        }
+        #expect(try sepResult.outputURLs.map(sha256) == before)
 
         // 2. Lossless Audio Extraction (.m4a)
         let audioOut = tempDir.appendingPathComponent("extracted.m4a")
@@ -516,6 +617,62 @@ final class ExporterIntegrationTests {
         #expect(result.verifiedMediaInfo.primaryVideo?.codecName == "h264")
         #expect(result.verifiedMediaInfo.audioStreams.count == 1)
         try await verifyDecodeClean(url: out)
+    }
+
+    @Test
+    func smartCutPreservesRotationAndClipsSubtitlesAcrossBoundaryPieces() async throws {
+        let raw = tempDir.appendingPathComponent("unrotated.mp4")
+        try await generateFixture(args: [
+            "-f", "lavfi", "-i", "testsrc2=duration=4:size=128x72:rate=25",
+            "-c:v", "libx264", "-bf", "0", "-g", "25", "-sc_threshold", "0", raw.path
+        ])
+        let text = tempDir.appendingPathComponent("captions.srt")
+        try "1\n00:00:00,800 --> 00:00:02,800\nAcross the cut\n".write(to: text, atomically: true, encoding: .utf8)
+        let source = tempDir.appendingPathComponent("rotated.mp4")
+        try await generateFixture(args: [
+            "-display_rotation", "90", "-i", raw.path, "-i", text.path,
+            "-map", "0:v:0", "-map", "1:s:0", "-c:v", "copy", "-c:s", "mov_text", source.path
+        ])
+        let info = try await probe.probe(url: source)
+        let index = try await KeyframeIndex.build(for: source, mediaInfo: info, runner: runner, ffprobeURL: ffprobeURL)
+        #expect(info.primaryVideo?.rotationDegrees == 90)
+        var session = EditSession(sourceURL: source, duration: info.duration)
+        let wanted = [
+            CMTimeRange(start: CMTime(value: 7, timescale: 10), end: CMTime(value: 13, timescale: 10)),
+            CMTimeRange(start: CMTime(value: 25, timescale: 10), end: CMTime(value: 33, timescale: 10))
+        ]
+        session.segments = wanted.map { VideoSegment(sourceRange: $0) }
+        let output = tempDir.appendingPathComponent("portrait_cut.mp4")
+        let plan = ExportPlanner.makePlan(session: session, mediaInfo: info, keyframeIndex: index,
+                                         outputURL: output, ffmpegAvailable: true, mode: .smartCutExperimental)
+        let result = try await smartCutExporter.export(plan: plan, mediaInfo: info, keyframeIndex: index,
+                                                      sourceRange: session.sourceRange) { _ in }
+        #expect(result.verifiedMediaInfo.primaryVideo?.rotationDegrees == 90)
+        #expect(result.verifiedMediaInfo.primaryVideo?.width == 128)
+        #expect(result.verifiedMediaInfo.primaryVideo?.height == 72)
+        let subtitles = try await runner.run(executableURL: ffmpegURL, arguments: [
+            "-nostdin", "-v", "error", "-i", output.path, "-map", "0:s:0", "-f", "srt", "pipe:1"
+        ])
+        let srt = String(decoding: subtitles.stdout, as: UTF8.self)
+        #expect(srt.contains("00:00:00,100 --> 00:00:00,900"))
+        #expect(srt.components(separatedBy: "Across the cut").count == 2)
+
+        session.segments.append(VideoSegment(sourceRange: CMTimeRange(
+            start: CMTime(value: 34, timescale: 10), end: CMTime(value: 38, timescale: 10)
+        )))
+        let parts = tempDir.appendingPathComponent("portrait_parts", isDirectory: true)
+        let partsPlan = ExportPlanner.makePlan(session: session, mediaInfo: info, keyframeIndex: index,
+                                              outputURL: parts, ffmpegAvailable: true,
+                                              operation: .separateSegments, mode: .smartCutExperimental)
+        let partsResult = try await smartCutExporter.export(plan: partsPlan, mediaInfo: info, keyframeIndex: index,
+                                                           sourceRange: session.sourceRange) { _ in }
+        var subtitleCounts: [Int] = []
+        for url in partsResult.outputURLs {
+            let part = try await probe.probe(url: url)
+            #expect(part.primaryVideo?.rotationDegrees == 90)
+            subtitleCounts.append(part.auxiliaryStreams.filter { $0.codecType == "subtitle" }.count)
+        }
+        #expect(subtitleCounts == [1, 1, 0])
     }
 
     @Test

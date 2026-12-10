@@ -248,7 +248,7 @@ public final class AppState {
         export.resetLastExportedURL()
 
         sourceURL = standardized
-        session = nil
+        session = savedSession?.toEditSession()
         history.clear()
         mediaInfo = nil
         keyframeIndex = nil
@@ -257,6 +257,9 @@ public final class AppState {
         isIndexingKeyframes = false
 
         playbackController.load(url: standardized)
+        if let savedSession, let session {
+            playbackController.seek(to: savedSession.playheadTime.cmTime.clamped(to: session.sourceRange))
+        }
 
         probeTask = Task { [weak self] in
             guard let self else { return }
@@ -270,29 +273,30 @@ public final class AppState {
 
                 let effectiveDuration = info.duration > .zero ? info.duration : self.playbackController.duration
                 if effectiveDuration > .zero {
-                    if let savedSession {
-                        self.session = savedSession.toEditSession()
+                    self.session = self.session?.withSourceDuration(effectiveDuration)
+                        ?? EditSession(sourceURL: standardized, duration: effectiveDuration)
+                    if savedSession != nil {
                         self.showToast("Resumed session for \(standardized.lastPathComponent)")
-                    } else {
-                        self.session = EditSession(sourceURL: standardized, duration: effectiveDuration)
                     }
-                    self.persistCurrentSession()
                 }
 
+                let playhead = self.currentTime
+                let clampedPlayhead = self.session.map { playhead.clamped(to: $0.sourceRange) } ?? playhead
                 if !info.isAVPlayerNativelyPlayable {
                     self.playbackController.configurePreviewOnly(
                         duration: effectiveDuration,
                         nominalFPS: info.primaryVideo?.nominalFPS
                     )
-                    if let savedSession {
-                        self.playbackController.seek(to: savedSession.playheadTime.cmTime, exact: true)
+                    if clampedPlayhead > .zero {
+                        self.playbackController.seek(to: clampedPlayhead)
                     }
                 } else {
-                    if let savedSession {
-                        self.playbackController.seek(to: savedSession.playheadTime.cmTime, exact: true)
-                    }
                     self.timeline.scheduleThumbnails(for: standardized, duration: effectiveDuration)
+                    if playhead != clampedPlayhead {
+                        self.playbackController.seek(to: clampedPlayhead)
+                    }
                 }
+                self.persistCurrentSession()
 
                 self.startKeyframeIndexing(url: standardized, mediaInfo: info, generation: generation)
             } catch is CancellationError {
@@ -572,13 +576,12 @@ public final class AppState {
         NSApp.keyWindow?.toggleFullScreen(nil)
     }
 
-    public func prepareToTerminate(completion: @escaping @MainActor () -> Void) {
+    public func prepareToTerminate(completion: @escaping @MainActor () -> Void) -> NSApplication.TerminateReply {
         persistCurrentSession()
 
         guard export.isExporting || merge.isMerging else {
             playbackController.shutdown()
-            completion()
-            return
+            return .terminateNow
         }
 
         let alert = NSAlert()
@@ -588,15 +591,17 @@ public final class AppState {
         alert.addButton(withTitle: "Cancel & Quit")
         alert.addButton(withTitle: "Continue")
 
-        if alert.runModal() == .alertFirstButtonReturn {
-            export.cancelExport()
-            merge.cancelMerge()
+        guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
+
+        let exportTask = export.cancelExport()
+        let mergeTask = merge.cancelMerge()
+        Task { @MainActor in
+            await exportTask?.value
+            await mergeTask?.value
             playbackController.shutdown()
-            Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(250))
-                completion()
-            }
+            completion()
         }
+        return .terminateLater
     }
 
     private func persistCurrentSession() {

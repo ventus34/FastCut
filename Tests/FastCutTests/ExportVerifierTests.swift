@@ -76,6 +76,18 @@ struct ExportVerifierTests {
     }
 
     @Test
+    func rejectsMergeWithIncorrectTimingDespiteMatchingStreams() {
+        let source = makeInfo(url: sourceURL, durationSec: 4)
+        let clips = [MergeClip(url: sourceURL, mediaInfo: source), MergeClip(url: sourceURL, mediaInfo: source)]
+        let plan = MergePlanner.makePlan(clips: clips, outputURL: outputURL, ffmpegAvailable: true)
+        let slowerOutput = makeInfo(url: outputURL, durationSec: 9)
+
+        let report = ExportVerifier.compareMerge(reference: source, output: slowerOutput, plan: plan, fileSize: 1_000)
+        #expect(plan.canMerge)
+        #expect(report.fatalIssues.contains { $0.field == "Merged duration" })
+    }
+
+    @Test
     func catchesCodecResolutionHDRDowngradeAudioMismatchAndTruncation() {
         let src = makeInfo(url: sourceURL)
         let plan = makePlan(sourceInfo: src)

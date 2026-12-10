@@ -194,6 +194,21 @@ public final class StreamCopyExporter: Sendable {
             "-avoid_negative_ts", "make_zero"
         ])
 
+        // Stream copy can pass reordered B-frame packets beyond -t. Enforce the half-open
+        // interval in presentation order before the muxer shifts timestamps.
+        var excludedVideoTimestamps: [String] = []
+        if trimStart {
+            excludedVideoTimestamps.append("lt(pts*tb,-0.000001)")
+        }
+        if trimEnd {
+            let duration = TimeFormatting.formatFFmpegSeconds(segment.actualRange.duration)
+            excludedVideoTimestamps.append("gte(pts*tb+0.000001,\(duration))")
+        }
+        if !excludedVideoTimestamps.isEmpty {
+            let excluded = excludedVideoTimestamps.joined(separator: "+")
+            args.append(contentsOf: ["-bsf:v", "noise=drop='\(excluded)'"])
+        }
+
         if containerExtension == "mp4" || containerExtension == "m4v" {
             args.append(contentsOf: ["-movflags", "+faststart"])
         }
@@ -215,12 +230,12 @@ public final class StreamCopyExporter: Sendable {
         let trimStart = CMTimeCompare(segment.actualRange.start, CMTimeAdd(sourceRange.start, .fastCutTolerance)) > 0
         let trimEnd = CMTimeCompare(segment.actualRange.end, CMTimeSubtract(sourceRange.end, .fastCutTolerance)) < 0
 
+        args.append(contentsOf: ["-i", sourceURL.path])
+
+        // An input seek with stream copy can retain audio from the prior video keyframe.
         if trimStart {
             args.append(contentsOf: ["-ss", TimeFormatting.formatFFmpegSeconds(segment.actualRange.start)])
         }
-
-        args.append(contentsOf: ["-i", sourceURL.path])
-
         if trimEnd {
             args.append(contentsOf: ["-t", TimeFormatting.formatFFmpegSeconds(segment.actualRange.duration)])
         }
@@ -251,33 +266,14 @@ public final class StreamCopyExporter: Sendable {
         sourceRange: CMTimeRange,
         streamIndices: [Int]
     ) -> [String] {
-        var args = ["-nostdin", "-hide_banner", "-y"]
-
-        let trimStart = CMTimeCompare(segment.actualRange.start, CMTimeAdd(sourceRange.start, .fastCutTolerance)) > 0
-        let trimEnd = CMTimeCompare(segment.actualRange.end, CMTimeSubtract(sourceRange.end, .fastCutTolerance)) < 0
-
-        if trimStart {
-            args.append(contentsOf: ["-ss", TimeFormatting.formatFFmpegSeconds(segment.actualRange.start)])
-        }
-
-        args.append(contentsOf: ["-i", sourceURL.path])
-
-        if trimEnd {
-            args.append(contentsOf: ["-t", TimeFormatting.formatFFmpegSeconds(segment.actualRange.duration)])
-        }
-
-        for index in streamIndices {
-            args.append(contentsOf: ["-map", "0:\(index)"])
-        }
-
-        args.append(contentsOf: [
-            "-c", "copy",
-            "-map_metadata", "0",
-            "-avoid_negative_ts", "make_zero",
-            "-progress", "pipe:1", "-nostats",
-            segmentOutputURL.path
-        ])
-        return args
+        singleSegmentArguments(
+            sourceURL: sourceURL,
+            outputURL: segmentOutputURL,
+            segment: segment,
+            sourceRange: sourceRange,
+            streamIndices: streamIndices,
+            containerExtension: ""
+        )
     }
 
     public static func concatArguments(
@@ -323,6 +319,7 @@ public final class StreamCopyExporter: Sendable {
         let fm = FileManager.default
         let destinationDir: URL
         if plan.operation == .separateSegments {
+            try OutputFiles.requireAvailable(plan.outputFileURLs, protecting: [plan.sourceURL])
             destinationDir = plan.outputURL.hasDirectoryPath
                 ? plan.outputURL
                 : plan.outputURL.deletingLastPathComponent()
@@ -524,7 +521,7 @@ public final class StreamCopyExporter: Sendable {
             )
         }
 
-        try publishAtomically(from: tempFinalURL, to: plan.outputURL)
+        try OutputFiles.publish(tempFinalURL, to: plan.outputURL, protecting: [plan.sourceURL])
 
         onProgress(ExportProgress(
             fractionCompleted: 1.0,
@@ -644,9 +641,7 @@ public final class StreamCopyExporter: Sendable {
             totalSegments: total
         ))
 
-        for (tempOut, targetURL) in zip(tempOutputs, plan.outputFileURLs) {
-            try publishAtomically(from: tempOut, to: targetURL)
-        }
+        try OutputFiles.publishNewFiles(Array(zip(tempOutputs, plan.outputFileURLs)), protecting: [plan.sourceURL])
 
         onProgress(ExportProgress(
             fractionCompleted: 1.0,
@@ -695,16 +690,4 @@ public final class StreamCopyExporter: Sendable {
         return (verified, fileSize)
     }
 
-    private func publishAtomically(from tempURL: URL, to destinationURL: URL) throws {
-        let fm = FileManager.default
-        do {
-            if fm.fileExists(atPath: destinationURL.path) {
-                _ = try fm.replaceItemAt(destinationURL, withItemAt: tempURL)
-            } else {
-                try fm.moveItem(at: tempURL, to: destinationURL)
-            }
-        } catch {
-            throw StreamCopyExportError.destinationPublishFailed(error.localizedDescription)
-        }
-    }
 }

@@ -86,6 +86,7 @@ public final class PlaybackController {
                 self.duration = assetDuration.isValidNumeric ? assetDuration : .zero
                 self.attachItemObservers(to: item, generation: generation)
                 self.player.replaceCurrentItem(with: item)
+                self.performPendingSeek()
                 self.installPeriodicTimeObserver(generation: generation)
             } catch {
                 guard !Task.isCancelled, self.loadGeneration == generation else { return }
@@ -103,6 +104,8 @@ public final class PlaybackController {
         player.replaceCurrentItem(with: nil)
         isPlaying = false
         isPreviewOnly = true
+        pendingSeekTime = nil
+        isSeeking = false
         self.duration = duration.isValidNumeric ? duration : .zero
         if let nominalFPS, nominalFPS > 0 {
             self.nominalFrameDuration = CMTime(seconds: 1.0 / nominalFPS, preferredTimescale: 60_000)
@@ -158,7 +161,7 @@ public final class PlaybackController {
             return
         }
 
-        if isSeeking {
+        if isSeeking || (status == .loading && player.currentItem == nil) {
             pendingSeekTime = clamped
             pendingSeekExact = exact
             return
@@ -263,15 +266,14 @@ public final class PlaybackController {
 
     private func performSeek(to target: CMTime, exact: Bool) {
         isSeeking = true
+        let generation = loadGeneration
         let tolerance: CMTime = exact ? .zero : CMTime(value: 1, timescale: 30)
         player.seek(to: target, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.loadGeneration == generation else { return }
                 self.isSeeking = false
-                if let nextTarget = self.pendingSeekTime {
-                    let nextExact = self.pendingSeekExact
-                    self.pendingSeekTime = nil
-                    self.performSeek(to: nextTarget, exact: nextExact)
+                if self.pendingSeekTime != nil {
+                    self.performPendingSeek()
                 } else {
                     let actual = self.player.currentTime()
                     if actual.isValidNumeric {
@@ -280,6 +282,12 @@ public final class PlaybackController {
                 }
             }
         }
+    }
+
+    private func performPendingSeek() {
+        guard let time = pendingSeekTime else { return }
+        pendingSeekTime = nil
+        performSeek(to: clampToDuration(time), exact: pendingSeekExact)
     }
 
     private func clampToDuration(_ time: CMTime) -> CMTime {

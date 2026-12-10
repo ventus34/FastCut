@@ -24,6 +24,27 @@ struct EditSessionTests {
     }
 
     @Test
+    func probeDurationChangeKeepsEarlyEditsAndUndoInsideTheNewSource() {
+        var session = EditSession(sourceURL: sampleURL, duration: t(8))
+        var history = EditHistory()
+        history.record(previousSession: session, actionDescription: "Remove beginning")
+        let removed = session.removeRange(CMTimeRange(start: .zero, end: t(2)))
+        #expect(removed)
+
+        session = session.withSourceDuration(t(7))
+        #expect(session.duration == t(7))
+        #expect(session.segments.first?.start == t(2))
+        #expect(session.keptDuration == t(5))
+
+        let undo = history.undo(currentSession: &session)
+        #expect(undo == "Remove beginning")
+        #expect(session.keptDuration == t(7))
+        let redo = history.redo(currentSession: &session)
+        #expect(redo == "Remove beginning")
+        #expect(session.keptDuration == t(5))
+    }
+
+    @Test
     func supportsNonZeroStartTime() {
         let session = EditSession(sourceURL: sampleURL, duration: t(50), startTime: t(10))
         #expect(CMTimeCompare(session.sourceRange.start, t(10)) == 0)

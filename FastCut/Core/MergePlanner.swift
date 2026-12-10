@@ -32,7 +32,7 @@ public struct MergePlanner: Sendable {
         }
 
         for (index, clip) in clips.enumerated() {
-            if clip.url.standardizedFileURL == outputURL.standardizedFileURL {
+            if OutputFiles.sameFile(clip.url, outputURL) {
                 issues.append(
                     MergeCompatibilityIssue(
                         clipIndex: index,
@@ -145,6 +145,17 @@ public struct MergePlanner: Sendable {
                     )
                 }
 
+                if v.timeBase.doubleValue != refVideo.timeBase.doubleValue {
+                    issues.append(
+                        MergeCompatibilityIssue(
+                            clipIndex: index,
+                            clipName: clip.url.lastPathComponent,
+                            message: "Video time base differs (\(v.timeBase) vs \(refVideo.timeBase)).",
+                            isBlocking: true
+                        )
+                    )
+                }
+
                 if info.audioStreams.count != refInfo.audioStreams.count {
                     issues.append(
                         MergeCompatibilityIssue(
@@ -164,6 +175,16 @@ public struct MergePlanner: Sendable {
                                     clipIndex: index,
                                     clipName: clip.url.lastPathComponent,
                                     message: "Audio track #\(aIdx + 1) parameters mismatch (\(a.detailDescription) vs \(refA.detailDescription)).",
+                                    isBlocking: true
+                                )
+                            )
+                        }
+                        if a.timeBase?.doubleValue != refA.timeBase?.doubleValue {
+                            issues.append(
+                                MergeCompatibilityIssue(
+                                    clipIndex: index,
+                                    clipName: clip.url.lastPathComponent,
+                                    message: "Audio track #\(aIdx + 1) time base differs (\(a.timeBase?.description ?? "unknown") vs \(refA.timeBase?.description ?? "unknown")).",
                                     isBlocking: true
                                 )
                             )

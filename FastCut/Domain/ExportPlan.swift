@@ -136,6 +136,7 @@ public enum ExportBlockingIssue: Equatable, Sendable {
     case missingKeyframeIndex
     case noAccessPointForCut(CMTime)
     case outputMatchesSource
+    case destinationExists(URL)
     case unsupportedCodec(String)
     case incompatibleStreamForContainer(streamType: String, codec: String, container: String)
     case noAudioStreamsSelected
@@ -157,6 +158,8 @@ public enum ExportBlockingIssue: Equatable, Sendable {
             return "No verified access point found before \(TimeFormatting.formatTimecode(time))."
         case .outputMatchesSource:
             return "Output path cannot overwrite the source file."
+        case .destinationExists(let url):
+            return "“\(url.lastPathComponent)” already exists in the destination folder."
         case .unsupportedCodec(let codec):
             return "Video codec “\(codec)” is not supported for this operation."
         case .incompatibleStreamForContainer(let streamType, let codec, let container):
@@ -182,7 +185,7 @@ public enum ExportBlockingIssue: Equatable, Sendable {
             return "Wait for keyframe indexing to finish before exporting interior cuts."
         case .noAccessPointForCut:
             return "Move the cut point later or include the start of the video."
-        case .outputMatchesSource:
+        case .outputMatchesSource, .destinationExists:
             return "Choose a different file name or folder."
         case .unsupportedCodec:
             return "Try MKV container for wider codec compatibility."

@@ -62,6 +62,25 @@ final class SessionPersistenceTests {
     }
 
     @Test
+    func restoringAgainstShorterMediaClampsSavedEditsAndMarks() throws {
+        let file = tempDir.appendingPathComponent("changed.mp4")
+        try Data("original".utf8).write(to: file)
+        var session = EditSession(sourceURL: file, duration: CMTime(value: 8, timescale: 1))
+        _ = session.removeRange(CMTimeRange(start: CMTime(value: 1, timescale: 1), duration: CMTime(value: 2, timescale: 1)))
+        session.setMarkB(CMTime(value: 6, timescale: 1))
+        store.save(session: session, playheadTime: CMTime(value: 7, timescale: 1))
+        try Data("short".utf8).write(to: file)
+        guard case .sourceModified(let saved) = store.loadAvailability() else {
+            Issue.record("Expected to detect the replacement")
+            return
+        }
+        let restored = saved.toEditSession().withSourceDuration(CMTime(value: 4, timescale: 1))
+        #expect(restored.duration.seconds == 4)
+        #expect(restored.segments.map { $0.end.seconds } == [1, 4])
+        #expect(restored.markB?.seconds == 4)
+    }
+
+    @Test
     func detectsModifiedAndMissingSourceFiles() throws {
         let file = tempDir.appendingPathComponent("clip.mov")
         try Data("initial".utf8).write(to: file)

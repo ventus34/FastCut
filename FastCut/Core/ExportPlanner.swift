@@ -25,7 +25,7 @@ public struct ExportPlanner: Sendable {
         }
 
         if operation != .separateSegments,
-           outputURL.standardizedFileURL == session.sourceURL.standardizedFileURL {
+           OutputFiles.sameFile(outputURL, session.sourceURL) {
             blockingIssues.append(.outputMatchesSource)
         }
 
@@ -150,7 +150,7 @@ public struct ExportPlanner: Sendable {
                     let actualStart: CMTime
                     if operation == .remuxOnly || seg.start.isApproximatelyEqual(to: session.sourceRange.start) {
                         actualStart = session.sourceRange.start
-                    } else if let kf = keyframeIndex?.nearestAtOrBefore(seg.start) {
+                    } else if let kf = keyframeIndex?.nearestAtOrBefore(seg.start), kf.isRandomAccess {
                         actualStart = max(session.sourceRange.start, kf.pts)
                         if kf.safety == .openGOPWithLeadingFrames {
                             openGOPStartCuts.append(actualStart)
@@ -163,7 +163,8 @@ public struct ExportPlanner: Sendable {
                     let actualEnd: CMTime
                     if operation == .remuxOnly || seg.end.isApproximatelyEqual(to: session.sourceRange.end) {
                         actualEnd = session.sourceRange.end
-                    } else if let kf = keyframeIndex?.nearestAtOrAfter(seg.end) {
+                    } else if let kf = keyframeIndex?.nearestAtOrAfter(seg.end, closedGOPOnly: true) {
+                        // A closed GOP can be excluded without dropping a reference needed by earlier frames.
                         actualEnd = min(session.sourceRange.end, kf.pts)
                     } else {
                         actualEnd = session.sourceRange.end
@@ -399,8 +400,11 @@ public struct ExportPlanner: Sendable {
             outputFileURLs = mergedPlanned.enumerated().map { idx, _ in
                 folder.appendingPathComponent(String(format: "%@_part%02d.%@", stem, idx + 1, containerExt))
             }
-            if outputFileURLs.contains(where: { $0.standardizedFileURL == session.sourceURL.standardizedFileURL }) {
+            if outputFileURLs.contains(where: { OutputFiles.sameFile($0, session.sourceURL) }) {
                 blockingIssues.append(.outputMatchesSource)
+            }
+            if outputURL.hasDirectoryPath, let collision = OutputFiles.firstExisting(outputFileURLs) {
+                blockingIssues.append(.destinationExists(collision))
             }
         } else {
             outputFileURLs = [outputURL]
@@ -520,53 +524,18 @@ public struct ExportPlanner: Sendable {
         sourceRange: CMTimeRange,
         keyframeIndex: KeyframeIndex?
     ) -> SmartCutSummary {
-        guard let keyframeIndex, !keyframeIndex.isEmpty else {
-            let total = plannedSegments.reduce(CMTime.zero) { CMTimeAdd($0, $1.actualRange.duration) }
-            return SmartCutSummary(streamCopiedDuration: total, reencodedBoundaryDuration: .zero, reencodedBoundaryCount: 0)
-        }
-
         var copied = CMTime.zero
         var reencoded = CMTime.zero
         var boundaryCount = 0
 
-        for seg in plannedSegments {
-            let start = seg.actualRange.start
-            let end = seg.actualRange.end
-
-            let startOnKF = start.isApproximatelyEqual(to: sourceRange.start)
-                || (keyframeIndex.nearestAtOrBefore(start)?.pts.isApproximatelyEqual(to: start) ?? false)
-            let endOnKF = end.isApproximatelyEqual(to: sourceRange.end)
-                || (keyframeIndex.nearestAtOrAfter(end)?.pts.isApproximatelyEqual(to: end) ?? false)
-
-            let copyStart: CMTime
-            if startOnKF {
-                copyStart = start
-            } else if let nextKF = keyframeIndex.next(after: start), CMTimeCompare(nextKF.pts, end) < 0 {
-                copyStart = nextKF.pts
-                reencoded = CMTimeAdd(reencoded, CMTimeSubtract(copyStart, start))
-                boundaryCount += 1
-            } else {
-                // Entire short segment lies inside a single GOP
-                reencoded = CMTimeAdd(reencoded, seg.actualRange.duration)
-                boundaryCount += 1
-                continue
-            }
-
-            let copyEnd: CMTime
-            if endOnKF {
-                copyEnd = end
-            } else if let prevKF = keyframeIndex.nearestAtOrBefore(end), CMTimeCompare(prevKF.pts, copyStart) > 0 {
-                copyEnd = prevKF.pts
-                reencoded = CMTimeAdd(reencoded, CMTimeSubtract(end, copyEnd))
-                boundaryCount += 1
-            } else {
-                copyEnd = copyStart
-                reencoded = CMTimeAdd(reencoded, CMTimeSubtract(end, copyStart))
-                boundaryCount += 1
-            }
-
-            if CMTimeCompare(copyEnd, copyStart) > 0 {
-                copied = CMTimeAdd(copied, CMTimeSubtract(copyEnd, copyStart))
+        for segment in plannedSegments {
+            for piece in smartCutPieces(for: segment, sourceRange: sourceRange, keyframeIndex: keyframeIndex) {
+                if piece.reencode {
+                    reencoded = CMTimeAdd(reencoded, piece.range.duration)
+                    boundaryCount += 1
+                } else {
+                    copied = CMTimeAdd(copied, piece.range.duration)
+                }
             }
         }
 
@@ -575,6 +544,54 @@ public struct ExportPlanner: Sendable {
             reencodedBoundaryDuration: reencoded,
             reencodedBoundaryCount: boundaryCount
         )
+    }
+
+    struct SmartCutPiece {
+        let range: CMTimeRange
+        let reencode: Bool
+    }
+
+    static func smartCutPieces(
+        for segment: PlannedSegment,
+        sourceRange: CMTimeRange,
+        keyframeIndex: KeyframeIndex?
+    ) -> [SmartCutPiece] {
+        let range = segment.actualRange
+        guard let keyframeIndex, !keyframeIndex.isEmpty else {
+            return [SmartCutPiece(range: range, reencode: false)]
+        }
+
+        let start = range.start
+        let end = range.end
+        let copyStart: CMTime?
+        if start.isApproximatelyEqual(to: sourceRange.start) {
+            copyStart = start
+        } else {
+            copyStart = keyframeIndex.nearestAtOrAfter(start, closedGOPOnly: true).map {
+                $0.pts.isApproximatelyEqual(to: start) ? start : $0.pts
+            }
+        }
+        let copyEnd: CMTime?
+        if end.isApproximatelyEqual(to: sourceRange.end) {
+            copyEnd = end
+        } else {
+            copyEnd = keyframeIndex.nearestAtOrBefore(end, closedGOPOnly: true).map {
+                $0.pts.isApproximatelyEqual(to: end) ? end : $0.pts
+            }
+        }
+        guard let copyStart, let copyEnd, copyEnd > copyStart else {
+            return [SmartCutPiece(range: range, reencode: true)]
+        }
+
+        var pieces: [SmartCutPiece] = []
+        if copyStart > start {
+            pieces.append(SmartCutPiece(range: CMTimeRange(start: start, end: copyStart), reencode: true))
+        }
+        pieces.append(SmartCutPiece(range: CMTimeRange(start: copyStart, end: copyEnd), reencode: false))
+        if copyEnd < end {
+            pieces.append(SmartCutPiece(range: CMTimeRange(start: copyEnd, end: end), reencode: true))
+        }
+        return pieces
     }
 
     private static func resolveOutputContainer(
