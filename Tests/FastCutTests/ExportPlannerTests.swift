@@ -1,0 +1,223 @@
+import CoreMedia
+import Foundation
+import Testing
+@testable import FastCut
+
+@Suite
+struct ExportPlannerTests {
+    private let sourceURL = URL(fileURLWithPath: "/tmp/source clip.mp4")
+    private let outputURL = URL(fileURLWithPath: "/tmp/source clip_cut.mp4")
+
+    private func t(_ seconds: Double) -> CMTime {
+        CMTime(seconds: seconds, preferredTimescale: 1000)
+    }
+
+    private func makeMediaInfo(
+        url: URL? = nil,
+        codec: String = "h264",
+        hasBFrames: Bool = false,
+        audioCount: Int = 1,
+        auxStreams: [AuxiliaryStreamInfo] = []
+    ) -> MediaInfo {
+        let video = VideoStreamInfo(
+            index: 0,
+            codecName: codec,
+            width: 1920,
+            height: 1080,
+            rFrameRate: Rational(numerator: 30, denominator: 1),
+            avgFrameRate: Rational(numerator: 30, denominator: 1),
+            timeBase: Rational(numerator: 1, denominator: 1000),
+            hasBFrames: hasBFrames
+        )
+        let audios = (0..<audioCount).map { idx in
+            AudioStreamInfo(index: idx + 1, codecName: "aac", sampleRate: 48_000, channels: 2)
+        }
+        return MediaInfo(
+            url: url ?? sourceURL,
+            formatName: "mov,mp4,m4a,3gp,3g2,mj2",
+            duration: t(10),
+            videoStreams: [video],
+            audioStreams: audios,
+            auxiliaryStreams: auxStreams
+        )
+    }
+
+    private func makeKeyframes(at seconds: [Double]) -> KeyframeIndex {
+        let points = seconds.map { AccessPoint(pts: t($0)) }
+        return KeyframeIndex(points: points, timeBase: Rational(numerator: 1, denominator: 1000))
+    }
+
+    @Test
+    func exactKeyframeAlignedCutsReportZeroShifts() {
+        var session = EditSession(sourceURL: sourceURL, duration: t(10))
+        session.removeRange(CMTimeRange(start: t(4), end: t(6)))
+
+        let plan = ExportPlanner.makePlan(
+            session: session,
+            mediaInfo: makeMediaInfo(),
+            keyframeIndex: makeKeyframes(at: [0, 2, 4, 6, 8]),
+            outputURL: outputURL,
+            ffmpegAvailable: true
+        )
+
+        #expect(plan.canExport)
+        #expect(plan.plannedSegments.count == 2)
+        #expect(!plan.hasBoundaryShifts)
+        #expect(plan.requiresConcatenation)
+    }
+
+    @Test
+    func unalignedCutsSnapAndReportExplicitDeltasAndWarning() {
+        var session = EditSession(sourceURL: sourceURL, duration: t(10))
+        session.removeRange(CMTimeRange(start: t(0), end: t(2.5)))
+        session.removeRange(CMTimeRange(start: t(7.3), end: t(10)))
+        // Kept requested: [2.5, 7.3) with keyframes at 0, 2, 4, 6, 8 -> snaps to [2.0, 8.0)
+
+        let plan = ExportPlanner.makePlan(
+            session: session,
+            mediaInfo: makeMediaInfo(),
+            keyframeIndex: makeKeyframes(at: [0, 2, 4, 6, 8]),
+            outputURL: outputURL,
+            ffmpegAvailable: true
+        )
+
+        #expect(plan.canExport)
+        #expect(plan.plannedSegments.count == 1)
+        let seg = plan.plannedSegments[0]
+        #expect(CMTimeCompare(seg.actualRange.start, t(2)) == 0)
+        #expect(CMTimeCompare(seg.actualRange.end, t(8)) == 0)
+        #expect(plan.hasBoundaryShifts)
+        #expect(plan.warnings.contains { $0.code == "keyframe_snap" })
+    }
+
+    @Test
+    func shortGapWithinSingleGOPMergesSegmentsWithWarning() {
+        var session = EditSession(sourceURL: sourceURL, duration: t(10))
+        // Keyframes every 4s (0, 4, 8). Cut [4.5, 5.5) falls inside same GOP [4, 8).
+        session.removeRange(CMTimeRange(start: t(4.5), end: t(5.5)))
+
+        let plan = ExportPlanner.makePlan(
+            session: session,
+            mediaInfo: makeMediaInfo(),
+            keyframeIndex: makeKeyframes(at: [0, 4, 8]),
+            outputURL: outputURL,
+            ffmpegAvailable: true
+        )
+
+        #expect(plan.canExport)
+        #expect(plan.plannedSegments.count == 1)
+        #expect(plan.warnings.contains { $0.code == "gop_merge" })
+    }
+
+    @Test
+    func refusesBlockingConditionsWithoutReencoding() {
+        var session = EditSession(sourceURL: sourceURL, duration: t(10))
+
+        // 1. Missing FFmpeg
+        let missingFFmpeg = ExportPlanner.makePlan(
+            session: session,
+            mediaInfo: makeMediaInfo(),
+            keyframeIndex: makeKeyframes(at: [0, 2, 4]),
+            outputURL: outputURL,
+            ffmpegAvailable: false
+        )
+        #expect(!missingFFmpeg.canExport)
+        #expect(missingFFmpeg.blockingIssues.contains(.missingFFmpeg))
+
+        // 2. Output matches source
+        let samePath = ExportPlanner.makePlan(
+            session: session,
+            mediaInfo: makeMediaInfo(),
+            keyframeIndex: makeKeyframes(at: [0, 2, 4]),
+            outputURL: sourceURL,
+            ffmpegAvailable: true
+        )
+        #expect(!samePath.canExport)
+        #expect(samePath.blockingIssues.contains(.outputMatchesSource))
+
+        // 3. Unsupported container (.mkv)
+        let mkvURL = URL(fileURLWithPath: "/tmp/out.mkv")
+        let mkvPlan = ExportPlanner.makePlan(
+            session: session,
+            mediaInfo: makeMediaInfo(),
+            keyframeIndex: makeKeyframes(at: [0, 2, 4]),
+            outputURL: mkvURL,
+            ffmpegAvailable: true
+        )
+        #expect(!mkvPlan.canExport)
+        #expect(mkvPlan.blockingIssues.contains(.unsupportedContainer("mkv")))
+
+        // 4. Missing keyframe index on interior cut
+        session.removeRange(CMTimeRange(start: t(2), end: t(4)))
+        let noIndex = ExportPlanner.makePlan(
+            session: session,
+            mediaInfo: makeMediaInfo(),
+            keyframeIndex: nil,
+            outputURL: outputURL,
+            ffmpegAvailable: true
+        )
+        #expect(!noIndex.canExport)
+        #expect(noIndex.blockingIssues.contains(.missingKeyframeIndex))
+
+        // 5. Empty segments
+        session.removeRange(CMTimeRange(start: t(0), end: t(10)))
+        let empty = ExportPlanner.makePlan(
+            session: session,
+            mediaInfo: makeMediaInfo(),
+            keyframeIndex: makeKeyframes(at: [0, 2, 4]),
+            outputURL: outputURL,
+            ffmpegAvailable: true
+        )
+        #expect(!empty.canExport)
+        #expect(empty.blockingIssues.contains(.noKeptSegments))
+    }
+
+    @Test
+    func streamDecisionsPreserveMultiAudioAndWarnOnAuxiliary() {
+        let session = EditSession(sourceURL: sourceURL, duration: t(10))
+        let aux = AuxiliaryStreamInfo(index: 3, codecType: "data", codecName: "tmcd")
+        let info = makeMediaInfo(audioCount: 2, auxStreams: [aux])
+
+        let plan = ExportPlanner.makePlan(
+            session: session,
+            mediaInfo: info,
+            keyframeIndex: makeKeyframes(at: [0]),
+            outputURL: outputURL,
+            ffmpegAvailable: true
+        )
+
+        #expect(plan.canExport)
+        #expect(plan.includedStreamIndices == [0, 1, 2])
+        #expect(plan.warnings.contains { $0.code == "omitted_auxiliary_streams" })
+    }
+
+    @Test
+    func commandBuildersAlwaysUseStreamCopyAndHandleUnicodeAndSpaces() {
+        let unicodeSrc = URL(fileURLWithPath: "/tmp/Nagrania z '26/środek test.mp4")
+        let unicodeOut = URL(fileURLWithPath: "/tmp/Nagrania z '26/środek test_cut.mp4")
+        let seg = PlannedSegment(
+            index: 0,
+            requestedRange: CMTimeRange(start: t(1), end: t(5)),
+            actualRange: CMTimeRange(start: t(1), end: t(5))
+        )
+
+        let args = StreamCopyExporter.singleSegmentArguments(
+            sourceURL: unicodeSrc,
+            outputURL: unicodeOut,
+            segment: seg,
+            sourceRange: CMTimeRange(start: t(0), end: t(10)),
+            streamIndices: [0, 1],
+            containerExtension: "mp4"
+        )
+
+        #expect(args.contains("-c"))
+        if let idx = args.firstIndex(of: "-c") {
+            #expect(args[idx + 1] == "copy")
+        }
+        #expect(!args.contains("libx264"))
+        #expect(!args.contains("libx265"))
+        #expect(args.contains(unicodeSrc.path))
+        #expect(args.contains(unicodeOut.path))
+        #expect(args.contains("+faststart"))
+    }
+}

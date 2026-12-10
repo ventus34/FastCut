@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build & Test (macOS)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg
+        run: brew install ffmpeg
+
+      - name: Show toolchain versions
+        run: |
+          xcodebuild -version
+          swift --version
+          ffmpeg -version | head -n 2
+          ffprobe -version | head -n 2
+
+      - name: Run unit and integration tests
+        run: swift test --enable-swift-testing
+
+      - name: Build FastCut.app
+        run: ./scripts/build-app.sh
+
+      - name: Verify signature and entitlements
+        run: |
+          codesign --verify --deep --strict build/FastCut.app
+          codesign -d --entitlements - --xml build/FastCut.app
+
+      - name: Package zip artifact
+        run: ditto -c -k --sequesterRsrc --keepParent build/FastCut.app build/FastCut-macos.zip
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FastCut-macos
+          path: build/FastCut-macos.zip
+          retention-days: 14

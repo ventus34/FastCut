@@ -1,0 +1,369 @@
+import CoreMedia
+import Foundation
+
+public enum MediaProbeError: Error, LocalizedError, Sendable {
+    case ffprobeNotFound
+    case invalidJSON(String)
+    case unreadableFile(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .ffprobeNotFound:
+            return "ffprobe executable was not found. Install FFmpeg or configure FASTCUT_FFPROBE_PATH."
+        case .invalidJSON(let detail):
+            return "Failed to parse ffprobe metadata: \(detail)"
+        case .unreadableFile(let path):
+            return "Could not probe file: \(path)"
+        }
+    }
+}
+
+public final class MediaProbe: Sendable {
+    private let runner: ProcessRunner
+    private let ffprobeURL: URL?
+
+    public init(runner: ProcessRunner = ProcessRunner(), ffprobeURL: URL? = nil) {
+        self.runner = runner
+        self.ffprobeURL = ffprobeURL
+    }
+
+    public func probe(url: URL) async throws -> MediaInfo {
+        guard let binary = ffprobeURL ?? ToolLocator.locate("ffprobe") else {
+            throw MediaProbeError.ffprobeNotFound
+        }
+
+        let args = [
+            "-v", "error",
+            "-print_format", "json",
+            "-show_format",
+            "-show_streams",
+            url.path
+        ]
+
+        let output = try await runner.run(executableURL: binary, arguments: args)
+        return try Self.parse(jsonData: output.stdout, url: url)
+    }
+
+    public static func parse(jsonData: Data, url: URL) throws -> MediaInfo {
+        let decoded: RawProbeOutput
+        do {
+            decoded = try JSONDecoder().decode(RawProbeOutput.self, from: jsonData)
+        } catch {
+            throw MediaProbeError.invalidJSON(error.localizedDescription)
+        }
+
+        let format = decoded.format
+        let formatName = format?.formatName ?? url.pathExtension.lowercased()
+        let formatStart = parseCMTime(secondsString: format?.startTime) ?? .zero
+        let formatDuration = parseCMTime(secondsString: format?.duration) ?? .zero
+        let fileSize = format?.size.flatMap { Int64($0) }
+        let bitRate = format?.bitRate.flatMap { Int64($0) }
+
+        var videoStreams: [VideoStreamInfo] = []
+        var audioStreams: [AudioStreamInfo] = []
+        var auxiliaryStreams: [AuxiliaryStreamInfo] = []
+
+        for raw in decoded.streams ?? [] {
+            let codecType = (raw.codecType ?? "").lowercased()
+            switch codecType {
+            case "video":
+                // Skip attached cover art pictures (MJPEG/PNG with attached_pic disposition)
+                if raw.disposition?.attachedPic == 1 {
+                    auxiliaryStreams.append(
+                        AuxiliaryStreamInfo(
+                            index: raw.index,
+                            codecType: "attachment",
+                            codecName: raw.codecName,
+                            codecTag: raw.codecTagString,
+                            language: raw.tags?.language,
+                            title: raw.tags?.title
+                        )
+                    )
+                    continue
+                }
+                videoStreams.append(buildVideoStream(from: raw, fallbackDuration: formatDuration))
+            case "audio":
+                audioStreams.append(buildAudioStream(from: raw, fallbackDuration: formatDuration))
+            default:
+                auxiliaryStreams.append(
+                    AuxiliaryStreamInfo(
+                        index: raw.index,
+                        codecType: codecType.isEmpty ? "unknown" : codecType,
+                        codecName: raw.codecName,
+                        codecTag: raw.codecTagString,
+                        language: raw.tags?.language,
+                        title: raw.tags?.title
+                    )
+                )
+            }
+        }
+
+        let resolvedDuration: CMTime
+        if formatDuration.isValidNumeric && formatDuration > .zero {
+            resolvedDuration = formatDuration
+        } else if let vDur = videoStreams.first?.duration, vDur.isValidNumeric, vDur > .zero {
+            resolvedDuration = vDur
+        } else {
+            resolvedDuration = .zero
+        }
+
+        return MediaInfo(
+            url: url,
+            formatName: formatName,
+            formatLongName: format?.formatLongName,
+            fileSize: fileSize,
+            startTime: formatStart,
+            duration: resolvedDuration,
+            bitRate: bitRate,
+            videoStreams: videoStreams,
+            audioStreams: audioStreams,
+            auxiliaryStreams: auxiliaryStreams
+        )
+    }
+
+    private static func buildVideoStream(from raw: RawStream, fallbackDuration: CMTime) -> VideoStreamInfo {
+        let timeBase = raw.timeBase.flatMap(Rational.init(parsing:)) ?? Rational(numerator: 1, denominator: 90_000)
+        let rFrame = raw.rFrameRate.flatMap(Rational.init(parsing:))
+        let avgFrame = raw.avgFrameRate.flatMap(Rational.init(parsing:))
+        let startTime = parseCMTime(secondsString: raw.startTime) ?? .zero
+        let streamDuration = parseCMTime(secondsString: raw.duration)
+            ?? (fallbackDuration > .zero ? fallbackDuration : nil)
+
+        let bitDepth = inferBitDepth(bitsPerRawSample: raw.bitsPerRawSample, pixelFormat: raw.pixFmt)
+        let hdrFormat = inferHDRFormat(
+            colorTransfer: raw.colorTransfer,
+            sideDataList: raw.sideDataList
+        )
+        let rotation = inferRotation(sideDataList: raw.sideDataList, tags: raw.tags)
+        let isVFR = inferIsVFR(rFrameRate: rFrame, avgFrameRate: avgFrame)
+
+        return VideoStreamInfo(
+            index: raw.index,
+            codecName: raw.codecName ?? "unknown",
+            codecLongName: raw.codecLongName,
+            codecTag: raw.codecTagString,
+            profile: raw.profile,
+            width: raw.width ?? 0,
+            height: raw.height ?? 0,
+            pixelFormat: raw.pixFmt,
+            bitDepth: bitDepth,
+            rFrameRate: rFrame,
+            avgFrameRate: avgFrame,
+            timeBase: timeBase,
+            startTime: startTime,
+            duration: streamDuration,
+            colorSpace: raw.colorSpace,
+            colorTransfer: raw.colorTransfer,
+            colorPrimaries: raw.colorPrimaries,
+            colorRange: raw.colorRange,
+            hdrFormat: hdrFormat,
+            rotationDegrees: rotation,
+            isVFR: isVFR,
+            hasBFrames: (raw.hasBFrames ?? 0) > 0
+        )
+    }
+
+    private static func buildAudioStream(from raw: RawStream, fallbackDuration: CMTime) -> AudioStreamInfo {
+        let timeBase = raw.timeBase.flatMap(Rational.init(parsing:))
+        let startTime = parseCMTime(secondsString: raw.startTime) ?? .zero
+        let duration = parseCMTime(secondsString: raw.duration)
+            ?? (fallbackDuration > .zero ? fallbackDuration : nil)
+
+        return AudioStreamInfo(
+            index: raw.index,
+            codecName: raw.codecName ?? "unknown",
+            codecLongName: raw.codecLongName,
+            sampleRate: raw.sampleRate.flatMap { Int($0) },
+            channels: raw.channels,
+            channelLayout: raw.channelLayout,
+            timeBase: timeBase,
+            startTime: startTime,
+            duration: duration,
+            bitRate: raw.bitRate.flatMap { Int64($0) },
+            language: raw.tags?.language,
+            title: raw.tags?.title
+        )
+    }
+
+    private static func parseCMTime(secondsString: String?) -> CMTime? {
+        guard let secondsString,
+              let seconds = Double(secondsString),
+              seconds.isFinite else {
+            return nil
+        }
+        return CMTime(seconds: seconds, preferredTimescale: 90_000)
+    }
+
+    private static func inferBitDepth(bitsPerRawSample: String?, pixelFormat: String?) -> Int? {
+        if let raw = bitsPerRawSample, let depth = Int(raw), depth > 0 {
+            return depth
+        }
+        guard let pix = pixelFormat?.lowercased() else { return nil }
+        if pix.contains("12le") || pix.contains("12be") || pix.contains("p212") || pix.contains("p012") {
+            return 12
+        }
+        if pix.contains("10le") || pix.contains("10be") || pix.contains("p010") || pix.contains("p210") {
+            return 10
+        }
+        if pix.contains("yuv420p") || pix.contains("yuv422p") || pix.contains("yuvj") || pix.contains("nv12") {
+            return 8
+        }
+        return nil
+    }
+
+    private static func inferHDRFormat(colorTransfer: String?, sideDataList: [RawSideData]?) -> HDRFormat {
+        if let sideDataList {
+            for item in sideDataList {
+                let typeLower = (item.sideDataType ?? "").lowercased()
+                if typeLower.contains("dovi") || typeLower.contains("dolby vision") {
+                    return .dolbyVision
+                }
+            }
+        }
+        switch colorTransfer?.lowercased() {
+        case "smpte2084":
+            return .hdr10
+        case "arib-std-b67":
+            return .hlg
+        default:
+            return .sdr
+        }
+    }
+
+    private static func inferRotation(sideDataList: [RawSideData]?, tags: RawTags?) -> Int {
+        if let sideDataList {
+            for item in sideDataList {
+                if let rot = item.rotation {
+                    return rot
+                }
+            }
+        }
+        if let rotateTag = tags?.rotate, let rot = Int(rotateTag) {
+            return rot
+        }
+        return 0
+    }
+
+    private static func inferIsVFR(rFrameRate: Rational?, avgFrameRate: Rational?) -> Bool {
+        guard let r = rFrameRate, let avg = avgFrameRate,
+              r.doubleValue > 0, avg.doubleValue > 0 else {
+            return false
+        }
+        let rVal = r.doubleValue
+        let avgVal = avg.doubleValue
+        if rVal > 120 && avgVal <= 65 {
+            return true
+        }
+        let diffRatio = abs(rVal - avgVal) / max(rVal, avgVal)
+        return diffRatio > 0.02
+    }
+}
+
+// MARK: - Decodable ffprobe JSON models
+
+private struct RawProbeOutput: Decodable {
+    let streams: [RawStream]?
+    let format: RawFormat?
+}
+
+private struct RawFormat: Decodable {
+    let formatName: String?
+    let formatLongName: String?
+    let startTime: String?
+    let duration: String?
+    let size: String?
+    let bitRate: String?
+
+    enum CodingKeys: String, CodingKey {
+        case formatName = "format_name"
+        case formatLongName = "format_long_name"
+        case startTime = "start_time"
+        case duration
+        case size
+        case bitRate = "bit_rate"
+    }
+}
+
+private struct RawStream: Decodable {
+    let index: Int
+    let codecName: String?
+    let codecLongName: String?
+    let codecType: String?
+    let codecTagString: String?
+    let profile: String?
+    let width: Int?
+    let height: Int?
+    let pixFmt: String?
+    let bitsPerRawSample: String?
+    let hasBFrames: Int?
+    let rFrameRate: String?
+    let avgFrameRate: String?
+    let timeBase: String?
+    let startTime: String?
+    let duration: String?
+    let colorSpace: String?
+    let colorTransfer: String?
+    let colorPrimaries: String?
+    let colorRange: String?
+    let sampleRate: String?
+    let channels: Int?
+    let channelLayout: String?
+    let bitRate: String?
+    let disposition: RawDisposition?
+    let tags: RawTags?
+    let sideDataList: [RawSideData]?
+
+    enum CodingKeys: String, CodingKey {
+        case index
+        case codecName = "codec_name"
+        case codecLongName = "codec_long_name"
+        case codecType = "codec_type"
+        case codecTagString = "codec_tag_string"
+        case profile
+        case width
+        case height
+        case pixFmt = "pix_fmt"
+        case bitsPerRawSample = "bits_per_raw_sample"
+        case hasBFrames = "has_b_frames"
+        case rFrameRate = "r_frame_rate"
+        case avgFrameRate = "avg_frame_rate"
+        case timeBase = "time_base"
+        case startTime = "start_time"
+        case duration
+        case colorSpace = "color_space"
+        case colorTransfer = "color_transfer"
+        case colorPrimaries = "color_primaries"
+        case colorRange = "color_range"
+        case sampleRate = "sample_rate"
+        case channels
+        case channelLayout = "channel_layout"
+        case bitRate = "bit_rate"
+        case disposition
+        case tags
+        case sideDataList = "side_data_list"
+    }
+}
+
+private struct RawDisposition: Decodable {
+    let attachedPic: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case attachedPic = "attached_pic"
+    }
+}
+
+private struct RawTags: Decodable {
+    let language: String?
+    let title: String?
+    let rotate: String?
+}
+
+private struct RawSideData: Decodable {
+    let sideDataType: String?
+    let rotation: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case sideDataType = "side_data_type"
+        case rotation
+    }
+}
