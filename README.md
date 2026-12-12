@@ -20,6 +20,20 @@ Minimalist, keyboard-first macOS 14.0+ native video trimmer for fast lossless cu
   - **Snapshots & Cut Lists**: Export current frame (`⇧⌘E`) to PNG/JPEG/HEIC, copy YouTube chapters, and import/export JSON, CSV, or CMX 3600 EDL cut lists.
   - **Experimental Smart Cut** (opt-in only for 8-bit SDR H.264/HEVC): re-encodes only partial boundary GOPs while stream-copying the interior body.
 
+## Screenshots
+
+### WebM frame preview
+
+![FastCut previewing a WebM video above the timeline and audio waveform](docs/screenshots/webm-preview.png)
+
+### Timeline with multiple segments
+
+![FastCut timeline with three kept segments and dashed keyframe boundaries](docs/screenshots/timeline-segments.png)
+
+### Stream Copy export plan
+
+![FastCut export dialog with the planned output duration, kept segments, and selected streams](docs/screenshots/export-plan.png)
+
 ## Keyboard Shortcuts
 
 | Key | Action |
