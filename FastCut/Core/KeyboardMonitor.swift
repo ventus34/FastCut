@@ -14,7 +14,7 @@ public final class KeyboardMonitor {
         public let markA: () -> Void
         public let markB: () -> Void
         public let removeSelection: () -> Void
-        public let keepOnlySelection: () -> Void
+        public let keepSelection: () -> Void
         public let clearSelection: () -> Void
         public let undo: () -> Void
         public let redo: () -> Void
@@ -42,7 +42,7 @@ public final class KeyboardMonitor {
             markA: @escaping () -> Void,
             markB: @escaping () -> Void,
             removeSelection: @escaping () -> Void,
-            keepOnlySelection: @escaping () -> Void,
+            keepSelection: @escaping () -> Void,
             clearSelection: @escaping () -> Void,
             undo: @escaping () -> Void,
             redo: @escaping () -> Void,
@@ -69,7 +69,7 @@ public final class KeyboardMonitor {
             self.markA = markA
             self.markB = markB
             self.removeSelection = removeSelection
-            self.keepOnlySelection = keepOnlySelection
+            self.keepSelection = keepSelection
             self.clearSelection = clearSelection
             self.undo = undo
             self.redo = redo
@@ -238,7 +238,7 @@ public final class KeyboardMonitor {
             if !event.isARepeat { actions.removeSelection() }
             return nil
         case "k":
-            if !event.isARepeat { actions.keepOnlySelection() }
+            if !event.isARepeat { actions.keepSelection() }
             return nil
         case "p":
             if !event.isARepeat { actions.toggleSkipRemoved() }

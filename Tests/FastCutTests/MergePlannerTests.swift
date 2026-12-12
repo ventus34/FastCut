@@ -15,7 +15,10 @@ struct MergePlannerTests {
         channels: Int? = 2,
         durationSec: Double = 10,
         videoTimescale: Int64 = 90_000,
-        audioTimescale: Int64 = 48_000
+        audioTimescale: Int64 = 48_000,
+        colorPrimaries: String? = nil,
+        hdrFormat: HDRFormat = .sdr,
+        dolbyVision: DolbyVisionConfiguration? = nil
     ) -> MergeClip {
         let url = URL(fileURLWithPath: "/tmp/\(name)")
         let video = VideoStreamInfo(
@@ -27,7 +30,10 @@ struct MergePlannerTests {
             bitDepth: 8,
             rFrameRate: Rational(numerator: 30, denominator: 1),
             avgFrameRate: Rational(numerator: 30, denominator: 1),
-            timeBase: Rational(numerator: 1, denominator: videoTimescale)
+            timeBase: Rational(numerator: 1, denominator: videoTimescale),
+            colorPrimaries: colorPrimaries,
+            hdrFormat: hdrFormat,
+            dolbyVisionConfiguration: dolbyVision
         )
         let audios: [AudioStreamInfo]
         if let audioRate, let channels {
@@ -112,6 +118,28 @@ struct MergePlannerTests {
         #expect(!plan.canMerge)
         #expect(plan.blockingIssues.contains { $0.clipIndex == 1 && $0.message.contains("Video time base") })
         #expect(plan.blockingIssues.contains { $0.clipIndex == 2 && $0.message.contains("Audio track #1 time base") })
+    }
+
+    @Test
+    func rejectsDifferentDolbyVisionConfigurationsAndColorPrimaries() {
+        func configuration(_ compatibility: UInt8) -> DolbyVisionConfiguration {
+            DolbyVisionConfiguration(versionMajor: 1, versionMinor: 0, profile: 8, level: 4, rpuPresent: 1,
+                                     enhancementLayerPresent: 0, baseLayerPresent: 1, compatibilityID: compatibility,
+                                     metadataCompression: "none")
+        }
+        let base = makeClip(name: "dolby-a.mov", codec: "hevc", colorPrimaries: "bt2020",
+                            hdrFormat: .dolbyVision, dolbyVision: configuration(4))
+        let matching = makeClip(name: "dolby-b.mov", codec: "hevc", colorPrimaries: "bt2020",
+                                hdrFormat: .dolbyVision, dolbyVision: configuration(4))
+        let mismatch = makeClip(name: "dolby-c.mov", codec: "hevc", colorPrimaries: "bt709",
+                                hdrFormat: .dolbyVision, dolbyVision: configuration(1))
+        let output = URL(fileURLWithPath: "/tmp/dolby-merged.mov")
+        #expect(MergePlanner.makePlan(clips: [base, matching], outputURL: output, ffmpegAvailable: true).canMerge)
+        let plan = MergePlanner.makePlan(clips: [base, matching, mismatch], outputURL: output, ffmpegAvailable: true)
+        #expect(!plan.canMerge)
+        let issues = plan.blockingIssues.filter { $0.clipIndex == 2 }
+        #expect(issues.contains { $0.message.contains("Color primaries") })
+        #expect(issues.contains { $0.message.contains("Dolby Vision configuration") })
     }
 
     @Test

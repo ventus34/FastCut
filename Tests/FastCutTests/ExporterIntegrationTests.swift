@@ -68,6 +68,95 @@ final class ExporterIntegrationTests {
     // MARK: - V0.1 Core Stream Copy Tests
 
     @Test
+    @MainActor
+    func timelineEndSelectionDoesNotRestoreRemovedFrames() async throws {
+        let source = tempDir.appendingPathComponent("fractional-end.mp4")
+        try await generateFixture(args: [
+            "-f", "lavfi", "-i", "testsrc2=size=128x128:rate=24",
+            "-frames:v", "121", "-c:v", "libx264", "-g", "48", "-sc_threshold", "0",
+            source.path
+        ])
+        let info = try await probe.probe(url: source)
+        let index = try await KeyframeIndex.build(for: source, mediaInfo: info, runner: runner, ffprobeURL: ffprobeURL)
+        var session = EditSession(sourceURL: source, duration: info.duration)
+        let timelineEnd = TimelineView.sourceTime(at: 500, width: 500, in: session.sourceRange)
+        #expect(timelineEnd == session.sourceRange.end)
+        session.setMarkA(CMTime(value: 2, timescale: 1))
+        session.setMarkB(timelineEnd)
+        let removed = session.removeSelection()
+        #expect(removed)
+
+        let output = tempDir.appendingPathComponent("without-tail.mp4")
+        let plan = ExportPlanner.makePlan(session: session, mediaInfo: info, keyframeIndex: index,
+                                          outputURL: output, ffmpegAvailable: true)
+        #expect(plan.plannedSegments.count == 1)
+        _ = try await exporter.export(plan: plan, sourceRange: session.sourceRange, sourceMediaInfo: info) { _ in }
+        let expected = try await videoFrameHashes(in: source).prefix(48)
+        let actual = try await videoFrameHashes(in: output)
+        #expect(actual == Array(expected))
+    }
+
+    @Test
+    func streamCopyKeepsALACPacketCrossingTheCutStart() async throws {
+        let source = tempDir.appendingPathComponent("alac.mov")
+        try await generateFixture(args: [
+            "-f", "lavfi", "-i", "testsrc2=duration=5:size=192x128:rate=25",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=5:sample_rate=48000",
+            "-c:v", "libx264", "-g", "25", "-sc_threshold", "0", "-c:a", "alac",
+            source.path
+        ])
+        let info = try await probe.probe(url: source)
+        let index = try await KeyframeIndex.build(for: source, mediaInfo: info, runner: runner, ffprobeURL: ffprobeURL)
+
+        func audioPackets(_ url: URL) async throws -> [(start: Double, duration: Double, hash: String)] {
+            let result = try await runner.run(executableURL: ffprobeURL, arguments: [
+                "-v", "error", "-select_streams", "a:0", "-show_packets", "-show_data_hash", "sha256",
+                "-show_entries", "packet=pts_time,duration_time,data_hash", "-of", "json", url.path
+            ])
+            struct Packet: Decodable {
+                let pts_time: String
+                let duration_time: String
+                let data_hash: String
+            }
+            struct PacketList: Decodable { let packets: [Packet] }
+            let packetList = try JSONDecoder().decode(PacketList.self, from: result.stdout)
+            return packetList.packets.compactMap { packet in
+                guard let start = Double(packet.pts_time), let duration = Double(packet.duration_time) else { return nil }
+                return (start, duration, packet.data_hash)
+            }
+        }
+
+        let originalPackets = try await audioPackets(source)
+        let overlappingPacket = try #require(originalPackets.first { $0.start < 3 && $0.start + $0.duration > 3 })
+        var session = EditSession(sourceURL: source, duration: info.duration)
+        func keep(_ start: Int64, _ end: Int64) {
+            session.setMarkA(CMTime(value: start, timescale: 1))
+            session.setMarkB(CMTime(value: end, timescale: 1))
+            let kept = session.keepSelection()
+            #expect(kept)
+        }
+        keep(3, 4)
+        for joined in [false, true] {
+            if joined { keep(1, 2) }
+            let output = tempDir.appendingPathComponent("alac-trim-\(joined).mov")
+            let plan = ExportPlanner.makePlan(session: session, mediaInfo: info, keyframeIndex: index,
+                                              outputURL: output, ffmpegAvailable: true)
+            let result = try await exporter.export(plan: plan, sourceRange: session.sourceRange, sourceMediaInfo: info) { _ in }
+            let audio = try #require(result.verifiedMediaInfo.primaryAudio)
+            let video = try #require(result.verifiedMediaInfo.primaryVideo)
+            #expect(abs(audio.startTime.seconds) < 0.001)
+            #expect(abs(video.startTime.seconds) < 0.001)
+            let copiedPackets = try await audioPackets(output)
+            #expect(copiedPackets.contains { $0.hash == overlappingPacket.hash })
+            if !joined {
+                let first = try #require(copiedPackets.first)
+                #expect(first.hash == overlappingPacket.hash)
+                #expect(first.start < 0 && first.start + first.duration > 0)
+            }
+        }
+    }
+
+    @Test
     func h264AACClosedGOPSingleTrimAndMultiSegmentCut() async throws {
         let source = tempDir.appendingPathComponent("h264_closed.mp4")
         try await generateFixture(args: [
@@ -291,6 +380,88 @@ final class ExporterIntegrationTests {
         #expect(outVideo.bitDepth == 10)
         #expect(outVideo.hdrFormat == .hlg)
         try await verifyDecodeClean(url: out)
+    }
+
+    @Test
+    func dolbyVisionHeaderSurvivesJoinedSeparateAndRemuxExports() async throws {
+        let source = tempDir.appendingPathComponent("dolby.mov")
+        let withoutDolbyVision = tempDir.appendingPathComponent("without-dolby.mov")
+        try await generateFixture(args: [
+            "-f", "lavfi", "-i", "testsrc2=duration=4:size=192x128:rate=12",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=4:sample_rate=48000",
+            "-c:v", "libx265", "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1",
+            "-x265-params", "open-gop=0:keyint=12:min-keyint=12:scenecut=0",
+            "-color_primaries", "bt2020", "-color_trc", "arib-std-b67", "-colorspace", "bt2020nc",
+            "-c:a", "aac",
+            source.path
+        ])
+        try FileManager.default.copyItem(at: source, to: withoutDolbyVision)
+
+        // A synthetic decoder record exercises container metadata without media from a real recording.
+        let config = try JSONDecoder().decode(DolbyVisionConfiguration.self, from: Data("""
+            { "dv_version_major": 1, "dv_version_minor": 0, "dv_profile": 8, "dv_level": 4,
+              "rpu_present_flag": 0, "el_present_flag": 0, "bl_present_flag": 1,
+              "dv_bl_signal_compatibility_id": 4 }
+            """.utf8))
+        let ambient = try JSONDecoder().decode(AmbientViewingEnvironment.self, from: Data("""
+            { "ambient_illuminance": "3140000/10000", "ambient_light_x": "15635/50000",
+              "ambient_light_y": "16450/50000" }
+            """.utf8))
+        let fixtureMetadata = VideoStreamInfo(
+            index: 0, codecName: "hevc", width: 192, height: 128,
+            timeBase: Rational(numerator: 1, denominator: 12), hdrFormat: .dolbyVision,
+            dolbyVisionConfiguration: config, ambientViewingEnvironment: ambient
+        )
+        try StreamCopyHDR.restoreMOVMetadata(in: source, video: fixtureMetadata)
+
+        let info = try await probe.probe(url: source)
+        let sourceVideo = try #require(info.primaryVideo)
+        #expect(sourceVideo.dolbyVisionConfiguration?.profile == 8)
+        #expect(sourceVideo.dolbyVisionConfiguration?.compatibilityID == 4)
+        #expect(sourceVideo.ambientViewingEnvironment == ambient)
+        let index = try await KeyframeIndex.build(for: source, mediaInfo: info, runner: runner, ffprobeURL: ffprobeURL)
+        var session = EditSession(sourceURL: source, duration: info.duration)
+        session.removeRange(CMTimeRange(start: CMTime(value: 1, timescale: 1), duration: CMTime(value: 1, timescale: 1)))
+
+        for (operation, container): (ExportOperation, OutputContainer) in [
+            (.singleFile, .mov), (.singleFile, .mp4), (.separateSegments, .mov), (.remuxOnly, .m4v)
+        ] {
+            let plan = ExportPlanner.makePlan(
+                session: session,
+                mediaInfo: info,
+                keyframeIndex: index,
+                outputURL: tempDir.appendingPathComponent("dolby-\(operation.rawValue).\(container.fileExtension)"),
+                ffmpegAvailable: true,
+                operation: operation,
+                outputContainer: container
+            )
+            #expect(plan.canExport)
+            #expect(plan.plannedSegments.count == (operation == .remuxOnly ? 1 : 2))
+            let result = try await exporter.export(plan: plan, sourceRange: session.sourceRange) { _ in }
+            for url in result.outputURLs {
+                let output = try await probe.probe(url: url)
+                let video = try #require(output.primaryVideo)
+                #expect(video.hdrFormat == .dolbyVision)
+                #expect(video.codecTag == "hvc1")
+                #expect(video.dolbyVisionConfiguration == sourceVideo.dolbyVisionConfiguration)
+                #expect(video.ambientViewingEnvironment == sourceVideo.ambientViewingEnvironment)
+                #expect(video.startTime.seconds < 0.09)
+                #expect((output.primaryAudio?.startTime.seconds ?? 1) < 0.09)
+                try await verifyDecodeClean(url: url)
+            }
+        }
+
+        let otherInfo = try await probe.probe(url: withoutDolbyVision)
+        let clips = [info, otherInfo].map { MergeClip(url: $0.url, mediaInfo: $0) }
+        let mergeOutput = tempDir.appendingPathComponent("mixed-hdr.mp4")
+        for orderedClips in [clips, Array(clips.reversed())] {
+            let plan = MergePlanner.makePlan(clips: orderedClips, outputURL: mergeOutput, ffmpegAvailable: true)
+            #expect(plan.blockingIssues.contains { $0.clipIndex == 1 && $0.message.contains("HDR format") })
+            await #expect(throws: StreamCopyExportError.self) {
+                _ = try await merger.merge(plan: plan) { _ in }
+            }
+        }
+        #expect(!FileManager.default.fileExists(atPath: mergeOutput.path))
     }
 
     @Test
@@ -706,6 +877,43 @@ final class ExporterIntegrationTests {
             #expect(plan.canExport)
             #expect(plan.warnings.contains { $0.code == "open_gop_cut" })
         }
+    }
+
+    @Test
+    func hevcOpenGOPEndCutWorksAfterAnEditList() async throws {
+        let original = tempDir.appendingPathComponent("open.mp4")
+        try await generateFixture(args: [
+            "-f", "lavfi", "-i", "testsrc2=duration=6:size=160x96:rate=30",
+            "-c:v", "libx265", "-pix_fmt", "yuv420p", "-tag:v", "hvc1",
+            "-x265-params", "open-gop=1:keyint=30:min-keyint=30:scenecut=0:bframes=3:b-adapt=0",
+            original.path
+        ])
+        let source = tempDir.appendingPathComponent("with-edit-list.mp4")
+        try await generateFixture(args: ["-ss", "0.4", "-i", original.path, "-c", "copy", source.path])
+        let packets = try await runner.run(executableURL: ffprobeURL, arguments: [
+            "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=flags", "-of", "csv=p=0", source.path
+        ])
+        #expect(String(decoding: packets.stdout, as: UTF8.self).contains("KD"))
+
+        let info = try await probe.probe(url: source)
+        let index = try await KeyframeIndex.build(for: source, mediaInfo: info, runner: runner, ffprobeURL: ffprobeURL)
+        var session = EditSession(sourceURL: source, duration: info.duration)
+        let requestedEnd = CMTime(value: 21, timescale: 10)
+        session.setMarkA(.zero)
+        session.setMarkB(requestedEnd)
+        let kept = session.keepSelection()
+        #expect(kept)
+        let output = tempDir.appendingPathComponent("trimmed-open.mp4")
+        let plan = ExportPlanner.makePlan(session: session, mediaInfo: info, keyframeIndex: index,
+                                          outputURL: output, ffmpegAvailable: true)
+        let segment = try #require(plan.plannedSegments.first)
+        #expect(segment.actualRange.end >= requestedEnd)
+        #expect(segment.actualRange.end.seconds < 2.7)
+        _ = try await exporter.export(plan: plan, sourceRange: session.sourceRange, sourceMediaInfo: info) { _ in }
+        let sourceFrames = try await videoFrameHashes(in: source)
+        let outputFrames = try await videoFrameHashes(in: output)
+        #expect(outputFrames.count == Int((segment.actualRange.duration.seconds * 30).rounded()))
+        #expect(outputFrames == Array(sourceFrames.prefix(outputFrames.count)))
     }
 
     @Test

@@ -167,9 +167,12 @@ public final class StreamCopyExporter: Sendable {
         segment: PlannedSegment,
         sourceRange: CMTimeRange,
         streamIndices: [Int],
-        containerExtension: String
+        containerExtension: String,
+        sourceVideo: VideoStreamInfo? = nil
     ) -> [String] {
         var args = ["-nostdin", "-hide_banner", "-y"]
+        let targetContainer = outputURL.pathExtension.lowercased()
+        let usesEditLists = ["mov", "mp4", "m4v"].contains(targetContainer)
 
         let trimStart = CMTimeCompare(segment.actualRange.start, CMTimeAdd(sourceRange.start, .fastCutTolerance)) > 0
         let trimEnd = CMTimeCompare(segment.actualRange.end, CMTimeSubtract(sourceRange.end, .fastCutTolerance)) < 0
@@ -191,28 +194,36 @@ public final class StreamCopyExporter: Sendable {
         args.append(contentsOf: [
             "-c", "copy",
             "-map_metadata", "0",
-            "-avoid_negative_ts", "make_zero"
+            "-avoid_negative_ts", usesEditLists ? "disabled" : "make_zero"
         ])
 
-        // Stream copy can pass reordered B-frame packets beyond -t. Enforce the half-open
-        // interval in presentation order before the muxer shifts timestamps.
+        // A backward seek can include audio preroll, and B-frame reordering can pass
+        // video beyond -t. Keep audio packets that straddle the start of the cut.
         var excludedVideoTimestamps: [String] = []
+        var excludedAudioTimestamps: [String] = []
         if trimStart {
-            excludedVideoTimestamps.append("lt(pts*tb,-0.000001)")
+            let beforeStart = "lt(pts*tb,-0.000001)"
+            excludedVideoTimestamps.append(beforeStart)
+            excludedAudioTimestamps.append("\(beforeStart)*lte((pts+duration)*tb,0)")
         }
         if trimEnd {
             let duration = TimeFormatting.formatFFmpegSeconds(segment.actualRange.duration)
-            excludedVideoTimestamps.append("gte(pts*tb+0.000001,\(duration))")
+            let atOrAfterEnd = "gte(pts*tb+0.000001,\(duration))"
+            excludedVideoTimestamps.append(atOrAfterEnd)
+            excludedAudioTimestamps.append(atOrAfterEnd)
         }
         if !excludedVideoTimestamps.isEmpty {
-            let excluded = excludedVideoTimestamps.joined(separator: "+")
-            args.append(contentsOf: ["-bsf:v", "noise=drop='\(excluded)'"])
+            args += [
+                "-bsf:v", "noise=drop='\(excludedVideoTimestamps.joined(separator: "+"))'",
+                "-bsf:a", "noise=drop='\(excludedAudioTimestamps.joined(separator: "+"))'"
+            ]
         }
 
         if containerExtension == "mp4" || containerExtension == "m4v" {
             args.append(contentsOf: ["-movflags", "+faststart"])
         }
 
+        args += StreamCopyHDR.muxerArguments(container: targetContainer, video: sourceVideo)
         args.append(contentsOf: ["-progress", "pipe:1", "-nostats", outputURL.path])
         return args
     }
@@ -264,7 +275,8 @@ public final class StreamCopyExporter: Sendable {
         segmentOutputURL: URL,
         segment: PlannedSegment,
         sourceRange: CMTimeRange,
-        streamIndices: [Int]
+        streamIndices: [Int],
+        sourceVideo: VideoStreamInfo? = nil
     ) -> [String] {
         singleSegmentArguments(
             sourceURL: sourceURL,
@@ -272,17 +284,25 @@ public final class StreamCopyExporter: Sendable {
             segment: segment,
             sourceRange: sourceRange,
             streamIndices: streamIndices,
-            containerExtension: ""
+            containerExtension: "",
+            sourceVideo: sourceVideo
         )
     }
 
     public static func concatArguments(
         concatListURL: URL,
         outputURL: URL,
-        containerExtension: String
+        containerExtension: String,
+        sourceVideo: VideoStreamInfo? = nil
     ) -> [String] {
-        var args = [
-            "-nostdin", "-hide_banner", "-y",
+        var args = ["-nostdin", "-hide_banner", "-y"]
+        let usesEditLists = ["mov", "mp4", "m4v"].contains(containerExtension)
+        if usesEditLists {
+            // Concat can report the first audio preroll packet as the input start.
+            // Keep the segment timeline anchored to zero for the final edit list.
+            args.append("-copyts")
+        }
+        args += [
             "-f", "concat",
             "-safe", "0",
             "-i", concatListURL.path,
@@ -290,11 +310,15 @@ public final class StreamCopyExporter: Sendable {
             "-c", "copy",
             "-map_metadata", "0"
         ]
+        if usesEditLists {
+            args += ["-avoid_negative_ts", "disabled"]
+        }
 
         if containerExtension == "mp4" || containerExtension == "m4v" || containerExtension == "m4a" {
             args.append(contentsOf: ["-movflags", "+faststart"])
         }
 
+        args += StreamCopyHDR.muxerArguments(container: containerExtension, video: sourceVideo)
         args.append(contentsOf: ["-progress", "pipe:1", "-nostats", outputURL.path])
         return args
     }
@@ -337,12 +361,19 @@ public final class StreamCopyExporter: Sendable {
         let ext = plan.containerExtension.isEmpty ? "mp4" : plan.containerExtension
         let streamIndices = plan.includedStreamIndices
         let tracker = FFmpegProgressParser()
+        let source: MediaInfo
+        if let sourceMediaInfo {
+            source = sourceMediaInfo
+        } else {
+            source = try await probe.probe(url: plan.sourceURL)
+        }
+        let sourceVideo = plan.operation == .extractAudio ? nil : source.primaryVideo
 
         if plan.operation == .separateSegments {
             return try await exportSeparateSegments(
                 plan: plan,
                 sourceRange: sourceRange,
-                sourceMediaInfo: sourceMediaInfo,
+                source: source,
                 ffmpeg: ffmpeg,
                 tempDir: tempDir,
                 ext: ext,
@@ -378,7 +409,8 @@ public final class StreamCopyExporter: Sendable {
                     segment: single,
                     sourceRange: sourceRange,
                     streamIndices: streamIndices,
-                    containerExtension: ext
+                    containerExtension: ext,
+                    sourceVideo: sourceVideo
                 )
             }
 
@@ -430,7 +462,8 @@ public final class StreamCopyExporter: Sendable {
                         segmentOutputURL: segURL,
                         segment: segment,
                         sourceRange: sourceRange,
-                        streamIndices: streamIndices
+                        streamIndices: streamIndices,
+                        sourceVideo: sourceVideo
                     )
                 }
 
@@ -470,7 +503,8 @@ public final class StreamCopyExporter: Sendable {
             let concatArgs = Self.concatArguments(
                 concatListURL: concatListURL,
                 outputURL: tempFinalURL,
-                containerExtension: ext
+                containerExtension: ext,
+                sourceVideo: sourceVideo
             )
 
             _ = try await runner.run(
@@ -503,23 +537,10 @@ public final class StreamCopyExporter: Sendable {
             totalSegments: plan.plannedSegments.count
         ))
 
-        let verified: MediaInfo
-        let fileSize: Int64
-        if let sourceMediaInfo {
-            let report = try await verifier.verifyExport(
-                tempURL: tempFinalURL,
-                source: sourceMediaInfo,
-                plan: plan
-            )
-            verified = report.verifiedMediaInfo
-            fileSize = report.fileSize
-        } else {
-            (verified, fileSize) = try await verifyFile(
-                at: tempFinalURL,
-                expectVideo: plan.operation != .extractAudio,
-                expectedAudioCount: plan.streamDecisions.filter { $0.included && $0.codecType == "audio" }.count
-            )
-        }
+        try StreamCopyHDR.restoreMOVMetadata(in: tempFinalURL, video: sourceVideo)
+        let report = try await verifier.verifyExport(tempURL: tempFinalURL, source: source, plan: plan)
+        let verified = report.verifiedMediaInfo
+        let fileSize = report.fileSize
 
         try OutputFiles.publish(tempFinalURL, to: plan.outputURL, protecting: [plan.sourceURL])
 
@@ -555,7 +576,7 @@ public final class StreamCopyExporter: Sendable {
     private func exportSeparateSegments(
         plan: ExportPlan,
         sourceRange: CMTimeRange,
-        sourceMediaInfo: MediaInfo?,
+        source: MediaInfo,
         ffmpeg: URL,
         tempDir: URL,
         ext: String,
@@ -564,7 +585,6 @@ public final class StreamCopyExporter: Sendable {
         onProgress: @escaping @Sendable (ExportProgress) -> Void
     ) async throws -> ExportResult {
         let total = plan.plannedSegments.count
-        let expectedAudioCount = plan.streamDecisions.filter { $0.included && $0.codecType == "audio" }.count
         var tempOutputs: [URL] = []
         var totalSize: Int64 = 0
         var firstVerified: MediaInfo?
@@ -590,7 +610,8 @@ public final class StreamCopyExporter: Sendable {
                 segment: segment,
                 sourceRange: sourceRange,
                 streamIndices: streamIndices,
-                containerExtension: ext
+                containerExtension: ext,
+                sourceVideo: source.primaryVideo
             )
 
             _ = try await runner.run(executableURL: ffmpeg, arguments: args) { line in
@@ -608,28 +629,18 @@ public final class StreamCopyExporter: Sendable {
                 }
             }
 
-            let verified: MediaInfo
-            let size: Int64
-            if let sourceMediaInfo {
-                let report = try await verifier.verifyExport(
-                    tempURL: tempOut,
-                    source: sourceMediaInfo,
-                    plan: plan,
-                    expectedDurationOverride: segment.actualRange.duration
-                )
-                verified = report.verifiedMediaInfo
-                size = report.fileSize
-            } else {
-                (verified, size) = try await verifyFile(
-                    at: tempOut,
-                    expectVideo: true,
-                    expectedAudioCount: expectedAudioCount
-                )
-            }
+            try Task.checkCancellation()
+            try StreamCopyHDR.restoreMOVMetadata(in: tempOut, video: source.primaryVideo)
+            let report = try await verifier.verifyExport(
+                tempURL: tempOut,
+                source: source,
+                plan: plan,
+                expectedDurationOverride: segment.actualRange.duration
+            )
             if firstVerified == nil {
-                firstVerified = verified
+                firstVerified = report.verifiedMediaInfo
             }
-            totalSize += size
+            totalSize += report.fileSize
             tempOutputs.append(tempOut)
         }
 
@@ -666,28 +677,4 @@ public final class StreamCopyExporter: Sendable {
             fileSize: totalSize
         )
     }
-
-    private func verifyFile(
-        at url: URL,
-        expectVideo: Bool,
-        expectedAudioCount: Int
-    ) async throws -> (MediaInfo, Int64) {
-        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
-        let fileSize = (attributes[.size] as? NSNumber)?.int64Value ?? 0
-        guard fileSize > 0 else {
-            throw StreamCopyExportError.verificationFailed("Generated file is empty.")
-        }
-
-        let verified = try await probe.probe(url: url)
-        if expectVideo && verified.primaryVideo == nil {
-            throw StreamCopyExportError.verificationFailed("Output file contains no video stream.")
-        }
-        if verified.audioStreams.count != expectedAudioCount {
-            throw StreamCopyExportError.verificationFailed(
-                "Expected \(expectedAudioCount) audio stream(s), found \(verified.audioStreams.count)."
-            )
-        }
-        return (verified, fileSize)
-    }
-
 }

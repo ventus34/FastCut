@@ -106,6 +106,41 @@ struct EditSessionTests {
     }
 
     @Test
+    func keepsMultipleSelectionsAndCanRecoverAnEmptyEdit() {
+        var session = EditSession(sourceURL: sampleURL, duration: t(100))
+        var history = EditHistory()
+        session.setMarkA(t(60))
+        session.setMarkB(t(70))
+        let keptFirst = session.keepSelection()
+        #expect(keptFirst)
+        #expect(session.keptDuration == t(10))
+
+        session.setMarkA(t(30))
+        session.setMarkB(t(20))
+        history.record(previousSession: session, actionDescription: "Add segment")
+        let addedSecond = session.keepSelection()
+        #expect(addedSecond)
+        #expect(session.segments.map(\.start) == [t(20), t(60)])
+        #expect(session.segments.map(\.end) == [t(30), t(70)])
+        #expect(session.markA == nil && session.markB == nil)
+
+        #expect(history.undo(currentSession: &session) == "Add segment")
+        #expect(session.segments.map(\.start) == [t(60)])
+        #expect(history.redo(currentSession: &session) == "Add segment")
+        #expect(session.segments.map(\.start) == [t(20), t(60)])
+
+        let removedAll = session.removeRange(session.sourceRange)
+        #expect(removedAll)
+        #expect(session.segments.isEmpty)
+        session.setMarkA(t(80))
+        session.setMarkB(t(90))
+        let restored = session.keepSelection()
+        #expect(restored)
+        #expect(session.segments.map(\.start) == [t(80)])
+        #expect(session.segments.map(\.end) == [t(90)])
+    }
+
+    @Test
     func markAAndMarkBOrderIndependentSelection() {
         var session = EditSession(sourceURL: sampleURL, duration: t(60))
         session.setMarkA(t(40))

@@ -163,9 +163,8 @@ public struct ExportPlanner: Sendable {
                     let actualEnd: CMTime
                     if operation == .remuxOnly || seg.end.isApproximatelyEqual(to: session.sourceRange.end) {
                         actualEnd = session.sourceRange.end
-                    } else if let kf = keyframeIndex?.nearestAtOrAfter(seg.end, closedGOPOnly: true) {
-                        // A closed GOP can be excluded without dropping a reference needed by earlier frames.
-                        actualEnd = min(session.sourceRange.end, kf.pts)
+                    } else if let boundary = keyframeIndex?.endBoundary(atOrAfter: seg.end) {
+                        actualEnd = min(session.sourceRange.end, boundary)
                     } else {
                         actualEnd = session.sourceRange.end
                     }
@@ -272,11 +271,11 @@ public struct ExportPlanner: Sendable {
             )
         }
 
-        if primaryVideo.hdrFormat == .dolbyVision {
+        if container == .mkv && primaryVideo.ambientViewingEnvironment != nil {
             warnings.append(
                 ExportWarning(
-                    code: "dolby_vision_remux",
-                    message: "Dolby Vision metadata is passed through in Stream Copy mode; verify HDR playback in QuickTime after export."
+                    code: "ambient_hdr_metadata",
+                    message: "MOV and MP4 preserve the source’s HDR ambient viewing metadata. This metadata is omitted when exporting to MKV."
                 )
             )
         }

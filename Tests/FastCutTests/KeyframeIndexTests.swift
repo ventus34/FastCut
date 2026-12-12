@@ -90,6 +90,20 @@ struct KeyframeIndexTests {
         #expect(index.hasOpenGOP)
     }
 
+    @Test(arguments: [false, true])
+    func openGOPEndBoundaryRequiresNonOverlappingPresentationTimes(overlaps: Bool) {
+        let csv = """
+        0,-100,K__
+        \(overlaps ? 2100 : 1900),1800,___
+        3000,1900,K__
+        2000,1950,___
+        4000,3000,___
+        """
+        let index = KeyframeIndex.parseCSV(csv, timeBase: Rational(numerator: 1, denominator: 1000))
+        let boundary = index.endBoundary(atOrAfter: CMTime(value: 1500, timescale: 1000))
+        #expect(boundary == (overlaps ? nil : CMTime(value: 2000, timescale: 1000)))
+    }
+
     @Test
     func streamingParserRetainsOnlyKeyframesAcrossLargePacketStreams() {
         let parser = KeyframeStreamParser(timeBase: Rational(numerator: 1, denominator: 1000))

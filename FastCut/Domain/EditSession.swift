@@ -119,6 +119,20 @@ public struct EditSession: Equatable, Sendable {
     }
 
     @discardableResult
+    public mutating func keepSelection() -> Bool {
+        guard let selection else { return false }
+        let kept = hasEdits ? segments : []
+        let updated = Self.normalize(kept + [VideoSegment(sourceRange: selection)], within: sourceRange)
+        clearSelection()
+
+        guard !updated.elementsEqual(segments, by: { CMTimeRangeEqual($0.sourceRange, $1.sourceRange) }) else {
+            return false
+        }
+        segments = updated
+        return true
+    }
+
+    @discardableResult
     public mutating func removeSelection() -> Bool {
         guard let selection else { return false }
         return removeRange(selection)

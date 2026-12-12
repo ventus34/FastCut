@@ -3,6 +3,7 @@ import SwiftUI
 
 struct TimelineView: View {
     let appState: AppState
+    @GestureState private var draggedRange: CMTimeRange?
 
     private let keptColor = Color(red: 62.0 / 255.0, green: 109.0 / 255.0, blue: 88.0 / 255.0)
     private let removedColor = Color(red: 118.0 / 255.0, green: 59.0 / 255.0, blue: 65.0 / 255.0)
@@ -34,7 +35,7 @@ struct TimelineView: View {
                 appState.timeline.magnifyBaseZoom = newValue
             }
 
-            if appState.timeline.zoom > 1.01 || appState.isIndexingKeyframes || appState.previewExportPlan?.hasBoundaryShifts == true {
+            if appState.session != nil {
                 timelineMetaRow
                     .padding(.horizontal, 16)
             }
@@ -51,6 +52,9 @@ struct TimelineView: View {
 
     private func timelineCanvas(width: CGFloat) -> some View {
         let totalSeconds = max(0.001, appState.duration.seconds)
+        let scrub = DragGesture(minimumDistance: 0).onChanged { value in
+            appState.scrub(to: sourceTime(at: value.location.x, width: width))
+        }
 
         return ZStack(alignment: .topLeading) {
             // 1. Top Ruler Ticks
@@ -163,7 +167,7 @@ struct TimelineView: View {
                         }
 
                         // Active A-B selection overlay
-                        if let sel = session.selection {
+                        if let sel = draggedRange ?? session.selection {
                             let x0 = CGFloat((sel.start.seconds - startOffset) / totalSeconds) * size.width
                             let x1 = CGFloat((sel.end.seconds - startOffset) / totalSeconds) * size.width
                             let selRect = CGRect(x: x0, y: 0, width: max(2, x1 - x0), height: size.height)
@@ -172,11 +176,11 @@ struct TimelineView: View {
                         }
 
                         // Individual A and B pins
-                        if let a = session.markA {
+                        if draggedRange == nil, let a = session.markA {
                             let ax = CGFloat((a.seconds - startOffset) / totalSeconds) * size.width
                             context.fill(Path(CGRect(x: ax - 1, y: 0, width: 2, height: size.height)), with: .color(selectionColor))
                         }
-                        if let b = session.markB {
+                        if draggedRange == nil, let b = session.markB {
                             let bx = CGFloat((b.seconds - startOffset) / totalSeconds) * size.width
                             context.fill(Path(CGRect(x: bx - 1, y: 0, width: 2, height: size.height)), with: .color(selectionColor))
                         }
@@ -235,26 +239,44 @@ struct TimelineView: View {
         .onContinuousHover { phase in
             switch phase {
             case .active(let location):
-                let clampedX = min(max(0, location.x), width)
-                let fraction = Double(clampedX / width)
-                let startOffset = appState.session?.sourceRange.start.seconds ?? 0
-                appState.timeline.hoverX = clampedX
-                appState.timeline.hoverTime = CMTime(seconds: startOffset + fraction * totalSeconds, preferredTimescale: 60_000)
+                appState.timeline.hoverX = min(max(0, location.x), width)
+                appState.timeline.hoverTime = sourceTime(at: location.x, width: width)
             case .ended:
                 appState.timeline.hoverX = nil
                 appState.timeline.hoverTime = nil
             }
         }
-        .gesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { value in
-                    let clampedX = min(max(0, value.location.x), width)
-                    let fraction = Double(clampedX / width)
-                    let startOffset = appState.session?.sourceRange.start.seconds ?? 0
-                    let target = CMTime(seconds: startOffset + fraction * totalSeconds, preferredTimescale: 60_000)
-                    appState.seek(to: target)
-                }
-        )
+        .gesture(selectionDrag(width: width).exclusively(before: scrub))
+    }
+
+    private func selectionDrag(width: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 0)
+            .modifiers(.shift)
+            .updating($draggedRange) { value, range, _ in
+                let start = sourceTime(at: value.startLocation.x, width: width)
+                let end = sourceTime(at: value.location.x, width: width)
+                range = CMTimeRange(start: min(start, end), end: max(start, end))
+            }
+            .onChanged { value in
+                appState.scrub(to: sourceTime(at: value.location.x, width: width))
+            }
+            .onEnded { value in
+                let start = sourceTime(at: value.startLocation.x, width: width)
+                let end = sourceTime(at: value.location.x, width: width)
+                appState.selectRange(from: start, to: end)
+            }
+    }
+
+    private func sourceTime(at x: CGFloat, width: CGFloat) -> CMTime {
+        let range = appState.session?.sourceRange ?? CMTimeRange(start: .zero, duration: appState.duration)
+        return Self.sourceTime(at: x, width: width, in: range)
+    }
+
+    static func sourceTime(at x: CGFloat, width: CGFloat, in range: CMTimeRange) -> CMTime {
+        guard width > 0, x > 0 else { return range.start }
+        guard x < width else { return range.end }
+        let offset = CMTime(seconds: Double(x / width) * range.duration.seconds, preferredTimescale: 60_000)
+        return CMTimeAdd(range.start, offset).clamped(to: range)
     }
 
     private func thumbnailStrip(width: CGFloat) -> some View {
@@ -298,6 +320,10 @@ struct TimelineView: View {
 
     private var timelineMetaRow: some View {
         HStack(spacing: 10) {
+            Text("⇧ Drag to select")
+                .font(.system(size: 10))
+                .foregroundStyle(.white.opacity(0.55))
+
             if appState.isIndexingKeyframes {
                 HStack(spacing: 5) {
                     ProgressView()
@@ -307,15 +333,20 @@ struct TimelineView: View {
                         .foregroundStyle(.white.opacity(0.55))
                 }
             } else if appState.previewExportPlan?.hasBoundaryShifts == true {
-                Label(
-                    "Dashed markers indicate Stream Copy keyframe boundary alignment",
-                    systemImage: "info.circle"
-                )
-                .font(.system(size: 10))
-                .foregroundStyle(selectionColor.opacity(0.88))
+                Label("Cuts aligned to keyframes", systemImage: "info.circle")
+                    .font(.system(size: 10))
+                    .foregroundStyle(selectionColor.opacity(0.88))
+                    .help("Dashed markers show the actual Stream Copy boundaries")
             }
 
             Spacer()
+
+            if let session = appState.session, session.hasEdits {
+                let count = session.segments.count
+                Text(count == 1 ? "1 kept segment" : "\(count) kept segments")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.white.opacity(0.7))
+            }
 
             if appState.timeline.zoom > 1.01 {
                 Button {

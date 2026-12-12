@@ -192,6 +192,8 @@ public final class MediaProbe: Sendable {
             colorPrimaries: raw.colorPrimaries,
             colorRange: raw.colorRange,
             hdrFormat: hdrFormat,
+            dolbyVisionConfiguration: raw.sideDataList?.compactMap(\.dolbyVisionConfiguration).first,
+            ambientViewingEnvironment: raw.sideDataList?.compactMap(\.ambientViewingEnvironment).first,
             rotationDegrees: rotation,
             isVFR: isVFR,
             hasBFrames: (raw.hasBFrames ?? 0) > 0
@@ -418,9 +420,29 @@ private struct RawTags: Decodable {
 private struct RawSideData: Decodable {
     let sideDataType: String?
     let rotation: Int?
+    let dolbyVisionConfiguration: DolbyVisionConfiguration?
+    let ambientViewingEnvironment: AmbientViewingEnvironment?
 
     enum CodingKeys: String, CodingKey {
         case sideDataType = "side_data_type"
         case rotation
+    }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        sideDataType = try fields.decodeIfPresent(String.self, forKey: .sideDataType)
+        rotation = try fields.decodeIfPresent(Int.self, forKey: .rotation)
+
+        switch sideDataType?.lowercased() {
+        case "dovi configuration record", "dolby vision configuration record":
+            dolbyVisionConfiguration = try? DolbyVisionConfiguration(from: decoder)
+            ambientViewingEnvironment = nil
+        case "ambient viewing environment":
+            dolbyVisionConfiguration = nil
+            ambientViewingEnvironment = try? AmbientViewingEnvironment(from: decoder)
+        default:
+            dolbyVisionConfiguration = nil
+            ambientViewingEnvironment = nil
+        }
     }
 }

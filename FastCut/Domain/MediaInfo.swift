@@ -123,6 +123,42 @@ public enum HDRFormat: String, Equatable, Hashable, Sendable {
     }
 }
 
+public struct DolbyVisionConfiguration: Decodable, Equatable, Sendable {
+    let versionMajor: UInt8
+    let versionMinor: UInt8
+    let profile: UInt8
+    let level: UInt8
+    let rpuPresent: UInt8
+    let enhancementLayerPresent: UInt8
+    let baseLayerPresent: UInt8
+    let compatibilityID: UInt8
+    let metadataCompression: String?
+
+    enum CodingKeys: String, CodingKey {
+        case versionMajor = "dv_version_major"
+        case versionMinor = "dv_version_minor"
+        case profile = "dv_profile"
+        case level = "dv_level"
+        case rpuPresent = "rpu_present_flag"
+        case enhancementLayerPresent = "el_present_flag"
+        case baseLayerPresent = "bl_present_flag"
+        case compatibilityID = "dv_bl_signal_compatibility_id"
+        case metadataCompression = "dv_md_compression"
+    }
+}
+
+public struct AmbientViewingEnvironment: Decodable, Equatable, Sendable {
+    let illuminance: String
+    let lightX: String
+    let lightY: String
+
+    enum CodingKeys: String, CodingKey {
+        case illuminance = "ambient_illuminance"
+        case lightX = "ambient_light_x"
+        case lightY = "ambient_light_y"
+    }
+}
+
 public struct VideoStreamInfo: Equatable, Sendable {
     public let index: Int
     public let codecName: String
@@ -145,6 +181,8 @@ public struct VideoStreamInfo: Equatable, Sendable {
     public let colorPrimaries: String?
     public let colorRange: String?
     public let hdrFormat: HDRFormat
+    public let dolbyVisionConfiguration: DolbyVisionConfiguration?
+    public let ambientViewingEnvironment: AmbientViewingEnvironment?
     public let rotationDegrees: Int
     public let isVFR: Bool
     public let hasBFrames: Bool
@@ -171,6 +209,8 @@ public struct VideoStreamInfo: Equatable, Sendable {
         colorPrimaries: String? = nil,
         colorRange: String? = nil,
         hdrFormat: HDRFormat = .sdr,
+        dolbyVisionConfiguration: DolbyVisionConfiguration? = nil,
+        ambientViewingEnvironment: AmbientViewingEnvironment? = nil,
         rotationDegrees: Int = 0,
         isVFR: Bool = false,
         hasBFrames: Bool = false
@@ -196,6 +236,8 @@ public struct VideoStreamInfo: Equatable, Sendable {
         self.colorPrimaries = colorPrimaries
         self.colorRange = colorRange
         self.hdrFormat = hdrFormat
+        self.dolbyVisionConfiguration = dolbyVisionConfiguration
+        self.ambientViewingEnvironment = ambientViewingEnvironment
         self.rotationDegrees = rotationDegrees
         self.isVFR = isVFR
         self.hasBFrames = hasBFrames

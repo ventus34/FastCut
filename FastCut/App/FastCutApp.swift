@@ -113,6 +113,11 @@ struct FastCutApp: App {
                 }
                 .disabled(!appState.canRemoveOrKeep)
 
+                Button("Keep / Add Segment") {
+                    appState.keepSelection()
+                }
+                .disabled(!appState.canRemoveOrKeep)
+
                 Button("Keep Only Selection") {
                     appState.keepOnlySelection()
                 }

@@ -23,7 +23,8 @@ public final class StreamCopyMerger: Sendable {
     public static func mergeArguments(
         concatListURL: URL,
         outputURL: URL,
-        containerExtension: String
+        containerExtension: String,
+        sourceVideo: VideoStreamInfo? = nil
     ) -> [String] {
         var args = [
             "-nostdin", "-hide_banner", "-y",
@@ -40,6 +41,7 @@ public final class StreamCopyMerger: Sendable {
             args.append(contentsOf: ["-movflags", "+faststart"])
         }
 
+        args += StreamCopyHDR.muxerArguments(container: containerExtension, video: sourceVideo)
         args.append(contentsOf: ["-progress", "pipe:1", "-nostats", outputURL.path])
         return args
     }
@@ -74,6 +76,7 @@ public final class StreamCopyMerger: Sendable {
 
         let ext = plan.containerExtension.isEmpty ? "mp4" : plan.containerExtension
         let tempFinalURL = tempDir.appendingPathComponent("merged.\(ext)")
+        let reference = plan.clips.first?.mediaInfo
 
         onProgress(ExportProgress(
             fractionCompleted: 0.05,
@@ -86,7 +89,8 @@ public final class StreamCopyMerger: Sendable {
         let args = Self.mergeArguments(
             concatListURL: concatListURL,
             outputURL: tempFinalURL,
-            containerExtension: ext
+            containerExtension: ext,
+            sourceVideo: reference?.primaryVideo
         )
 
         _ = try await runner.run(executableURL: ffmpeg, arguments: args) { line in
@@ -111,7 +115,8 @@ public final class StreamCopyMerger: Sendable {
 
         let verified: MediaInfo
         let fileSize: Int64
-        if let reference = plan.clips.first?.mediaInfo {
+        if let reference {
+            try StreamCopyHDR.restoreMOVMetadata(in: tempFinalURL, video: reference.primaryVideo)
             let report = try await verifier.verifyMerge(
                 tempURL: tempFinalURL,
                 reference: reference,

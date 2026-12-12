@@ -8,7 +8,8 @@ Minimalist, keyboard-first macOS 14.0+ native video trimmer for fast lossless cu
 
 - **Lossless Stream Copy Export**: Uses FFmpeg (`-c copy`) to trim and remove segments without re-encoding video or audio streams. Never silently falls back to transcoding.
 - **Native Playback & MKV/WebM Preview Mode**: `AVPlayerLayer` hardware-accelerated playback for `MP4`/`MOV`/`M4V` with coalesced scrubbing, single-frame stepping, and skip-removed playback (`P`). Non-AVFoundation containers (`MKV`, `WebM`, `TS`/`MTS`) use on-demand FFmpeg frame extraction while preserving full Stream Copy cutting.
-- **Timeline Ergonomics**: Asynchronous timeline thumbnail strip, hover scrub timestamp preview, pinch/button/keyboard zoom (`⌘+` / `⌘-` / `⌘0`), kept vs. removed visual hatching, and dashed Stream Copy boundary hints.
+- **Timeline Editing**: Shift-drag or set A/B markers to select a range. Press `K` to keep it, then repeat to add more segments from the same recording. Export them together with **Single File** or individually with **Segments**.
+- **Timeline Ergonomics**: Asynchronous thumbnail strip, hover timestamps, pinch/button/keyboard zoom (`⌘+` / `⌘-` / `⌘0`), kept and removed ranges, and dashed Stream Copy boundary hints.
 - **Session Resume**: Automatically saves your last session with file size & modification checks so you can resume right where you left off.
 - **Extended Lossless Operations**:
   - **Single File** or **Separate Segments** (`_part01`, `_part02`, …).
@@ -27,8 +28,9 @@ Minimalist, keyboard-first macOS 14.0+ native video trimmer for fast lossless cu
 | `↑` / `↓` | Jump to previous / next keyframe |
 | `Home` / `End` | Jump to start / end |
 | `A` / `B` | Set selection start / end at playhead |
+| `Shift` + drag | Select a range on the timeline |
 | `D` / `Backspace` | Remove selected range |
-| `K` | Keep only selected range |
+| `K` | Keep the first selected range or add another to the output |
 | `Esc` | Clear A/B selection |
 | `P` | Toggle Skip Removed Sections during playback |
 | `Cmd + +` / `Cmd + -` / `Cmd + 0` | Zoom in / out / reset timeline |

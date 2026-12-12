@@ -199,7 +199,8 @@ struct MainWindowView: View {
     }
 
     private var actionBar: some View {
-        HStack(spacing: 8) {
+        let addsToExistingSegments = appState.session.map { $0.hasEdits && !$0.segments.isEmpty } == true
+        return HStack(spacing: 8) {
             deckButton(title: "A · Start", help: "Mark Selection Start at Playhead (A)") {
                 appState.setMarkA()
             }
@@ -209,19 +210,19 @@ struct MainWindowView: View {
             }
 
             deckButton(
+                title: addsToExistingSegments ? "Add Segment" : "Keep Segment",
+                disabled: !appState.canRemoveOrKeep,
+                help: addsToExistingSegments ? "Add selected range to the output (K)" : "Keep selected range for export (K)"
+            ) {
+                appState.keepSelection()
+            }
+
+            deckButton(
                 title: "Remove",
                 disabled: !appState.canRemoveOrKeep,
                 help: "Remove Selected Range (D / Delete)"
             ) {
                 appState.removeSelection()
-            }
-
-            deckButton(
-                title: "Keep only",
-                disabled: !appState.canRemoveOrKeep,
-                help: "Keep Only Selected Range (K)"
-            ) {
-                appState.keepOnlySelection()
             }
 
             if appState.session?.markA != nil || appState.session?.markB != nil {

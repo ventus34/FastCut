@@ -12,6 +12,7 @@ public struct AccessPoint: Equatable, Hashable, Sendable {
     public let dts: CMTime?
     public let flags: String
     public let safety: AccessPointSafety
+    let openGOPEndBoundary: CMTime?
 
     public var isRandomAccess: Bool { safety != .discardable }
     public var isClosedGOP: Bool { safety == .verifiedClosedGOP }
@@ -20,25 +21,25 @@ public struct AccessPoint: Equatable, Hashable, Sendable {
         pts: CMTime,
         dts: CMTime? = nil,
         flags: String = "K_",
-        safety: AccessPointSafety = .verifiedClosedGOP
+        safety: AccessPointSafety = .verifiedClosedGOP,
+        openGOPEndBoundary: CMTime? = nil
     ) {
         self.pts = pts
         self.dts = dts
         self.flags = flags
         self.safety = safety
+        self.openGOPEndBoundary = openGOPEndBoundary
     }
 
     public init(pts: CMTime, dts: CMTime? = nil, flags: String = "K_", isRandomAccess: Bool) {
-        self.pts = pts
-        self.dts = dts
-        self.flags = flags
-        self.safety = isRandomAccess ? .verifiedClosedGOP : .discardable
+        self.init(pts: pts, dts: dts, flags: flags, safety: isRandomAccess ? .verifiedClosedGOP : .discardable)
     }
 
     public static func == (lhs: AccessPoint, rhs: AccessPoint) -> Bool {
         CMTimeCompare(lhs.pts, rhs.pts) == 0
             && lhs.flags == rhs.flags
             && lhs.safety == rhs.safety
+            && lhs.openGOPEndBoundary == rhs.openGOPEndBoundary
     }
 
     public func hash(into hasher: inout Hasher) {
@@ -52,12 +53,19 @@ public struct AccessPoint: Equatable, Hashable, Sendable {
 /// Incremental decode-order parser that tracks open-GOP leading frames while keeping
 /// memory proportional only to keyframe count (never storing non-keyframe packets).
 public final class KeyframeStreamParser: @unchecked Sendable {
+    private struct AccessGroup {
+        let point: AccessPoint
+        let highestEarlierPTS: CMTime?
+        var lowestPTS: CMTime
+    }
+
     private let lock = NSLock()
     private let timeBase: Rational
     private let inputStart: CMTime
-    private var primaryPoints: [AccessPoint] = []
+    private var groups: [AccessGroup] = []
     private var fallbackDiscardablePoints: [AccessPoint] = []
-    private var lastPrimaryKeyPTS: CMTime?
+    private var highestPTS: CMTime?
+    private var hasCompletePTS = true
 
     public init(timeBase: Rational, inputStart: CMTime = .zero) {
         self.timeBase = timeBase
@@ -78,55 +86,72 @@ public final class KeyframeStreamParser: @unchecked Sendable {
         let ptsTicks = Int64(ptsField)
         let dtsTicks = Int64(dtsField)
         let isKeyframe = flagsField.contains("K")
+        let isDiscardable = flagsField.contains("D")
 
         lock.lock()
         defer { lock.unlock() }
 
-        // Check decode-order PTS regression after a keyframe (indicates open-GOP leading frames e.g. HEVC CRA/RASL)
-        if !isKeyframe {
-            if let lastPTS = lastPrimaryKeyPTS,
-               let pktTicks = ptsTicks,
-               !primaryPoints.isEmpty {
-                let pktTime = CMTimeSubtract(timeBase.cmTime(forTicks: pktTicks), inputStart)
-                if pktTime.isValidNumeric && CMTimeCompare(pktTime, lastPTS) < 0 {
-                    let idx = primaryPoints.count - 1
-                    let existing = primaryPoints[idx]
-                    if existing.safety == .verifiedClosedGOP {
-                        primaryPoints[idx] = AccessPoint(
-                            pts: existing.pts,
-                            dts: existing.dts,
-                            flags: existing.flags,
-                            safety: .openGOPWithLeadingFrames
-                        )
-                    }
-                }
-            }
-            return
+        let highestEarlierPTS = highestPTS
+        let pts = ptsTicks.map { CMTimeSubtract(timeBase.cmTime(forTicks: $0), inputStart) }
+        if let pts, pts.isValidNumeric {
+            highestPTS = max(highestPTS ?? pts, pts)
+        } else {
+            hasCompletePTS = false
         }
+
+        // A discardable keyframe cannot start an access group, but its PTS still
+        // constrains cuts around the group it belongs to.
+        if !isKeyframe || isDiscardable {
+            if let pts, pts.isValidNumeric, !groups.isEmpty {
+                let last = groups.count - 1
+                groups[last].lowestPTS = min(groups[last].lowestPTS, pts)
+            }
+        }
+        guard isKeyframe else { return }
 
         guard let resolvedTicks = ptsTicks ?? dtsTicks else { return }
         let ptsTime = CMTimeSubtract(timeBase.cmTime(forTicks: resolvedTicks), inputStart)
         guard ptsTime.isValidNumeric else { return }
         let dtsTime = dtsTicks.map { CMTimeSubtract(timeBase.cmTime(forTicks: $0), inputStart) }
 
-        let isDiscardable = flagsField.contains("D")
         if isDiscardable {
             fallbackDiscardablePoints.append(
                 AccessPoint(pts: ptsTime, dts: dtsTime, flags: flagsField, safety: .discardable)
             )
         } else {
-            primaryPoints.append(
-                AccessPoint(pts: ptsTime, dts: dtsTime, flags: flagsField, safety: .verifiedClosedGOP)
-            )
-            lastPrimaryKeyPTS = ptsTime
+            groups.append(AccessGroup(
+                point: AccessPoint(pts: ptsTime, dts: dtsTime, flags: flagsField),
+                highestEarlierPTS: highestEarlierPTS,
+                lowestPTS: ptsTime
+            ))
         }
     }
 
     public func finish() -> KeyframeIndex {
         lock.lock()
-        let chosen = primaryPoints.isEmpty ? fallbackDiscardablePoints : primaryPoints
-        lock.unlock()
-        return KeyframeIndex(points: chosen, timeBase: timeBase, isComplete: true)
+        defer { lock.unlock() }
+        guard !groups.isEmpty else {
+            return KeyframeIndex(points: fallbackDiscardablePoints, timeBase: timeBase)
+        }
+
+        var lowestLaterPTS: CMTime?
+        let points = groups.reversed().map { group in
+            defer { lowestLaterPTS = min(lowestLaterPTS ?? group.lowestPTS, group.lowestPTS) }
+            guard group.lowestPTS < group.point.pts else { return group.point }
+
+            // End before the leading frames when the keyframe splits decode order and presentation order.
+            let endIsSeparate = hasCompletePTS
+                && (group.highestEarlierPTS.map { $0 < group.lowestPTS } ?? true)
+                && (lowestLaterPTS.map { group.lowestPTS <= $0 } ?? true)
+            return AccessPoint(
+                pts: group.point.pts,
+                dts: group.point.dts,
+                flags: group.point.flags,
+                safety: .openGOPWithLeadingFrames,
+                openGOPEndBoundary: endIsSeparate ? group.lowestPTS : nil
+            )
+        }
+        return KeyframeIndex(points: Array(points.reversed()), timeBase: timeBase)
     }
 }
 
@@ -134,6 +159,7 @@ public struct KeyframeIndex: Equatable, Sendable {
     public let points: [AccessPoint]
     public let timeBase: Rational
     public let isComplete: Bool
+    private let endBoundaries: [CMTime]
 
     public init(points: [AccessPoint], timeBase: Rational, isComplete: Bool = true) {
         let sorted = points.sorted { CMTimeCompare($0.pts, $1.pts) < 0 }
@@ -148,6 +174,9 @@ public struct KeyframeIndex: Equatable, Sendable {
         self.points = deduplicated
         self.timeBase = timeBase
         self.isComplete = isComplete
+        self.endBoundaries = deduplicated.compactMap { point in
+            point.isClosedGOP ? point.pts : point.openGOPEndBoundary
+        }.sorted()
     }
 
     public var isEmpty: Bool { points.isEmpty }
@@ -239,6 +268,21 @@ public struct KeyframeIndex: Equatable, Sendable {
             return points[low...].first(where: \.isClosedGOP)
         }
         return low < points.count ? points[low] : nil
+    }
+
+    func endBoundary(atOrAfter time: CMTime, tolerance: CMTime = .fastCutTolerance) -> CMTime? {
+        let threshold = CMTimeSubtract(time, tolerance)
+        var low = 0
+        var high = endBoundaries.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if endBoundaries[mid] < threshold {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        return low < endBoundaries.count ? endBoundaries[low] : nil
     }
 
     public static func parseCSV(_ csv: String, timeBase: Rational) -> KeyframeIndex {

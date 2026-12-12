@@ -145,6 +145,39 @@ public struct MergePlanner: Sendable {
                     )
                 }
 
+                let colorMetadata: [(String, String?, String?)] = [
+                    ("Color transfer", v.colorTransfer, refVideo.colorTransfer),
+                    ("Color primaries", v.colorPrimaries, refVideo.colorPrimaries),
+                    ("Color matrix", v.colorSpace, refVideo.colorSpace),
+                    ("Color range", v.colorRange, refVideo.colorRange)
+                ]
+                let hasHDR = v.hdrFormat != .sdr || refVideo.hdrFormat != .sdr
+                var incompatibleFields = colorMetadata.compactMap { field, value, reference -> String? in
+                    let value = value == "unknown" ? nil : value
+                    let reference = reference == "unknown" ? nil : reference
+                    guard value != reference, hasHDR || (value != nil && reference != nil) else { return nil }
+                    return field
+                }
+                if v.hdrFormat != refVideo.hdrFormat {
+                    incompatibleFields.append("HDR format")
+                }
+                if v.dolbyVisionConfiguration != refVideo.dolbyVisionConfiguration {
+                    incompatibleFields.append("Dolby Vision configuration")
+                }
+                if v.ambientViewingEnvironment != refVideo.ambientViewingEnvironment {
+                    incompatibleFields.append("HDR ambient viewing environment")
+                }
+                if !incompatibleFields.isEmpty {
+                    issues.append(
+                        MergeCompatibilityIssue(
+                            clipIndex: index,
+                            clipName: clip.url.lastPathComponent,
+                            message: "Video metadata differs from the first clip (\(incompatibleFields.joined(separator: ", "))).",
+                            isBlocking: true
+                        )
+                    )
+                }
+
                 if v.timeBase.doubleValue != refVideo.timeBase.doubleValue {
                     issues.append(
                         MergeCompatibilityIssue(

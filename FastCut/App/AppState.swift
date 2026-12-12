@@ -148,7 +148,7 @@ public final class AppState {
                 markA: { [weak self] in self?.setMarkA() },
                 markB: { [weak self] in self?.setMarkB() },
                 removeSelection: { [weak self] in self?.removeSelection() },
-                keepOnlySelection: { [weak self] in self?.keepOnlySelection() },
+                keepSelection: { [weak self] in self?.keepSelection() },
                 clearSelection: { [weak self] in self?.clearSelection() },
                 undo: { [weak self] in self?.undo() },
                 redo: { [weak self] in self?.redo() },
@@ -335,7 +335,8 @@ public final class AppState {
 
     // MARK: - Transport & Zoom
 
-    public func seek(to time: CMTime) {
+    public func scrub(to time: CMTime) {
+        playbackController.pause()
         playbackController.seek(to: time, exact: true)
     }
 
@@ -409,6 +410,15 @@ public final class AppState {
 
     // MARK: - Editing Decisions
 
+    public func selectRange(from start: CMTime, to end: CMTime) {
+        ensureSessionReadyFromPlaybackIfNeeded()
+        guard var currentSession = session, start.isValidNumeric, end.isValidNumeric, start != end else { return }
+        currentSession.setMarkA(min(start, end))
+        currentSession.setMarkB(max(start, end))
+        session = currentSession
+        persistCurrentSession()
+    }
+
     public func setMarkA() {
         ensureSessionReadyFromPlaybackIfNeeded()
         guard var currentSession = session else { return }
@@ -446,11 +456,32 @@ public final class AppState {
         }
         let previous = currentSession
         let durText = TimeFormatting.formatTimecode(selection.duration)
-        guard currentSession.removeSelection() else { return }
+        guard currentSession.removeSelection() else {
+            showToast("That range is already removed", isError: true)
+            return
+        }
         history.record(previousSession: previous, actionDescription: "Remove \(durText)")
+        playbackController.pause()
         session = currentSession
         persistCurrentSession()
         showToast("Removed \(durText)")
+    }
+
+    public func keepSelection() {
+        guard var currentSession = session, currentSession.selection != nil else {
+            showToast("Select a range with A/B or Shift-drag", isError: true)
+            return
+        }
+        let previous = currentSession
+        let isAdding = previous.hasEdits && !previous.segments.isEmpty
+        let changed = currentSession.keepSelection()
+        if changed {
+            history.record(previousSession: previous, actionDescription: isAdding ? "Add segment" : "Keep segment")
+            playbackController.pause()
+        }
+        session = currentSession
+        persistCurrentSession()
+        showToast(changed ? (isAdding ? "Added segment" : "Kept segment") : "That range is already kept")
     }
 
     public func keepOnlySelection() {
@@ -462,7 +493,12 @@ public final class AppState {
         let previous = currentSession
         let durText = TimeFormatting.formatTimecode(selection.duration)
         guard currentSession.keepOnlySelection() else { return }
+        guard !currentSession.segments.isEmpty else {
+            showToast("Use Keep / Add Segment for this range", isError: true)
+            return
+        }
         history.record(previousSession: previous, actionDescription: "Keep only \(durText)")
+        playbackController.pause()
         session = currentSession
         persistCurrentSession()
         showToast("Kept \(durText)")

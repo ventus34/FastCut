@@ -143,13 +143,7 @@ public struct ExportVerifier: Sendable {
                         ))
                     }
                     if plan.mode == .streamCopy {
-                        if srcVideo.hdrFormat != .sdr && outVideo.hdrFormat == .sdr {
-                            issues.append(ExportVerificationIssue(
-                                field: "HDR format",
-                                expected: srcVideo.hdrFormat.rawValue,
-                                actual: outVideo.hdrFormat.rawValue
-                            ))
-                        }
+                        issues += hdrIssues(source: srcVideo, output: outVideo, container: plan.containerExtension)
                     }
                     if ["mp4", "mov", "m4v"].contains(plan.containerExtension.lowercased()),
                        (srcVideo.rotationDegrees - outVideo.rotationDegrees) % 360 != 0 {
@@ -287,6 +281,7 @@ public struct ExportVerifier: Sendable {
                 if let refDepth = refVideo.bitDepth, let outDepth = outVideo.bitDepth, refDepth != outDepth {
                     issues.append(ExportVerificationIssue(field: "Bit depth", expected: "\(refDepth)-bit", actual: "\(outDepth)-bit"))
                 }
+                issues += hdrIssues(source: refVideo, output: outVideo, container: plan.containerExtension)
             } else {
                 issues.append(ExportVerificationIssue(field: "Video stream", expected: refVideo.codecName, actual: "missing"))
             }
@@ -331,6 +326,47 @@ public struct ExportVerifier: Sendable {
             verifiedMediaInfo: output,
             issues: issues
         )
+    }
+
+    private static func hdrIssues(source: VideoStreamInfo, output: VideoStreamInfo, container: String) -> [ExportVerificationIssue] {
+        guard source.hdrFormat != .sdr else { return [] }
+        guard source.hdrFormat == output.hdrFormat else {
+            return [ExportVerificationIssue(
+                field: "HDR format",
+                expected: source.hdrFormat.badgeText ?? source.hdrFormat.rawValue,
+                actual: output.hdrFormat.badgeText ?? output.hdrFormat.rawValue
+            )]
+        }
+
+        var metadata = [
+            ("Color transfer", source.colorTransfer, output.colorTransfer),
+            ("Color primaries", source.colorPrimaries, output.colorPrimaries),
+            ("Color matrix", source.colorSpace, output.colorSpace),
+            ("Color range", source.colorRange, output.colorRange)
+        ]
+        let isAppleContainer = ["mov", "mp4", "m4v"].contains(container.lowercased())
+        if isAppleContainer && source.hdrFormat == .dolbyVision && source.codecTag == "hvc1" {
+            metadata.append(("HEVC sample entry", source.codecTag, output.codecTag))
+        }
+        var issues = metadata.compactMap { field, expected, actual -> ExportVerificationIssue? in
+            guard let expected, expected != "unknown", expected != actual else { return nil }
+            return ExportVerificationIssue(field: field, expected: expected, actual: actual ?? "missing")
+        }
+        if let config = source.dolbyVisionConfiguration, config != output.dolbyVisionConfiguration {
+            issues.append(ExportVerificationIssue(
+                field: "Dolby Vision configuration",
+                expected: "Same as the source",
+                actual: output.dolbyVisionConfiguration == nil ? "Missing" : "Changed"
+            ))
+        }
+        if isAppleContainer, let ambient = source.ambientViewingEnvironment, ambient != output.ambientViewingEnvironment {
+            issues.append(ExportVerificationIssue(
+                field: "HDR ambient viewing environment",
+                expected: "Same as the source",
+                actual: output.ambientViewingEnvironment == nil ? "Missing" : "Changed"
+            ))
+        }
+        return issues
     }
 
     private static func codecsEquivalent(_ a: String, _ b: String) -> Bool {
