@@ -4,10 +4,16 @@ import UniformTypeIdentifiers
 
 struct MainWindowView: View {
     let appState: AppState
+    let appManager: AppManager
 
     private let canvasBackground = Color(red: 26.0 / 255.0, green: 26.0 / 255.0, blue: 26.0 / 255.0)
     private let deckBackground = Color(red: 22.0 / 255.0, green: 22.0 / 255.0, blue: 22.0 / 255.0)
     private let exportGreen = Color(red: 56.0 / 255.0, green: 105.0 / 255.0, blue: 83.0 / 255.0)
+
+    init(appState: AppState, appManager: AppManager? = nil) {
+        self.appState = appState
+        self.appManager = appManager ?? AppManager.shared
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -41,6 +47,9 @@ struct MainWindowView: View {
             StatusBarView(appState: appState)
         }
         .background(canvasBackground)
+        .background(WindowAccessor { window in
+            appState.attachWindow(window)
+        })
         .onDrop(
             of: [.fileURL],
             isTargeted: Binding(
@@ -50,6 +59,7 @@ struct MainWindowView: View {
             perform: handleDrop(providers:)
         )
         .onAppear {
+            appManager.register(appState)
             appState.startKeyboardMonitoring()
         }
         .onDisappear {
@@ -73,6 +83,22 @@ struct MainWindowView: View {
         }
         .sheet(
             isPresented: Binding(
+                get: { appState.isShowingDetectionSheet },
+                set: { appState.isShowingDetectionSheet = $0 }
+            )
+        ) {
+            DetectionSheetView(appState: appState)
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { appState.isShowingSplitSheet },
+                set: { appState.isShowingSplitSheet = $0 }
+            )
+        ) {
+            SplitSheetView(appState: appState)
+        }
+        .sheet(
+            isPresented: Binding(
                 get: { appState.isShowingShortcutsSheet },
                 set: { appState.isShowingShortcutsSheet = $0 }
             )
@@ -91,9 +117,11 @@ struct MainWindowView: View {
                     player: appState.playbackController.player,
                     playbackStatus: appState.playbackController.status,
                     isPreviewOnly: appState.playbackController.isPreviewOnly,
+                    isRemuxingPreview: appState.isRemuxingPreview,
                     previewFrameImage: appState.timeline.previewFrameImage,
                     isLoadingPreviewFrame: appState.timeline.isLoadingPreviewFrame,
-                    containerName: appState.mediaInfo?.containerExtension ?? ""
+                    containerName: appState.mediaInfo?.containerExtension ?? "",
+                    rotationDeltaDegrees: appState.session?.rotationDeltaDegrees ?? 0
                 )
 
                 Rectangle()
@@ -116,11 +144,11 @@ struct MainWindowView: View {
                 .font(.system(size: 38, weight: .light))
                 .foregroundStyle(.white.opacity(0.35))
 
-            Text("Drop a video here or press ⌘O to open")
+            Text("Drop video(s) here or press ⌘O to open")
                 .font(.system(size: 15, weight: .medium))
                 .foregroundStyle(.white.opacity(0.75))
 
-            Text("Lossless Stream Copy trimming for MP4, MOV, M4V, MKV, and WebM")
+            Text("Drop 2+ matching clips to merge · Lossless Stream Copy for MP4, MOV, M4V, MKV, WebM, TS")
                 .font(.system(size: 12))
                 .foregroundStyle(.white.opacity(0.45))
 
@@ -137,6 +165,59 @@ struct MainWindowView: View {
             .padding(.top, 4)
 
             resumeBanner
+            recentSessionsList
+        }
+    }
+
+    @ViewBuilder
+    private var recentSessionsList: some View {
+        let recent = Array(appManager.recentSessions.prefix(5))
+        if !recent.isEmpty {
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Recent Sessions")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.5))
+
+                ForEach(recent) { saved in
+                    HStack(spacing: 8) {
+                        Button {
+                            appState.resumeSavedSession(saved)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "clock.arrow.circlepath")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.white.opacity(0.55))
+                                Text(saved.sourceURL.lastPathComponent)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Text("· \(saved.segments.count) seg")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.white.opacity(0.5))
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .help(saved.sourcePath)
+
+                        Spacer()
+
+                        Button {
+                            appManager.removeRecentSession(path: saved.sourcePath)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9))
+                                .foregroundStyle(.white.opacity(0.45))
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Remove from recent sessions")
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 5))
+                }
+            }
+            .frame(width: 340)
+            .padding(.top, 8)
         }
     }
 
@@ -144,26 +225,28 @@ struct MainWindowView: View {
     private var resumeBanner: some View {
         switch appState.resumeAvailability {
         case .available(let saved):
-            HStack(spacing: 8) {
-                Button {
-                    appState.resumeLastSession()
-                } label: {
-                    Text("Resume “\(saved.sourceURL.lastPathComponent)” (\(saved.segments.count) seg)")
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                .help(saved.sourcePath)
+            if appManager.recentSessions.isEmpty {
+                HStack(spacing: 8) {
+                    Button {
+                        appState.resumeLastSession()
+                    } label: {
+                        Text("Resume “\(saved.sourceURL.lastPathComponent)” (\(saved.segments.count) seg)")
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .help(saved.sourcePath)
 
-                Button {
-                    appState.dismissResumePrompt()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10))
+                    Button {
+                        appState.dismissResumePrompt()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10))
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Dismiss saved session")
                 }
-                .buttonStyle(.borderless)
-                .help("Dismiss saved session")
+                .padding(.top, 4)
             }
-            .padding(.top, 4)
 
         case .sourceModified(let saved):
             HStack(spacing: 8) {
@@ -200,7 +283,24 @@ struct MainWindowView: View {
 
     private var actionBar: some View {
         let addsToExistingSegments = appState.session.map { $0.hasEdits && !$0.segments.isEmpty } == true
-        return HStack(spacing: 8) {
+        return HStack(spacing: 7) {
+            deckButton(title: "[ Start", help: "Trim Start to Playhead ([)") {
+                appState.trimStartToPlayhead()
+            }
+
+            deckButton(title: "End ]", help: "Trim End to Playhead (])") {
+                appState.trimEndToPlayhead()
+            }
+
+            deckIconButton(systemName: "scissors", help: "Split Segment at Playhead (C)") {
+                appState.splitAtPlayhead()
+            }
+
+            Rectangle()
+                .fill(Color.white.opacity(0.1))
+                .frame(width: 1, height: 18)
+                .padding(.horizontal, 1)
+
             deckButton(title: "A · Start", help: "Mark Selection Start at Playhead (A)") {
                 appState.setMarkA()
             }
@@ -234,7 +334,7 @@ struct MainWindowView: View {
             Rectangle()
                 .fill(Color.white.opacity(0.1))
                 .frame(width: 1, height: 18)
-                .padding(.horizontal, 2)
+                .padding(.horizontal, 1)
 
             deckIconButton(
                 systemName: "arrow.uturn.backward",
@@ -253,6 +353,8 @@ struct MainWindowView: View {
             }
 
             Spacer()
+
+            toolsMenu
 
             HStack(spacing: 4) {
                 deckIconButton(
@@ -299,11 +401,67 @@ struct MainWindowView: View {
             }
             .buttonStyle(.plain)
             .disabled(appState.session == nil)
-            .help("Review Export Plan & Export (⌘S)")
+            .help("Review Export Plan & Export (⌘S) · Quick Export (⇧⌘S)")
         }
         .padding(.horizontal, 16)
         .padding(.top, 8)
         .padding(.bottom, 12)
+    }
+
+    private var toolsMenu: some View {
+        Menu {
+            Button("Auto-Detect Silence / Black / Scenes…") {
+                appState.isShowingDetectionSheet = true
+            }
+            Button("Split by Chapters / Duration / Size…") {
+                appState.isShowingSplitSheet = true
+            }
+            Divider()
+            Button("Rotate 90° Clockwise (R)") {
+                appState.rotateClockwise()
+            }
+            Button("Rotate 90° Counter-Clockwise (⇧R)") {
+                appState.rotateCounterClockwise()
+            }
+            Button("Invert Kept / Removed (I)") {
+                appState.invertSelection()
+            }
+            Divider()
+            Menu("Save Frame Snapshot") {
+                ForEach(SnapshotFormat.allCases) { fmt in
+                    Button(fmt.displayName) {
+                        appState.exportSnapshot(format: fmt)
+                    }
+                }
+            }
+            Button("Copy YouTube Chapters") {
+                appState.copyYouTubeChapters()
+            }
+            Divider()
+            Menu("Export Cut List") {
+                Button("JSON…") { appState.exportCutList(format: .json) }
+                Button("CSV…") { appState.exportCutList(format: .csv) }
+                Button("EDL (CMX 3600)…") { appState.exportCutList(format: .edl) }
+            }
+            Button("Import Cut List (JSON / CSV)…") {
+                appState.importCutList()
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "wrench.and.screwdriver")
+                    .font(.system(size: 10, weight: .medium))
+                Text("Tools")
+                    .font(.system(size: 11, weight: .medium))
+            }
+            .foregroundStyle(.white.opacity(0.85))
+            .padding(.horizontal, 9)
+            .frame(height: 28)
+            .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("Detection, Split, Rotate, Snapshot & Cut List Tools")
     }
 
     private func deckButton(
@@ -316,7 +474,7 @@ struct MainWindowView: View {
             Text(title)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.white.opacity(disabled ? 0.32 : 0.88))
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 9)
                 .frame(height: 28)
                 .background(
                     Color.white.opacity(disabled ? 0.03 : 0.06),
@@ -375,29 +533,58 @@ struct MainWindowView: View {
     }
 
     private func handleDrop(providers: [NSItemProvider]) -> Bool {
-        guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
-            return false
+        let fileProviders = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
+        guard !fileProviders.isEmpty else { return false }
+
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var urls: [URL] = []
+
+        for provider in fileProviders {
+            group.enter()
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                defer { group.leave() }
+                let resolvedURL: URL?
+                if let data = item as? Data {
+                    resolvedURL = URL(dataRepresentation: data, relativeTo: nil)
+                } else if let url = item as? URL {
+                    resolvedURL = url
+                } else if let nsurl = item as? NSURL {
+                    resolvedURL = nsurl as URL
+                } else if let str = item as? String {
+                    resolvedURL = URL(string: str)
+                } else {
+                    resolvedURL = nil
+                }
+                if let resolvedURL {
+                    lock.lock()
+                    urls.append(resolvedURL)
+                    lock.unlock()
+                }
+            }
         }
 
-        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-            let resolvedURL: URL?
-            if let data = item as? Data {
-                resolvedURL = URL(dataRepresentation: data, relativeTo: nil)
-            } else if let url = item as? URL {
-                resolvedURL = url
-            } else if let nsurl = item as? NSURL {
-                resolvedURL = nsurl as URL
-            } else if let str = item as? String {
-                resolvedURL = URL(string: str)
-            } else {
-                resolvedURL = nil
-            }
-
-            guard let url = resolvedURL else { return }
-            Task { @MainActor in
-                appState.handleDroppedURL(url)
-            }
+        group.notify(queue: .main) {
+            appState.handleDroppedURLs(urls)
         }
         return true
+    }
+}
+
+private struct WindowAccessor: NSViewRepresentable {
+    let onWindow: @MainActor (NSWindow?) -> Void
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async { [weak view] in
+            onWindow(view?.window)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async { [weak nsView] in
+            onWindow(nsView?.window)
+        }
     }
 }

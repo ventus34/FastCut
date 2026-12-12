@@ -15,7 +15,7 @@ struct ExportSheetView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             header
 
             Divider()
@@ -40,6 +40,8 @@ struct ExportSheetView: View {
                 }
 
                 streamsSelectionSection(plan)
+
+                advancedOptionsSection
 
                 if !plan.warnings.isEmpty {
                     warningsSection(plan.warnings)
@@ -73,8 +75,14 @@ struct ExportSheetView: View {
             footer
         }
         .padding(20)
-        .frame(width: 540)
+        .frame(width: 560)
         .preferredColorScheme(.dark)
+        .onAppear {
+            if let s = appState.session,
+               s.rotationDeltaDegrees != 0 || s.stripMetadata || s.externalAudioURL != nil || s.externalSubtitleURL != nil {
+                appState.export.showAdvancedOptions = true
+            }
+        }
     }
 
     private var header: some View {
@@ -248,13 +256,21 @@ struct ExportSheetView: View {
 
     private func segmentsSection(_ plan: ExportPlan) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Kept Segments (\(plan.plannedSegments.count))")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.secondary)
+            HStack {
+                Text("Kept Segments (\(plan.plannedSegments.count))")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                if plan.usesCustomOrder {
+                    Text("· Reordered")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.cyan)
+                }
+            }
 
             ScrollView {
                 VStack(spacing: 4) {
                     ForEach(plan.plannedSegments) { seg in
+                        let label = seg.index < plan.segmentLabels.count ? plan.segmentLabels[seg.index] : nil
                         HStack(spacing: 8) {
                             Text("#\(seg.index + 1)")
                                 .font(.system(size: 10, weight: .semibold).monospacedDigit())
@@ -262,8 +278,16 @@ struct ExportSheetView: View {
                                 .frame(width: 24, alignment: .leading)
 
                             VStack(alignment: .leading, spacing: 1) {
-                                Text("\(TimeFormatting.formatTimecode(seg.actualRange.start)) → \(TimeFormatting.formatTimecode(seg.actualRange.end))")
-                                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                                HStack(spacing: 6) {
+                                    Text("\(TimeFormatting.formatTimecode(seg.actualRange.start)) → \(TimeFormatting.formatTimecode(seg.actualRange.end))")
+                                        .font(.system(size: 11, weight: .medium).monospacedDigit())
+                                    if let label, !label.isEmpty {
+                                        Text(label)
+                                            .font(.system(size: 10, weight: .medium))
+                                            .foregroundStyle(.cyan)
+                                            .lineLimit(1)
+                                    }
+                                }
                                 if !seg.isExact {
                                     Text("Requested: \(TimeFormatting.formatTimecode(seg.requestedRange.start)) → \(TimeFormatting.formatTimecode(seg.requestedRange.end))")
                                         .font(.system(size: 10).monospacedDigit())
@@ -289,7 +313,7 @@ struct ExportSheetView: View {
                     }
                 }
             }
-            .frame(maxHeight: 110)
+            .frame(maxHeight: 100)
         }
     }
 
@@ -316,7 +340,8 @@ struct ExportSheetView: View {
                     }
 
                     ForEach(info.audioStreams, id: \.index) { audio in
-                        let isSelected = appState.session?.isAudioStreamSelected(audio.index) ?? true
+                        let isReplaced = appState.session?.externalAudioURL != nil && appState.session?.replaceSourceAudioWithExternal == true
+                        let isSelected = !isReplaced && (appState.session?.isAudioStreamSelected(audio.index) ?? true)
                         Toggle(
                             isOn: Binding(
                                 get: { isSelected },
@@ -327,13 +352,13 @@ struct ExportSheetView: View {
                                 Text("#\(audio.index) Audio (\(audio.detailDescription))")
                                     .font(.system(size: 11, weight: .medium))
                                 Spacer()
-                                Text(isSelected ? "Copy" : "Skip")
+                                Text(isReplaced ? "Replaced" : (isSelected ? "Copy" : "Skip"))
                                     .font(.system(size: 10))
                                     .foregroundStyle(.secondary)
                             }
                         }
                         .toggleStyle(.checkbox)
-                        .disabled(appState.export.isExporting)
+                        .disabled(appState.export.isExporting || isReplaced)
                     }
 
                     let hasCompatibleSubs = info.auxiliaryStreams.contains { aux in
@@ -361,6 +386,138 @@ struct ExportSheetView: View {
             .padding(8)
             .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
         }
+    }
+
+    private var advancedOptionsSection: some View {
+        DisclosureGroup(
+            "Transforms, External Tracks & Naming",
+            isExpanded: Binding(
+                get: { appState.export.showAdvancedOptions },
+                set: { appState.export.showAdvancedOptions = $0 }
+            )
+        ) {
+            VStack(alignment: .leading, spacing: 8) {
+                if appState.export.operation != .extractAudio {
+                    HStack {
+                        Text("Lossless Rotation")
+                            .font(.system(size: 11))
+                        Spacer()
+                        Picker(
+                            "Rotation",
+                            selection: Binding(
+                                get: { appState.session?.rotationDeltaDegrees ?? 0 },
+                                set: { appState.setRotationDelta($0) }
+                            )
+                        ) {
+                            Text("None (0°)").tag(0)
+                            Text("90° CW").tag(-90)
+                            Text("180°").tag(180)
+                            Text("90° CCW").tag(90)
+                        }
+                        .labelsHidden()
+                        .frame(width: 130)
+                        .disabled(appState.export.isExporting)
+                    }
+                }
+
+                Toggle(
+                    "Strip container metadata (GPS, camera tags, creation dates)",
+                    isOn: Binding(
+                        get: { appState.session?.stripMetadata ?? false },
+                        set: { appState.setStripMetadata($0) }
+                    )
+                )
+                .toggleStyle(.checkbox)
+                .font(.system(size: 11))
+                .disabled(appState.export.isExporting)
+
+                if appState.export.operation != .extractAudio {
+                    HStack(spacing: 8) {
+                        Text("External Audio:")
+                            .font(.system(size: 11))
+                        if let extAudio = appState.session?.externalAudioURL {
+                            Text(extAudio.lastPathComponent)
+                                .font(.system(size: 11, weight: .medium))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer()
+                            Toggle(
+                                "Replace source",
+                                isOn: Binding(
+                                    get: { appState.session?.replaceSourceAudioWithExternal ?? false },
+                                    set: { appState.setReplaceSourceAudioWithExternal($0) }
+                                )
+                            )
+                            .toggleStyle(.checkbox)
+                            .font(.system(size: 10))
+                            Button("Clear") {
+                                appState.setExternalAudio(url: nil)
+                            }
+                            .controlSize(.small)
+                        } else {
+                            Spacer()
+                            Button("Add Audio…") {
+                                appState.chooseExternalAudio()
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        Text("External Subtitles:")
+                            .font(.system(size: 11))
+                        if let extSub = appState.session?.externalSubtitleURL {
+                            Text(extSub.lastPathComponent)
+                                .font(.system(size: 11, weight: .medium))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer()
+                            Button("Clear") {
+                                appState.setExternalSubtitle(url: nil)
+                            }
+                            .controlSize(.small)
+                        } else {
+                            Spacer()
+                            Button("Add .srt / .vtt / .ass…") {
+                                appState.chooseExternalSubtitle()
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                }
+
+                if appState.export.operation == .separateSegments {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Filename template:")
+                                .font(.system(size: 11))
+                            TextField(
+                                "{name}_part{index}_{label}",
+                                text: Binding(
+                                    get: { appState.export.segmentFilenameTemplateOverride ?? "{name}_part{index}" },
+                                    set: {
+                                        appState.export.segmentFilenameTemplateOverride = $0
+                                        appState.refreshActiveExportPlan()
+                                    }
+                                )
+                            )
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11))
+                        }
+                        if let firstName = plan?.outputFileURLs.first?.lastPathComponent {
+                            Text("Preview: \(firstName)")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            .padding(.top, 6)
+        }
+        .font(.system(size: 11, weight: .medium))
+        .padding(8)
+        .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
+        .disabled(appState.export.isExporting)
     }
 
     private func warningsSection(_ warnings: [ExportWarning]) -> some View {
@@ -444,8 +601,15 @@ struct ExportSheetView: View {
 
             Spacer()
 
+            if !appState.export.isExporting {
+                Button("Queue in Background") {
+                    appState.chooseDestinationAndExport(runInBackground: true)
+                }
+                .disabled(plan?.canExport != true)
+            }
+
             Button(appState.export.operation == .separateSegments ? "Choose Folder & Export…" : "Export…") {
-                appState.chooseDestinationAndExport()
+                appState.chooseDestinationAndExport(runInBackground: false)
             }
             .keyboardShortcut(.defaultAction)
             .disabled(appState.export.isExporting || plan?.canExport != true)

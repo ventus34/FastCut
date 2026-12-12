@@ -150,7 +150,9 @@ struct ExportPlannerTests {
             ffmpegAvailable: true,
             outputContainer: nil
         )
-        // Note: when outputContainer is nil and URL ext is .avi (not in OutputContainer), falls back to defaultOutputContainer unless explicitly unrecognized.
+        #expect(!aviPlan.canExport)
+        #expect(aviPlan.blockingIssues.contains(.unsupportedContainer("avi")))
+
         // Verify incompatible codec -> MP4 (VP9 -> MP4)
         let vp9ToMP4 = ExportPlanner.makePlan(
             session: session,
@@ -340,6 +342,117 @@ struct ExportPlannerTests {
             containerExtension: "mkv"
         )
         #expect(!mkvArgs.contains("+faststart"))
+    }
+
+    @Test
+    func preservesTouchingSplitsInSeparateSegmentsAndCustomOrderAndLabels() {
+        var session = EditSession(sourceURL: sourceURL, duration: t(10))
+        let didSplit = session.split(at: t(4))
+        #expect(didSplit)
+        let seg0 = session.segments[0].id
+        let seg1 = session.segments[1].id
+        let l0 = session.setSegmentLabel("Intro", for: seg0)
+        let l1 = session.setSegmentLabel("Outro", for: seg1)
+        #expect(l0)
+        #expect(l1)
+
+        let folderURL = URL(fileURLWithPath: "/tmp/split_out", isDirectory: true)
+        let splitPlan = ExportPlanner.makePlan(
+            session: session,
+            mediaInfo: makeMediaInfo(),
+            keyframeIndex: makeKeyframes(at: [0, 2, 4, 6, 8]),
+            outputURL: folderURL,
+            ffmpegAvailable: true,
+            operation: .separateSegments,
+            outputContainer: .mp4,
+            segmentFilenameTemplate: "{name}_{index}_{label}"
+        )
+        #expect(splitPlan.canExport)
+        #expect(splitPlan.plannedSegments.count == 2)
+        #expect(splitPlan.outputFileURLs.map(\.lastPathComponent) == [
+            "source clip_01_Intro.mp4",
+            "source clip_02_Outro.mp4"
+        ])
+
+        // Reorder segments and verify single-file keeps custom order
+        let moved = session.moveSegmentOrder(id: seg1, by: -1)
+        #expect(moved)
+        let reorderedPlan = ExportPlanner.makePlan(
+            session: session,
+            mediaInfo: makeMediaInfo(),
+            keyframeIndex: makeKeyframes(at: [0, 2, 4, 6, 8]),
+            outputURL: outputURL,
+            ffmpegAvailable: true,
+            operation: .singleFile,
+            outputContainer: .mp4
+        )
+        #expect(reorderedPlan.canExport)
+        #expect(reorderedPlan.usesCustomOrder)
+        #expect(reorderedPlan.plannedSegments.count == 2)
+        #expect(reorderedPlan.plannedSegments[0].actualRange.start == t(4))
+        #expect(reorderedPlan.plannedSegments[1].actualRange.start == t(0))
+    }
+
+    @Test
+    func plansRotationStripMetadataAndExternalTracksValidation() {
+        var session = EditSession(sourceURL: sourceURL, duration: t(10))
+        session.rotateClockwise()
+        session.stripMetadata = true
+        session.externalSubtitleURL = URL(fileURLWithPath: "/tmp/bad.txt")
+
+        let badSubPlan = ExportPlanner.makePlan(
+            session: session,
+            mediaInfo: makeMediaInfo(),
+            keyframeIndex: makeKeyframes(at: [0]),
+            outputURL: outputURL,
+            ffmpegAvailable: true
+        )
+        #expect(!badSubPlan.canExport)
+        #expect(badSubPlan.blockingIssues.contains {
+            if case .externalTrackUnsupported = $0 { return true }
+            return false
+        })
+
+        session.externalSubtitleURL = URL(fileURLWithPath: "/tmp/captions.srt")
+        session.externalAudioURL = URL(fileURLWithPath: "/tmp/music.flac")
+        session.replaceSourceAudioWithExternal = true
+        let extAudioInfo = MediaInfo(
+            url: session.externalAudioURL!,
+            formatName: "flac",
+            duration: t(10),
+            videoStreams: [],
+            audioStreams: [AudioStreamInfo(index: 0, codecName: "flac", sampleRate: 48_000, channels: 2)]
+        )
+        // FLAC is incompatible with MP4
+        let badAudioPlan = ExportPlanner.makePlan(
+            session: session,
+            mediaInfo: makeMediaInfo(),
+            keyframeIndex: makeKeyframes(at: [0]),
+            outputURL: outputURL,
+            ffmpegAvailable: true,
+            outputContainer: .mp4,
+            externalAudioInfo: extAudioInfo
+        )
+        #expect(!badAudioPlan.canExport)
+        #expect(badAudioPlan.blockingIssues.contains(
+            .incompatibleStreamForContainer(streamType: "external audio", codec: "FLAC", container: "MP4")
+        ))
+
+        // MKV accepts FLAC + SRT + rotation warning + strip metadata warning
+        let mkvPlan = ExportPlanner.makePlan(
+            session: session,
+            mediaInfo: makeMediaInfo(),
+            keyframeIndex: makeKeyframes(at: [0]),
+            outputURL: URL(fileURLWithPath: "/tmp/out.mkv"),
+            ffmpegAvailable: true,
+            outputContainer: .mkv,
+            externalAudioInfo: extAudioInfo
+        )
+        #expect(mkvPlan.canExport)
+        #expect(mkvPlan.rotationDegreesOverride == -90)
+        #expect(mkvPlan.stripMetadata)
+        #expect(mkvPlan.warnings.contains { $0.code == "strip_metadata" })
+        #expect(mkvPlan.warnings.contains { $0.code == "external_subtitle_mux" })
     }
 
     @Test

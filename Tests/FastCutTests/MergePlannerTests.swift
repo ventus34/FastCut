@@ -16,6 +16,8 @@ struct MergePlannerTests {
         durationSec: Double = 10,
         videoTimescale: Int64 = 90_000,
         audioTimescale: Int64 = 48_000,
+        rotationDegrees: Int = 0,
+        auxStreams: [AuxiliaryStreamInfo] = [],
         colorPrimaries: String? = nil,
         hdrFormat: HDRFormat = .sdr,
         dolbyVision: DolbyVisionConfiguration? = nil
@@ -33,7 +35,8 @@ struct MergePlannerTests {
             timeBase: Rational(numerator: 1, denominator: videoTimescale),
             colorPrimaries: colorPrimaries,
             hdrFormat: hdrFormat,
-            dolbyVisionConfiguration: dolbyVision
+            dolbyVisionConfiguration: dolbyVision,
+            rotationDegrees: rotationDegrees
         )
         let audios: [AudioStreamInfo]
         if let audioRate, let channels {
@@ -48,7 +51,8 @@ struct MergePlannerTests {
             fileSize: 5_000_000,
             duration: CMTime(seconds: durationSec, preferredTimescale: 1000),
             videoStreams: [video],
-            audioStreams: audios
+            audioStreams: audios,
+            auxiliaryStreams: auxStreams
         )
         return MergeClip(url: url, mediaInfo: info)
     }
@@ -146,5 +150,38 @@ struct MergePlannerTests {
     func concatEscaperHandlesSingleQuotesAndUnicode() {
         let escaped = FFmpegConcatEscaper.escapePath("/tmp/Nagrania z '26/środek 'clip'.mp4")
         #expect(escaped == "/tmp/Nagrania z '\\''26/środek '\\''clip'\\''.mp4")
+    }
+
+    @Test
+    func rejectsRotationMismatchAndIncompatibleContainerAndWarnsOnAux() {
+        let portrait = makeClip(name: "p.mp4", rotationDegrees: 90)
+        let landscape = makeClip(name: "l.mp4", rotationDegrees: 0)
+        let rotPlan = MergePlanner.makePlan(
+            clips: [portrait, landscape],
+            outputURL: URL(fileURLWithPath: "/tmp/rot.mp4"),
+            ffmpegAvailable: true
+        )
+        #expect(!rotPlan.canMerge)
+        #expect(rotPlan.blockingIssues.contains { $0.message.contains("Rotation") })
+
+        let vp9A = makeClip(name: "v1.mkv", codec: "vp9")
+        let vp9B = makeClip(name: "v2.mkv", codec: "vp9")
+        let badContainerPlan = MergePlanner.makePlan(
+            clips: [vp9A, vp9B],
+            outputURL: URL(fileURLWithPath: "/tmp/out.mp4"),
+            ffmpegAvailable: true
+        )
+        #expect(!badContainerPlan.canMerge)
+        #expect(badContainerPlan.blockingIssues.contains { $0.message.contains("incompatible") })
+
+        let withSubA = makeClip(name: "s1.mp4", auxStreams: [AuxiliaryStreamInfo(index: 2, codecType: "subtitle", codecName: "mov_text")])
+        let withSubB = makeClip(name: "s2.mp4")
+        let warnPlan = MergePlanner.makePlan(
+            clips: [withSubA, withSubB],
+            outputURL: URL(fileURLWithPath: "/tmp/warn.mp4"),
+            ffmpegAvailable: true
+        )
+        #expect(warnPlan.canMerge)
+        #expect(warnPlan.warnings.contains { $0.message.contains("omitted") })
     }
 }

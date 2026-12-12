@@ -106,4 +106,57 @@ final class SessionPersistenceTests {
             Issue.record("Expected .sourceMissing, got \(missingState)")
         }
     }
+
+    @Test
+    func preservesLabelsOrderRotationAndRecentHistoryCap() throws {
+        var urls: [URL] = []
+        for idx in 1...12 {
+            let file = tempDir.appendingPathComponent("vid_\(idx).mp4")
+            try Data("bytes-\(idx)".utf8).write(to: file)
+            urls.append(file)
+            var session = EditSession(sourceURL: file, duration: CMTime(seconds: 10, preferredTimescale: 1000))
+            _ = session.split(at: CMTime(seconds: 5, preferredTimescale: 1000))
+            _ = session.setSegmentLabel("First", for: session.segments[0].id)
+            _ = session.setSegmentLabel("Second", for: session.segments[1].id)
+            _ = session.moveSegmentOrder(id: session.segments[1].id, by: -1)
+            session.rotateClockwise()
+            session.stripMetadata = true
+            store.save(session: session, playheadTime: CMTime(seconds: 3, preferredTimescale: 1000))
+        }
+
+        let recent = store.loadRecentSessions()
+        #expect(recent.count == 10)
+        #expect(recent.first?.sourceURL.lastPathComponent == "vid_12.mp4")
+
+        let restored = recent[0].toEditSession()
+        #expect(restored.orderedSegments.map(\.label) == ["Second", "First"])
+        #expect(restored.rotationDeltaDegrees == -90)
+        #expect(restored.stripMetadata == true)
+
+        store.removeRecentSession(path: urls[11].standardizedFileURL.path)
+        #expect(store.loadRecentSessions().count == 9)
+    }
+
+    @Test
+    func decodesLegacyV1SessionWithoutNewFields() throws {
+        let legacyJSON = """
+        {
+          "sourcePath": "/tmp/legacy.mp4",
+          "fileSize": 100,
+          "modificationTimeInterval": 1000.0,
+          "sourceStart": { "value": 0, "timescale": 600 },
+          "sourceDuration": { "value": 6000, "timescale": 600 },
+          "segments": [{ "start": { "value": 0, "timescale": 600 }, "duration": { "value": 3000, "timescale": 600 } }],
+          "playheadTime": { "value": 600, "timescale": 600 },
+          "includeCompatibleSubtitles": true,
+          "savedAt": 0
+        }
+        """.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(SavedSession.self, from: legacyJSON)
+        let session = decoded.toEditSession()
+        #expect(session.segments.count == 1)
+        #expect(session.segments[0].label == nil)
+        #expect(session.rotationDeltaDegrees == 0)
+        #expect(session.stripMetadata == false)
+    }
 }

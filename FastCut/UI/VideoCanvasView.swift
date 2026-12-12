@@ -6,9 +6,11 @@ struct VideoCanvasView: View {
     let player: AVPlayer
     let playbackStatus: PlaybackStatus
     let isPreviewOnly: Bool
+    let isRemuxingPreview: Bool
     let previewFrameImage: NSImage?
     let isLoadingPreviewFrame: Bool
     let containerName: String
+    let rotationDeltaDegrees: Int
 
     var body: some View {
         ZStack {
@@ -17,6 +19,7 @@ struct VideoCanvasView: View {
                     Image(nsImage: previewFrameImage)
                         .resizable()
                         .aspectRatio(contentMode: .fit)
+                        .rotationEffect(.degrees(Double(-rotationDeltaDegrees)))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     VStack(spacing: 8) {
@@ -34,9 +37,11 @@ struct VideoCanvasView: View {
                         HStack(spacing: 6) {
                             Image(systemName: "eye")
                                 .font(.system(size: 10))
-                            Text("\(containerName.uppercased()) Frame Preview · Stream Copy Ready")
+                            Text(isRemuxingPreview
+                                 ? "Preparing Native \(containerName.uppercased()) Preview…"
+                                 : "\(containerName.uppercased()) Frame Preview · Stream Copy Ready")
                                 .font(.system(size: 11, weight: .medium))
-                            if isLoadingPreviewFrame {
+                            if isLoadingPreviewFrame || isRemuxingPreview {
                                 ProgressView()
                                     .controlSize(.mini)
                             }
@@ -54,7 +59,7 @@ struct VideoCanvasView: View {
                 }
                 .allowsHitTesting(false)
             } else {
-                PlayerLayerRepresentable(player: player)
+                PlayerLayerRepresentable(player: player, rotationDeltaDegrees: rotationDeltaDegrees)
 
                 switch playbackStatus {
                 case .loading:
@@ -89,10 +94,12 @@ struct VideoCanvasView: View {
 
 private struct PlayerLayerRepresentable: NSViewRepresentable {
     let player: AVPlayer
+    let rotationDeltaDegrees: Int
 
     func makeNSView(context: Context) -> PlayerHostView {
         let view = PlayerHostView()
         view.playerLayer.player = player
+        view.rotationDeltaDegrees = rotationDeltaDegrees
         return view
     }
 
@@ -100,11 +107,19 @@ private struct PlayerLayerRepresentable: NSViewRepresentable {
         if nsView.playerLayer.player !== player {
             nsView.playerLayer.player = player
         }
+        if nsView.rotationDeltaDegrees != rotationDeltaDegrees {
+            nsView.rotationDeltaDegrees = rotationDeltaDegrees
+        }
     }
 }
 
 private final class PlayerHostView: NSView {
     let playerLayer = AVPlayerLayer()
+    var rotationDeltaDegrees: Int = 0 {
+        didSet {
+            needsLayout = true
+        }
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -126,7 +141,13 @@ private final class PlayerHostView: NSView {
         super.layout()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        playerLayer.frame = bounds
+        let normalized = EditSession.normalizeRotation(rotationDeltaDegrees)
+        let swapped = abs(normalized) == 90
+        playerLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        playerLayer.bounds = swapped
+            ? CGRect(x: 0, y: 0, width: bounds.height, height: bounds.width)
+            : CGRect(x: 0, y: 0, width: bounds.width, height: bounds.height)
+        playerLayer.transform = CATransform3DMakeRotation(CGFloat(normalized) * .pi / 180.0, 0, 0, 1)
         CATransaction.commit()
     }
 }

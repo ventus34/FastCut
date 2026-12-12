@@ -1,7 +1,9 @@
+import AppKit
 import SwiftUI
 
 struct StatusBarView: View {
     let appState: AppState
+    @Environment(\.openSettings) private var openSettings
 
     private static let byteFormatter: ByteCountFormatter = {
         let formatter = ByteCountFormatter()
@@ -89,6 +91,10 @@ struct StatusBarView: View {
 
     private var rightInfo: some View {
         HStack(spacing: 8) {
+            if !appState.exportQueue.jobs.isEmpty {
+                queueBadge
+            }
+
             if let info = appState.mediaInfo {
                 Text(info.audioSummary)
                     .font(.system(size: 11))
@@ -112,34 +118,99 @@ struct StatusBarView: View {
         }
     }
 
-    private var streamCopyStatusBadge: some View {
-        let plan = appState.previewExportPlan
-        let color: Color
-        let text: String
-        let helpText: String
+    private var queueBadge: some View {
+        let jobs = appState.exportQueue.jobs
+        let activeCount = appState.exportQueue.activeCount
+        let runningProgress: Int? = {
+            if let running = appState.exportQueue.runningJob,
+               case .running(let prog) = running.status {
+                return Int((prog.fractionCompleted * 100).rounded())
+            }
+            return nil
+        }()
 
-        if !appState.ffmpegAvailable {
-            color = Color.red.opacity(0.9)
-            text = "FFmpeg Missing"
-            helpText = "Install FFmpeg (e.g. brew install ffmpeg) or set FASTCUT_FFMPEG_PATH."
-        } else if let plan, !plan.blockingIssues.isEmpty {
-            color = Color.orange.opacity(0.95)
-            text = "Stream Copy Blocked"
-            helpText = plan.blockingIssues.map(\.message).joined(separator: "\n")
-        } else if let plan, plan.hasBoundaryShifts {
-            color = Color(red: 114.0 / 255.0, green: 201.0 / 255.0, blue: 156.0 / 255.0)
-            text = "Stream Copy (Aligned)"
-            helpText = "Lossless Stream Copy ready. Cuts will align to verified keyframes."
+        let label: String
+        if activeCount > 0 {
+            if let pct = runningProgress {
+                label = "Queue \(activeCount) · \(pct)%"
+            } else {
+                label = "Queue \(activeCount)"
+            }
         } else {
-            color = Color(red: 114.0 / 255.0, green: 201.0 / 255.0, blue: 156.0 / 255.0)
-            text = "Stream Copy"
-            helpText = "Lossless Stream Copy ready (no re-encoding)."
+            label = "\(jobs.count) Job\(jobs.count == 1 ? "" : "s")"
         }
 
-        return Text(text)
-            .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(color)
-            .help(helpText)
+        return Button {
+            appState.isShowingQueuePopover.toggle()
+        } label: {
+            HStack(spacing: 4) {
+                if activeCount > 0 {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Image(systemName: "tray.full")
+                        .font(.system(size: 9))
+                }
+                Text(label)
+                    .font(.system(size: 10, weight: .medium).monospacedDigit())
+            }
+            .foregroundStyle(activeCount > 0 ? Color.cyan : .white.opacity(0.8))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+        }
+        .buttonStyle(.plain)
+        .help("View background export queue")
+        .popover(isPresented: Binding(
+            get: { appState.isShowingQueuePopover },
+            set: { appState.isShowingQueuePopover = $0 }
+        )) {
+            ExportQueuePopoverView(appState: appState)
+        }
+    }
+
+    @ViewBuilder
+    private var streamCopyStatusBadge: some View {
+        let plan = appState.previewExportPlan
+        if !appState.ffmpegAvailable {
+            Button {
+                openSettings()
+            } label: {
+                Text("FFmpeg Missing · Configure")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color.red.opacity(0.95))
+            }
+            .buttonStyle(.plain)
+            .help("Click to configure FFmpeg path in Settings (⌘,), or run: brew install ffmpeg")
+        } else {
+            let badge = streamCopyBadgeMetadata(plan: plan)
+            Text(badge.text)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(badge.color)
+                .help(badge.helpText)
+        }
+    }
+
+    private func streamCopyBadgeMetadata(plan: ExportPlan?) -> (color: Color, text: String, helpText: String) {
+        if let plan, !plan.blockingIssues.isEmpty {
+            return (
+                Color.orange.opacity(0.95),
+                "Stream Copy Blocked",
+                plan.blockingIssues.map(\.message).joined(separator: "\n")
+            )
+        }
+        if let plan, plan.hasBoundaryShifts {
+            return (
+                Color(red: 114.0 / 255.0, green: 201.0 / 255.0, blue: 156.0 / 255.0),
+                "Stream Copy (Aligned)",
+                "Lossless Stream Copy ready. Cuts will align to verified keyframes."
+            )
+        }
+        return (
+            Color(red: 114.0 / 255.0, green: 201.0 / 255.0, blue: 156.0 / 255.0),
+            "Stream Copy",
+            "Lossless Stream Copy ready (no re-encoding)."
+        )
     }
 
     private func buildTooltip(for info: MediaInfo) -> String {
@@ -157,6 +228,9 @@ struct StatusBarView: View {
                 lines.append("Rotation: \(v.rotationDegrees)°")
             }
             lines.append("Time Base: \(v.timeBase.numerator)/\(v.timeBase.denominator)")
+        }
+        if !info.chapters.isEmpty {
+            lines.append("Chapters: \(info.chapters.count)")
         }
         lines.append("Streams: \(info.videoStreams.count) video, \(info.audioStreams.count) audio, \(info.auxiliaryStreams.count) aux")
         return lines.joined(separator: "\n")

@@ -47,11 +47,15 @@ final class ExporterIntegrationTests {
         )
     }
 
-    private func videoFrameHashes(in url: URL) async throws -> [String] {
+    private func videoFrameHashes(in url: URL, noAutoRotate: Bool = false) async throws -> [String] {
+        var args = ["-nostdin", "-v", "error", "-xerror"]
+        if noAutoRotate {
+            args.append("-noautorotate")
+        }
+        args += ["-i", url.path, "-map", "0:v:0", "-fps_mode", "passthrough", "-f", "framemd5", "-"]
         let output = try await runner.run(
             executableURL: ffmpegURL,
-            arguments: ["-nostdin", "-v", "error", "-xerror", "-i", url.path, "-map", "0:v:0",
-                        "-fps_mode", "passthrough", "-f", "framemd5", "-"]
+            arguments: args
         )
         return String(decoding: output.stdout, as: UTF8.self).split(whereSeparator: \.isNewline).compactMap { line in
             guard !line.hasPrefix("#") else { return nil }
@@ -1008,5 +1012,267 @@ final class ExporterIntegrationTests {
         #expect(result.verifiedMediaInfo.primaryVideo?.codecName == "hevc")
         #expect(result.verifiedMediaInfo.audioStreams.count == 1)
         try await verifyDecodeClean(url: out)
+    }
+
+    // MARK: - Tier 1 & Tier 2 + Bug Fix Integration Tests
+
+    @Test
+    func smartCutPreservesHeterogeneousMultiAudioAndHEVCToMKV() async throws {
+        let source = tempDir.appendingPathComponent("hetero_multi_audio.mp4")
+        try await generateFixture(args: [
+            "-f", "lavfi", "-i", "testsrc=duration=6:size=320x240:rate=30",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=6:sample_rate=48000",
+            "-f", "lavfi", "-i", "sine=frequency=660:duration=6:sample_rate=44100",
+            "-map", "0:v:0", "-map", "1:a:0", "-map", "2:a:0",
+            "-c:v", "libx265", "-pix_fmt", "yuv420p", "-tag:v", "hvc1",
+            "-x265-params", "open-gop=0:keyint=60:min-keyint=60:scenecut=0:bframes=0",
+            "-c:a:0", "aac", "-ac:a:0", "2", "-ar:a:0", "48000", "-b:a:0", "160k",
+            "-c:a:1", "aac", "-ac:a:1", "1", "-ar:a:1", "44100", "-b:a:1", "96k",
+            source.path
+        ])
+
+        let info = try await probe.probe(url: source)
+        let index = try await KeyframeIndex.build(for: source, mediaInfo: info, runner: runner, ffprobeURL: ffprobeURL)
+        #expect(info.audioStreams.count == 2)
+        #expect(info.audioStreams[0].channels == 2)
+        #expect(info.audioStreams[1].channels == 1)
+        #expect(info.audioStreams[1].sampleRate == 44_100)
+
+        var session = EditSession(sourceURL: source, duration: info.duration)
+        session.removeRange(CMTimeRange(start: .zero, end: CMTime(seconds: 1.5, preferredTimescale: 1000)))
+        session.removeRange(CMTimeRange(start: CMTime(seconds: 4.5, preferredTimescale: 1000), end: info.duration))
+
+        let outMKV = tempDir.appendingPathComponent("smartcut_hevc_hetero.mkv")
+        let plan = ExportPlanner.makePlan(
+            session: session,
+            mediaInfo: info,
+            keyframeIndex: index,
+            outputURL: outMKV,
+            ffmpegAvailable: true,
+            operation: .singleFile,
+            mode: .smartCutExperimental,
+            outputContainer: .mkv
+        )
+        #expect(plan.canExport)
+
+        let result = try await smartCutExporter.export(
+            plan: plan,
+            mediaInfo: info,
+            keyframeIndex: index,
+            sourceRange: session.sourceRange
+        ) { _ in }
+
+        #expect(result.verifiedMediaInfo.audioStreams.count == 2)
+        #expect(result.verifiedMediaInfo.audioStreams[0].channels == 2)
+        #expect(result.verifiedMediaInfo.audioStreams[0].sampleRate == 48_000)
+        #expect(result.verifiedMediaInfo.audioStreams[1].channels == 1)
+        #expect(result.verifiedMediaInfo.audioStreams[1].sampleRate == 44_100)
+        try await verifyDecodeClean(url: outMKV)
+    }
+
+    @Test
+    func losslessRotationStripMetadataReorderedConcatAndCustomLabels() async throws {
+        let source = tempDir.appendingPathComponent("meta_src.mp4")
+        try await generateFixture(args: [
+            "-f", "lavfi", "-i", "testsrc2=duration=4:size=192x128:rate=25",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=4:sample_rate=48000",
+            "-metadata", "location=+37.3318-122.0312/",
+            "-metadata", "comment=secret-camera-tag",
+            "-c:v", "libx264", "-bf", "0", "-g", "25", "-sc_threshold", "0",
+            "-c:a", "aac",
+            source.path
+        ])
+
+        let info = try await probe.probe(url: source)
+        let index = try await KeyframeIndex.build(for: source, mediaInfo: info, runner: runner, ffprobeURL: ffprobeURL)
+        var session = EditSession(sourceURL: source, duration: info.duration)
+        let didSplit = session.split(at: CMTime(seconds: 2, preferredTimescale: 1000))
+        let l1 = session.setSegmentLabel("FirstPart", for: session.segments[0].id)
+        let l2 = session.setSegmentLabel("SecondPart", for: session.segments[1].id)
+        #expect(didSplit)
+        #expect(l1)
+        #expect(l2)
+
+        // 1. Separate segments with custom labels & template
+        let partsDir = tempDir.appendingPathComponent("labeled_parts", isDirectory: true)
+        try FileManager.default.createDirectory(at: partsDir, withIntermediateDirectories: true)
+        let partsPlan = ExportPlanner.makePlan(
+            session: session,
+            mediaInfo: info,
+            keyframeIndex: index,
+            outputURL: partsDir,
+            ffmpegAvailable: true,
+            operation: .separateSegments,
+            outputContainer: .mp4,
+            segmentFilenameTemplate: "{index}_{label}"
+        )
+        #expect(partsPlan.canExport)
+        let partsRes = try await exporter.export(plan: partsPlan, sourceRange: session.sourceRange, sourceMediaInfo: info) { _ in }
+        #expect(partsRes.outputURLs.map(\.lastPathComponent) == ["01_FirstPart.mp4", "02_SecondPart.mp4"])
+
+        // 2. Reordered single-file concat + rotation + strip metadata
+        let moved = session.moveSegmentOrder(id: session.segments[1].id, by: -1)
+        #expect(moved)
+        session.rotateCounterClockwise() // +90
+        session.stripMetadata = true
+
+        let reorderedOut = tempDir.appendingPathComponent("reordered_rot_stripped.mp4")
+        let reorderedPlan = ExportPlanner.makePlan(
+            session: session,
+            mediaInfo: info,
+            keyframeIndex: index,
+            outputURL: reorderedOut,
+            ffmpegAvailable: true
+        )
+        #expect(reorderedPlan.canExport)
+        let res = try await exporter.export(plan: reorderedPlan, sourceRange: session.sourceRange, sourceMediaInfo: info) { _ in }
+        #expect(res.verifiedMediaInfo.primaryVideo?.rotationDegrees == 90)
+        try await verifyDecodeClean(url: reorderedOut)
+
+        // Verify custom metadata tags were stripped
+        let fmtProbe = try await runner.run(
+            executableURL: ffprobeURL,
+            arguments: ["-v", "error", "-show_entries", "format_tags", "-of", "json", reorderedOut.path]
+        )
+        let jsonStr = String(decoding: fmtProbe.stdout, as: UTF8.self)
+        #expect(!jsonStr.contains("secret-camera-tag"))
+        #expect(!jsonStr.contains("37.3318"))
+
+        // Verify frame order is [2s..4s) followed by [0s..2s) (disable autorotate so display_rotation metadata doesn't change pixel MD5)
+        let srcFrames = try await videoFrameHashes(in: source, noAutoRotate: true)
+        let outFrames = try await videoFrameHashes(in: reorderedOut, noAutoRotate: true)
+        #expect(outFrames == Array(srcFrames.suffix(50)) + Array(srcFrames.prefix(50)))
+    }
+
+    @Test
+    func externalAudioReplacementAndExternalSubtitlesMuxLosslessly() async throws {
+        let source = tempDir.appendingPathComponent("ext_base.mp4")
+        let extAudio = tempDir.appendingPathComponent("ext_voice.m4a")
+        let extSubs = tempDir.appendingPathComponent("ext_subs.srt")
+
+        try await generateFixture(args: [
+            "-f", "lavfi", "-i", "testsrc2=duration=4:size=320x240:rate=25",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=4:sample_rate=48000",
+            "-c:v", "libx264", "-bf", "0", "-g", "25", "-sc_threshold", "0", "-c:a", "aac",
+            source.path
+        ])
+        try await generateFixture(args: [
+            "-f", "lavfi", "-i", "sine=frequency=880:duration=5:sample_rate=48000",
+            "-c:a", "aac", "-b:a", "128k",
+            extAudio.path
+        ])
+        try "1\n00:00:00,500 --> 00:00:02,500\nExternal Caption\n".write(to: extSubs, atomically: true, encoding: .utf8)
+
+        let info = try await probe.probe(url: source)
+        let extAudioInfo = try await probe.probe(url: extAudio)
+        let index = try await KeyframeIndex.build(for: source, mediaInfo: info, runner: runner, ffprobeURL: ffprobeURL)
+
+        var session = EditSession(sourceURL: source, duration: info.duration)
+        session.externalAudioURL = extAudio
+        session.replaceSourceAudioWithExternal = true
+        session.externalSubtitleURL = extSubs
+
+        let out = tempDir.appendingPathComponent("with_ext_tracks.mp4")
+        let plan = ExportPlanner.makePlan(
+            session: session,
+            mediaInfo: info,
+            keyframeIndex: index,
+            outputURL: out,
+            ffmpegAvailable: true,
+            externalAudioInfo: extAudioInfo
+        )
+        #expect(plan.canExport)
+
+        let result = try await exporter.export(plan: plan, sourceRange: session.sourceRange, sourceMediaInfo: info) { _ in }
+        #expect(result.verifiedMediaInfo.audioStreams.count == 1)
+        #expect(result.verifiedMediaInfo.auxiliaryStreams.contains { $0.codecType == "subtitle" })
+        try await verifyDecodeClean(url: out)
+    }
+
+    @Test
+    func waveformDetectionSnapshotPreviewRemuxAndChapterProbeWorkOnRealFixtures() async throws {
+        let source = tempDir.appendingPathComponent("chapters_detect.mp4")
+        let mkvSource = tempDir.appendingPathComponent("preview_src.mkv")
+        let metaFile = tempDir.appendingPathComponent("chapters.txt")
+        let ffmeta = """
+        ;FFMETADATA1
+        [CHAPTER]
+        TIMEBASE=1/1000
+        START=0
+        END=1000
+        title=Silence Intro
+        [CHAPTER]
+        TIMEBASE=1/1000
+        START=1000
+        END=3000
+        title=Main Content
+        [CHAPTER]
+        TIMEBASE=1/1000
+        START=3000
+        END=4000
+        title=Outro
+        """
+        try ffmeta.write(to: metaFile, atomically: true, encoding: .utf8)
+
+        // 0-1s black+silence, 1-3s testsrc2+sine, 3-4s black+silence + embedded chapters
+        try await generateFixture(args: [
+            "-f", "lavfi", "-i", "color=c=black:s=160x90:r=25:d=1",
+            "-f", "lavfi", "-i", "testsrc2=s=160x90:r=25:d=2",
+            "-f", "lavfi", "-i", "color=c=black:s=160x90:r=25:d=1",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=1",
+            "-f", "lavfi", "-i", "sine=f=440:r=48000:d=2",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=1",
+            "-i", metaFile.path,
+            "-filter_complex", "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v];[3:a][4:a][5:a]concat=n=3:v=0:a=1[a]",
+            "-map", "[v]", "-map", "[a]", "-map_metadata", "6",
+            "-c:v", "libx264", "-g", "25", "-c:a", "aac",
+            source.path
+        ])
+        try await generateFixture(args: ["-i", source.path, "-c", "copy", mkvSource.path])
+
+        // 1. Chapters probe
+        let info = try await probe.probe(url: source)
+        #expect(info.chapters.count == 3)
+        #expect(info.chapters[1].title == "Main Content")
+
+        // 2. Waveform
+        let wfGen = WaveformGenerator(runner: runner, ffmpegURL: ffmpegURL)
+        let waveform = await wfGen.generate(for: source, audioStreamIndex: 1, duration: info.duration, bucketCount: 40)
+        #expect(waveform != nil)
+        #expect(waveform?.peaks.count == 40)
+        // Middle buckets have tone (~0.09-0.12 for default sine), edge buckets are silent (<0.01)
+        #expect((waveform?.peaks[20] ?? 0) > 0.05)
+        #expect((waveform?.peaks[2] ?? 1) < 0.01)
+
+        // 3. MediaDetector (silence, black frames, scene changes)
+        let detector = MediaDetector(runner: runner, ffmpegURL: ffmpegURL)
+        let silence = try await detector.detectSilence(url: source, duration: info.duration, noiseDB: -35, minDuration: 0.5)
+        #expect(silence.ranges.count == 2)
+        let black = try await detector.detectBlackFrames(url: source, duration: info.duration, minDuration: 0.4, pixelThreshold: 0.1)
+        #expect(black.ranges.count == 2)
+        let scenes = try await detector.detectSceneChanges(url: source, duration: info.duration, threshold: 12.0)
+        #expect(scenes.splitPoints.count >= 2)
+
+        // 4. SnapshotExporter (PNG)
+        let snapOut = tempDir.appendingPathComponent("snap.png")
+        let snapExporter = SnapshotExporter(runner: runner, ffmpegURL: ffmpegURL)
+        try await snapExporter.exportSnapshot(
+            from: source,
+            at: CMTime(seconds: 2.0, preferredTimescale: 600),
+            to: snapOut,
+            format: .png,
+            isAVPlayerPlayable: true
+        )
+        let snapData = try Data(contentsOf: snapOut)
+        #expect(Array(snapData.prefix(4)) == [0x89, 0x50, 0x4E, 0x47])
+
+        // 5. PreviewRemuxer (MKV -> MOV)
+        let mkvInfo = try await probe.probe(url: mkvSource)
+        #expect(PreviewRemuxer.canRemuxForNativePreview(mkvInfo))
+        let remuxer = PreviewRemuxer(runner: runner, ffmpegURL: ffmpegURL)
+        let tempMov = try await remuxer.createPreviewMOV(for: mkvInfo)
+        defer { try? FileManager.default.removeItem(at: tempMov) }
+        let movInfo = try await probe.probe(url: tempMov)
+        #expect(movInfo.isAVPlayerNativelyPlayable)
     }
 }

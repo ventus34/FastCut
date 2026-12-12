@@ -1,3 +1,4 @@
+import AppKit
 import CoreMedia
 import SwiftUI
 
@@ -8,6 +9,7 @@ struct TimelineView: View {
     private let keptColor = Color(red: 62.0 / 255.0, green: 109.0 / 255.0, blue: 88.0 / 255.0)
     private let removedColor = Color(red: 118.0 / 255.0, green: 59.0 / 255.0, blue: 65.0 / 255.0)
     private let selectionColor = Color(red: 245.0 / 255.0, green: 196.0 / 255.0, blue: 88.0 / 255.0)
+    private let detectionColor = Color(red: 168.0 / 255.0, green: 118.0 / 255.0, blue: 240.0 / 255.0)
 
     var body: some View {
         VStack(spacing: 4) {
@@ -15,34 +17,53 @@ struct TimelineView: View {
                 let viewportWidth = max(200, outerGeometry.size.width)
                 let trackWidth = viewportWidth * CGFloat(appState.timeline.zoom)
 
-                ScrollView(.horizontal, showsIndicators: appState.timeline.zoom > 1.05) {
-                    timelineCanvas(width: trackWidth)
-                        .frame(width: trackWidth, height: 76)
+                ScrollViewReader { scrollProxy in
+                    ScrollView(.horizontal, showsIndicators: appState.timeline.zoom > 1.05) {
+                        ZStack(alignment: .topLeading) {
+                            autoScrollAnchors(width: trackWidth)
+                            timelineCanvas(width: trackWidth)
+                                .frame(width: trackWidth, height: 80)
+                        }
+                    }
+                    .background(TimelineAutoScrollObserver(appState: appState, scrollProxy: scrollProxy))
                 }
             }
-            .frame(height: 76)
+            .frame(height: 80)
             .padding(.horizontal, 16)
             .gesture(
                 MagnificationGesture()
                     .onChanged { value in
-                        appState.setTimelineZoom(appState.timeline.magnifyBaseZoom * Double(value))
+                        let base = appState.timeline.pinchStartZoom ?? appState.timeline.zoom
+                        if appState.timeline.pinchStartZoom == nil {
+                            appState.timeline.pinchStartZoom = base
+                        }
+                        appState.setTimelineZoom(base * Double(value))
                     }
                     .onEnded { _ in
-                        appState.timeline.magnifyBaseZoom = appState.timeline.zoom
+                        appState.timeline.pinchStartZoom = nil
                     }
             )
-            .onChange(of: appState.timeline.zoom) { _, newValue in
-                appState.timeline.magnifyBaseZoom = newValue
-            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Timeline")
+            .accessibilityValue(timelineAccessibilityValue)
 
             if appState.session != nil {
                 timelineMetaRow
                     .padding(.horizontal, 16)
             }
         }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Timeline")
-        .accessibilityValue(timelineAccessibilityValue)
+    }
+
+    private func autoScrollAnchors(width: CGFloat) -> some View {
+        let count = 24
+        return HStack(spacing: 0) {
+            ForEach(0..<count, id: \.self) { idx in
+                Color.clear
+                    .frame(width: width / CGFloat(count), height: 1)
+                    .id("anchor-\(idx)")
+            }
+        }
+        .allowsHitTesting(false)
     }
 
     private var timelineAccessibilityValue: String {
@@ -52,12 +73,9 @@ struct TimelineView: View {
 
     private func timelineCanvas(width: CGFloat) -> some View {
         let totalSeconds = max(0.001, appState.duration.seconds)
-        let scrub = DragGesture(minimumDistance: 0).onChanged { value in
-            appState.scrub(to: sourceTime(at: value.location.x, width: width))
-        }
 
         return ZStack(alignment: .topLeading) {
-            // 1. Top Ruler Ticks
+            // 1. Top Ruler Ticks + Chapter Markers
             Canvas { context, size in
                 let tickCount = max(12, min(160, Int((size.width / 28.0).rounded())))
                 for i in 0...tickCount {
@@ -67,24 +85,51 @@ struct TimelineView: View {
                     let rect = CGRect(x: x - 0.5, y: 10 - height, width: 1, height: height)
                     context.fill(Path(rect), with: .color(.white.opacity(isMajor ? 0.5 : 0.25)))
                 }
+
+                if let chapters = appState.mediaInfo?.chapters, !chapters.isEmpty {
+                    let startOffset = appState.session?.sourceRange.start.seconds ?? 0
+                    for chapter in chapters {
+                        let cx = CGFloat((chapter.start.seconds - startOffset) / totalSeconds) * size.width
+                        var marker = Path()
+                        marker.move(to: CGPoint(x: cx, y: 0))
+                        marker.addLine(to: CGPoint(x: cx + 4, y: 5))
+                        marker.addLine(to: CGPoint(x: cx - 4, y: 5))
+                        marker.closeSubpath()
+                        context.fill(marker, with: .color(Color.cyan.opacity(0.9)))
+                    }
+                }
             }
             .frame(width: width, height: 12)
 
-            // 2. Main Segment Track (Thumbnails + Kept/Removed + Hatching + Boundaries + Selection + Snapped Hints)
+            // 2. Main Segment Track (Thumbnails + Waveform + Kept/Removed + Hatching + Detection + Boundaries + Selection)
             ZStack(alignment: .topLeading) {
                 if !appState.timeline.thumbnails.isEmpty {
                     thumbnailStrip(width: width)
-                        .opacity(0.35)
+                        .opacity(0.34)
                         .clipShape(RoundedRectangle(cornerRadius: 3))
                 }
 
                 Canvas { context, size in
-                    let trackRect = CGRect(x: 0, y: 0, width: size.width, height: 34)
+                    let trackRect = CGRect(x: 0, y: 0, width: size.width, height: 38)
                     let rounded = Path(roundedRect: trackRect, cornerRadius: 3)
                     context.clip(to: rounded)
 
                     if appState.timeline.thumbnails.isEmpty {
                         context.fill(rounded, with: .color(Color.white.opacity(0.08)))
+                    }
+
+                    // Audio waveform behind overlays
+                    if appState.settings.showWaveform, !appState.timeline.waveformPeaks.isEmpty {
+                        let peaks = appState.timeline.waveformPeaks
+                        let barWidth = size.width / CGFloat(peaks.count)
+                        let midY = size.height / 2.0
+                        let maxHalfH = size.height * 0.44
+                        for (idx, peak) in peaks.enumerated() {
+                            let h = max(1.0, CGFloat(peak) * maxHalfH * 2.0)
+                            let bx = CGFloat(idx) * barWidth
+                            let rect = CGRect(x: bx, y: midY - h / 2.0, width: max(1.0, barWidth * 0.8), height: h)
+                            context.fill(Path(rect), with: .color(.white.opacity(0.28)))
+                        }
                     }
 
                     if let session = appState.session {
@@ -96,7 +141,7 @@ struct TimelineView: View {
                             let x0 = CGFloat((removed.start.seconds - startOffset) / totalSeconds) * size.width
                             let x1 = CGFloat((removed.end.seconds - startOffset) / totalSeconds) * size.width
                             let rect = CGRect(x: x0, y: 0, width: max(1, x1 - x0), height: size.height)
-                            context.fill(Path(rect), with: .color(removedColor.opacity(thumbPresent ? 0.72 : 1.0)))
+                            context.fill(Path(rect), with: .color(removedColor.opacity(thumbPresent ? 0.68 : 0.92)))
 
                             var hatch = Path()
                             let step: CGFloat = 8
@@ -117,10 +162,28 @@ struct TimelineView: View {
                             let x0 = CGFloat((segment.start.seconds - startOffset) / totalSeconds) * size.width
                             let x1 = CGFloat((segment.end.seconds - startOffset) / totalSeconds) * size.width
                             let rect = CGRect(x: x0, y: 0, width: max(1, x1 - x0), height: size.height)
-                            context.fill(Path(rect), with: .color(keptColor.opacity(thumbPresent ? 0.58 : 1.0)))
+                            context.fill(Path(rect), with: .color(keptColor.opacity(thumbPresent ? 0.45 : 0.72)))
                         }
 
-                        // Crisp white boundary dividers
+                        // Detection preview overlay
+                        if let detection = appState.pendingDetectionResult {
+                            for range in detection.ranges {
+                                let x0 = CGFloat((range.start.seconds - startOffset) / totalSeconds) * size.width
+                                let x1 = CGFloat((range.end.seconds - startOffset) / totalSeconds) * size.width
+                                let rect = CGRect(x: x0, y: 0, width: max(2, x1 - x0), height: size.height)
+                                context.fill(Path(rect), with: .color(detectionColor.opacity(0.35)))
+                                context.stroke(Path(rect), with: .color(detectionColor.opacity(0.9)), lineWidth: 1)
+                            }
+                            for point in detection.splitPoints {
+                                let px = CGFloat((point.seconds - startOffset) / totalSeconds) * size.width
+                                context.fill(
+                                    Path(CGRect(x: px - 0.75, y: 0, width: 1.5, height: size.height)),
+                                    with: .color(detectionColor.opacity(0.9))
+                                )
+                            }
+                        }
+
+                        // Crisp white boundary dividers + subtle handle grips
                         for segment in session.segments {
                             let x0 = CGFloat((segment.start.seconds - startOffset) / totalSeconds) * size.width
                             let x1 = CGFloat((segment.end.seconds - startOffset) / totalSeconds) * size.width
@@ -178,18 +241,18 @@ struct TimelineView: View {
                         // Individual A and B pins
                         if draggedRange == nil, let a = session.markA {
                             let ax = CGFloat((a.seconds - startOffset) / totalSeconds) * size.width
-                            context.fill(Path(CGRect(x: ax - 1, y: 0, width: 2, height: size.height)), with: .color(selectionColor))
+                            context.fill(Path(CGRect(x: ax - 1, y: 0, width: 2.5, height: size.height)), with: .color(selectionColor))
                         }
                         if draggedRange == nil, let b = session.markB {
                             let bx = CGFloat((b.seconds - startOffset) / totalSeconds) * size.width
-                            context.fill(Path(CGRect(x: bx - 1, y: 0, width: 2, height: size.height)), with: .color(selectionColor))
+                            context.fill(Path(CGRect(x: bx - 1, y: 0, width: 2.5, height: size.height)), with: .color(selectionColor))
                         }
                     } else {
                         context.fill(rounded, with: .color(keptColor.opacity(0.45)))
                     }
                 }
             }
-            .frame(width: width, height: 34)
+            .frame(width: width, height: 38)
             .offset(y: 18)
 
             // 3. Keyframe / Access-Point Dots Row
@@ -212,57 +275,146 @@ struct TimelineView: View {
                 }
             }
             .frame(width: width, height: 12)
-            .offset(y: 58)
+            .offset(y: 62)
 
-            // 4. Hover scrub hairline & floating timestamp pill
-            if let hoverX = appState.timeline.hoverX, let hoverTime = appState.timeline.hoverTime {
-                Rectangle()
-                    .fill(Color.white.opacity(0.35))
-                    .frame(width: 1, height: 36)
-                    .position(x: hoverX, y: 18 + 17)
-                    .allowsHitTesting(false)
+            // 4. Isolated Hover Overlay (does not trigger track redraws)
+            TimelineHoverOverlayView(timeline: appState.timeline, width: width)
 
-                Text(TimeFormatting.formatTimecode(hoverTime))
-                    .font(.system(size: 10, weight: .medium).monospacedDigit())
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2)
-                    .background(Color.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 3))
-                    .position(x: min(max(38, hoverX), width - 38), y: 8)
-                    .allowsHitTesting(false)
-            }
-
-            // 5. Playhead Line & Triangle Cap
-            playheadOverlay(width: width, totalSeconds: totalSeconds)
+            // 5. Isolated Playhead Overlay (60 Hz updates do not trigger track redraws)
+            TimelinePlayheadView(appState: appState, width: width)
         }
         .contentShape(Rectangle())
         .onContinuousHover { phase in
             switch phase {
             case .active(let location):
-                appState.timeline.hoverX = min(max(0, location.x), width)
-                appState.timeline.hoverTime = sourceTime(at: location.x, width: width)
+                let clampedX = min(max(0, location.x), width)
+                let hoverTime = sourceTime(at: clampedX, width: width)
+                appState.timeline.hoverX = clampedX
+                appState.timeline.hoverTime = hoverTime
+                appState.timeline.scheduleHoverPreview(
+                    for: appState.sourceURL,
+                    at: hoverTime,
+                    isNativelyPlayable: appState.mediaInfo?.isAVPlayerNativelyPlayable != false
+                )
             case .ended:
                 appState.timeline.hoverX = nil
                 appState.timeline.hoverTime = nil
+                appState.timeline.scheduleHoverPreview(for: nil, at: nil, isNativelyPlayable: true)
             }
         }
-        .gesture(selectionDrag(width: width).exclusively(before: scrub))
+        .gesture(selectionDrag(width: width).exclusively(before: interactiveHandleOrScrub(width: width)))
+        .contextMenu {
+            Button("Split Segment at Playhead (C)") {
+                appState.splitAtPlayhead()
+            }
+            Button("Toggle Segment at Playhead (X)") {
+                appState.toggleSegmentAtPlayhead()
+            }
+            Divider()
+            Button("Set Mark A Here (A)") {
+                appState.setMarkA()
+            }
+            Button("Set Mark B Here (B)") {
+                appState.setMarkB()
+            }
+            Button("Invert Kept / Removed (I)") {
+                appState.invertSelection()
+            }
+        }
+    }
+
+    private func interactiveHandleOrScrub(width: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 0)
+            .onChanged { value in
+                let forceSnap = NSEvent.modifierFlags.contains(.option)
+                if appState.timeline.activeDragMode == nil {
+                    appState.timeline.dragStartSession = appState.session
+                    appState.timeline.activeDragMode = hitTestHandle(at: value.startLocation.x, width: width)
+                }
+
+                let rawTime = sourceTime(at: value.location.x, width: width)
+                let targetTime = appState.snappedTimeIfEnabled(rawTime, forceSnap: forceSnap)
+
+                switch appState.timeline.activeDragMode {
+                case .markA:
+                    appState.setMarkAInteractive(targetTime)
+                    appState.scrub(to: targetTime)
+                case .markB:
+                    appState.setMarkBInteractive(targetTime)
+                    appState.scrub(to: targetTime)
+                case .segmentStart(let id):
+                    if let seg = appState.session?.segments.first(where: { $0.id == id }) {
+                        appState.updateSegmentRangeInteractive(id: id, start: targetTime, end: seg.end)
+                        appState.scrub(to: targetTime)
+                    }
+                case .segmentEnd(let id):
+                    if let seg = appState.session?.segments.first(where: { $0.id == id }) {
+                        appState.updateSegmentRangeInteractive(id: id, start: seg.start, end: targetTime)
+                        appState.scrub(to: targetTime)
+                    }
+                case .scrub, .none:
+                    appState.scrub(to: rawTime)
+                }
+            }
+            .onEnded { _ in
+                if let prev = appState.timeline.dragStartSession {
+                    switch appState.timeline.activeDragMode {
+                    case .markA, .markB:
+                        appState.persistCurrentSession()
+                    case .segmentStart, .segmentEnd:
+                        appState.commitInteractiveEdit(previousSession: prev, actionDescription: "Trim boundary")
+                    default:
+                        break
+                    }
+                }
+                appState.timeline.activeDragMode = nil
+                appState.timeline.dragStartSession = nil
+            }
+    }
+
+    private func hitTestHandle(at x: CGFloat, width: CGFloat) -> TimelineDragMode {
+        guard let session = appState.session, width > 0 else { return .scrub }
+        let totalSeconds = max(0.001, appState.duration.seconds)
+        let startOffset = session.sourceRange.start.seconds
+        let tolerancePt: CGFloat = 6.0
+
+        func xPos(for time: CMTime) -> CGFloat {
+            CGFloat((time.seconds - startOffset) / totalSeconds) * width
+        }
+
+        if let a = session.markA, abs(xPos(for: a) - x) <= tolerancePt {
+            return .markA
+        }
+        if let b = session.markB, abs(xPos(for: b) - x) <= tolerancePt {
+            return .markB
+        }
+        for segment in session.segments {
+            if segment.start > session.sourceRange.start, abs(xPos(for: segment.start) - x) <= tolerancePt {
+                return .segmentStart(segment.id)
+            }
+            if segment.end < session.sourceRange.end, abs(xPos(for: segment.end) - x) <= tolerancePt {
+                return .segmentEnd(segment.id)
+            }
+        }
+        return .scrub
     }
 
     private func selectionDrag(width: CGFloat) -> some Gesture {
         DragGesture(minimumDistance: 0)
             .modifiers(.shift)
             .updating($draggedRange) { value, range, _ in
-                let start = sourceTime(at: value.startLocation.x, width: width)
-                let end = sourceTime(at: value.location.x, width: width)
+                let forceSnap = NSEvent.modifierFlags.contains(.option)
+                let start = appState.snappedTimeIfEnabled(sourceTime(at: value.startLocation.x, width: width), forceSnap: forceSnap)
+                let end = appState.snappedTimeIfEnabled(sourceTime(at: value.location.x, width: width), forceSnap: forceSnap)
                 range = CMTimeRange(start: min(start, end), end: max(start, end))
             }
             .onChanged { value in
                 appState.scrub(to: sourceTime(at: value.location.x, width: width))
             }
             .onEnded { value in
-                let start = sourceTime(at: value.startLocation.x, width: width)
-                let end = sourceTime(at: value.location.x, width: width)
+                let forceSnap = NSEvent.modifierFlags.contains(.option)
+                let start = appState.snappedTimeIfEnabled(sourceTime(at: value.startLocation.x, width: width), forceSnap: forceSnap)
+                let end = appState.snappedTimeIfEnabled(sourceTime(at: value.location.x, width: width), forceSnap: forceSnap)
                 appState.selectRange(from: start, to: end)
             }
     }
@@ -289,40 +441,18 @@ struct TimelineView: View {
                 Image(decorative: item.image, scale: 1.0)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
-                    .frame(width: tileWidth, height: 34)
+                    .frame(width: tileWidth, height: 38)
                     .clipped()
             }
         }
-        .frame(width: width, height: 34, alignment: .leading)
-    }
-
-    private func playheadOverlay(width: CGFloat, totalSeconds: Double) -> some View {
-        let startOffset = appState.session?.sourceRange.start.seconds ?? 0
-        let fraction = min(max(0.0, (appState.currentTime.seconds - startOffset) / totalSeconds), 1.0)
-        let x = CGFloat(fraction) * width
-
-        return ZStack(alignment: .topLeading) {
-            Path { path in
-                path.move(to: CGPoint(x: x - 5, y: 11))
-                path.addLine(to: CGPoint(x: x + 5, y: 11))
-                path.addLine(to: CGPoint(x: x, y: 18))
-                path.closeSubpath()
-            }
-            .fill(Color.white)
-
-            Rectangle()
-                .fill(Color.white)
-                .frame(width: 2, height: 44)
-                .position(x: x, y: 16 + 22)
-        }
-        .allowsHitTesting(false)
+        .frame(width: width, height: 38, alignment: .leading)
     }
 
     private var timelineMetaRow: some View {
         HStack(spacing: 10) {
-            Text("⇧ Drag to select")
+            Text("⇧ Drag to select · Drag cut edges to trim")
                 .font(.system(size: 10))
-                .foregroundStyle(.white.opacity(0.55))
+                .foregroundStyle(.white.opacity(0.5))
 
             if appState.isIndexingKeyframes {
                 HStack(spacing: 5) {
@@ -339,13 +469,76 @@ struct TimelineView: View {
                     .help("Dashed markers show the actual Stream Copy boundaries")
             }
 
+            if let detection = appState.pendingDetectionResult {
+                HStack(spacing: 6) {
+                    Text("\(detection.count) \(detection.kind.displayName.lowercased())")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(detectionColor)
+                    Button("Clear") {
+                        appState.clearDetection()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.white.opacity(0.65))
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(detectionColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
+            }
+
             Spacer()
 
-            if let session = appState.session, session.hasEdits {
+            Button {
+                appState.toggleSnapToKeyframes()
+            } label: {
+                Label("Snap", systemImage: "magnet")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(appState.snapToKeyframes ? .black : .white.opacity(0.7))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(
+                        appState.snapToKeyframes ? selectionColor : Color.white.opacity(0.08),
+                        in: RoundedRectangle(cornerRadius: 4)
+                    )
+            }
+            .buttonStyle(.plain)
+            .help("Snap markers and handle drags to keyframes (S)")
+
+            if appState.mediaInfo?.audioStreams.isEmpty == false {
+                Button {
+                    appState.toggleShowWaveform()
+                } label: {
+                    Image(systemName: "waveform")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(appState.settings.showWaveform ? Color.cyan : .white.opacity(0.6))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+                }
+                .buttonStyle(.plain)
+                .help("Toggle audio waveform on timeline")
+            }
+
+            if let session = appState.session {
                 let count = session.segments.count
-                Text(count == 1 ? "1 kept segment" : "\(count) kept segments")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.white.opacity(0.7))
+                Button {
+                    appState.isShowingSegmentsPopover.toggle()
+                } label: {
+                    Text(count == 1 ? "1 segment" : "\(count) segments")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.8))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+                }
+                .buttonStyle(.plain)
+                .help("Manage, label & reorder segments")
+                .popover(isPresented: Binding(
+                    get: { appState.isShowingSegmentsPopover },
+                    set: { appState.isShowingSegmentsPopover = $0 }
+                )) {
+                    SegmentListPopoverView(appState: appState)
+                }
             }
 
             if appState.timeline.zoom > 1.01 {
@@ -362,6 +555,104 @@ struct TimelineView: View {
                 .buttonStyle(.plain)
                 .help("Reset Timeline Zoom (⌘0)")
             }
+        }
+    }
+}
+
+private struct TimelineAutoScrollObserver: View {
+    let appState: AppState
+    let scrollProxy: ScrollViewProxy
+
+    private var currentScrollBucket: Int {
+        let totalSeconds = max(0.001, appState.duration.seconds)
+        let startOffset = appState.session?.sourceRange.start.seconds ?? 0
+        let fraction = min(max(0.0, (appState.currentTime.seconds - startOffset) / totalSeconds), 0.999)
+        return Int((fraction * 24.0).rounded(.down))
+    }
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .onChange(of: currentScrollBucket) { _, bucket in
+                guard appState.timeline.zoom > 1.05, appState.playbackController.isPlaying else { return }
+                withAnimation(.easeOut(duration: 0.2)) {
+                    scrollProxy.scrollTo("anchor-\(bucket)", anchor: .center)
+                }
+            }
+            .onChange(of: appState.timeline.zoom) { _, newZoom in
+                guard newZoom > 1.05 else { return }
+                scrollProxy.scrollTo("anchor-\(currentScrollBucket)", anchor: .center)
+            }
+    }
+}
+
+private struct TimelinePlayheadView: View {
+    let appState: AppState
+    let width: CGFloat
+
+    var body: some View {
+        let totalSeconds = max(0.001, appState.duration.seconds)
+        let startOffset = appState.session?.sourceRange.start.seconds ?? 0
+        let fraction = min(max(0.0, (appState.currentTime.seconds - startOffset) / totalSeconds), 1.0)
+        let x = CGFloat(fraction) * width
+
+        ZStack(alignment: .topLeading) {
+            Path { path in
+                path.move(to: CGPoint(x: x - 5, y: 11))
+                path.addLine(to: CGPoint(x: x + 5, y: 11))
+                path.addLine(to: CGPoint(x: x, y: 18))
+                path.closeSubpath()
+            }
+            .fill(Color.white)
+
+            Rectangle()
+                .fill(Color.white)
+                .frame(width: 2, height: 48)
+                .position(x: x, y: 16 + 24)
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+private struct TimelineHoverOverlayView: View {
+    let timeline: TimelineCoordinator
+    let width: CGFloat
+
+    var body: some View {
+        if let hoverX = timeline.hoverX, let hoverTime = timeline.hoverTime {
+            ZStack(alignment: .topLeading) {
+                Rectangle()
+                    .fill(Color.white.opacity(0.35))
+                    .frame(width: 1, height: 40)
+                    .position(x: hoverX, y: 18 + 19)
+
+                if let image = timeline.hoverPreviewImage {
+                    VStack(spacing: 2) {
+                        Image(nsImage: image)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                            .frame(width: 112, height: 63)
+                            .clipped()
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                        Text(TimeFormatting.formatTimecode(hoverTime))
+                            .font(.system(size: 9, weight: .medium).monospacedDigit())
+                            .foregroundStyle(.white)
+                    }
+                    .padding(3)
+                    .background(Color.black.opacity(0.88), in: RoundedRectangle(cornerRadius: 5))
+                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Color.white.opacity(0.18), lineWidth: 1))
+                    .position(x: min(max(62, hoverX), width - 62), y: -36)
+                } else {
+                    Text(TimeFormatting.formatTimecode(hoverTime))
+                        .font(.system(size: 10, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Color.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 3))
+                        .position(x: min(max(38, hoverX), width - 38), y: 8)
+                }
+            }
+            .allowsHitTesting(false)
         }
     }
 }

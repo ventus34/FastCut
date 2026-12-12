@@ -6,6 +6,7 @@ public struct ExportPlanner: Sendable {
         "h264", "hevc", "h265", "prores", "mpeg4", "vp8", "vp9", "av1"
     ]
     public static let supportedContainers: Set<String> = ["mp4", "mov", "m4v", "mkv", "webm"]
+    public static let supportedExternalSubtitleExtensions: Set<String> = ["srt", "vtt", "ass", "ssa"]
 
     public static func makePlan(
         session: EditSession,
@@ -15,7 +16,9 @@ public struct ExportPlanner: Sendable {
         ffmpegAvailable: Bool,
         operation: ExportOperation = .singleFile,
         mode: ExportMode = .streamCopy,
-        outputContainer: OutputContainer? = nil
+        outputContainer: OutputContainer? = nil,
+        segmentFilenameTemplate: String? = nil,
+        externalAudioInfo: MediaInfo? = nil
     ) -> ExportPlan {
         var blockingIssues: [ExportBlockingIssue] = []
         var warnings: [ExportWarning] = []
@@ -29,13 +32,14 @@ public struct ExportPlanner: Sendable {
             blockingIssues.append(.outputMatchesSource)
         }
 
+        let usesCustomOrder = operation != .remuxOnly && session.hasCustomOrder
         let effectiveSegments: [VideoSegment]
         if operation == .remuxOnly {
             effectiveSegments = session.sourceRange.duration > .zero
                 ? [VideoSegment(sourceRange: session.sourceRange)]
                 : []
         } else {
-            effectiveSegments = session.segments
+            effectiveSegments = session.orderedSegments
         }
 
         if effectiveSegments.isEmpty || (operation != .remuxOnly && session.keptDuration <= .zero) {
@@ -136,14 +140,15 @@ public struct ExportPlanner: Sendable {
         }
 
         // Plan segments (snapped in Stream Copy, frame-exact in Smart Cut)
-        var rawPlanned: [PlannedSegment] = []
+        var rawPlanned: [(PlannedSegment, String?)] = []
         var openGOPStartCuts: [CMTime] = []
         if !effectiveSegments.isEmpty && (!needsInteriorSnapping || (keyframeIndex != nil && keyframeIndex?.isEmpty == false)) {
             if mode == .smartCutExperimental {
                 for (idx, seg) in effectiveSegments.enumerated() {
-                    rawPlanned.append(
-                        PlannedSegment(index: idx, requestedRange: seg.sourceRange, actualRange: seg.sourceRange)
-                    )
+                    rawPlanned.append((
+                        PlannedSegment(index: idx, requestedRange: seg.sourceRange, actualRange: seg.sourceRange),
+                        seg.label
+                    ))
                 }
             } else {
                 for (idx, seg) in effectiveSegments.enumerated() {
@@ -173,49 +178,75 @@ public struct ExportPlanner: Sendable {
                         continue
                     }
 
-                    rawPlanned.append(
+                    rawPlanned.append((
                         PlannedSegment(
                             index: idx,
                             requestedRange: seg.sourceRange,
                             actualRange: CMTimeRange(start: actualStart, end: actualEnd)
-                        )
-                    )
+                        ),
+                        seg.label
+                    ))
                 }
             }
         }
 
-        // Merge overlapping or touching snapped segments (except separateSegments where segments stay discrete unless overlapping)
+        // Preserve user order when segments are reordered; otherwise sort chronologically and
+        // merge overlapping (or touching, for singleFile) snapped segments.
         var mergedPlanned: [PlannedSegment] = []
+        var plannedLabels: [String?] = []
         var didMergeGOP = false
-        for item in rawPlanned.sorted(by: { CMTimeCompare($0.actualRange.start, $1.actualRange.start) < 0 }) {
-            guard let last = mergedPlanned.last else {
-                mergedPlanned.append(
-                    PlannedSegment(index: 0, requestedRange: item.requestedRange, actualRange: item.actualRange)
-                )
-                continue
-            }
-            if CMTimeCompare(item.actualRange.start, last.actualRange.end) <= 0 {
-                didMergeGOP = true
-                let newEnd = CMTimeCompare(item.actualRange.end, last.actualRange.end) > 0
-                    ? item.actualRange.end
-                    : last.actualRange.end
-                let reqEnd = CMTimeCompare(item.requestedRange.end, last.requestedRange.end) > 0
-                    ? item.requestedRange.end
-                    : last.requestedRange.end
-                mergedPlanned[mergedPlanned.count - 1] = PlannedSegment(
-                    id: last.id,
-                    index: last.index,
-                    requestedRange: CMTimeRange(start: last.requestedRange.start, end: reqEnd),
-                    actualRange: CMTimeRange(start: last.actualRange.start, end: newEnd)
-                )
-            } else {
+
+        if usesCustomOrder {
+            for (idx, (item, label)) in rawPlanned.enumerated() {
                 mergedPlanned.append(
                     PlannedSegment(
-                        index: mergedPlanned.count,
+                        id: item.id,
+                        index: idx,
                         requestedRange: item.requestedRange,
                         actualRange: item.actualRange
                     )
                 )
+                plannedLabels.append(label)
+            }
+        } else {
+            let sortedRaw = rawPlanned.sorted { CMTimeCompare($0.0.actualRange.start, $1.0.actualRange.start) < 0 }
+            for (item, label) in sortedRaw {
+                guard let last = mergedPlanned.last else {
+                    mergedPlanned.append(
+                        PlannedSegment(index: 0, requestedRange: item.requestedRange, actualRange: item.actualRange)
+                    )
+                    plannedLabels.append(label)
+                    continue
+                }
+                let cmp = CMTimeCompare(item.actualRange.start, last.actualRange.end)
+                let shouldMerge = operation == .separateSegments ? (cmp < 0) : (cmp <= 0)
+                if shouldMerge {
+                    didMergeGOP = true
+                    let newEnd = CMTimeCompare(item.actualRange.end, last.actualRange.end) > 0
+                        ? item.actualRange.end
+                        : last.actualRange.end
+                    let reqEnd = CMTimeCompare(item.requestedRange.end, last.requestedRange.end) > 0
+                        ? item.requestedRange.end
+                        : last.requestedRange.end
+                    mergedPlanned[mergedPlanned.count - 1] = PlannedSegment(
+                        id: last.id,
+                        index: last.index,
+                        requestedRange: CMTimeRange(start: last.requestedRange.start, end: reqEnd),
+                        actualRange: CMTimeRange(start: last.actualRange.start, end: newEnd)
+                    )
+                    if plannedLabels[plannedLabels.count - 1] == nil {
+                        plannedLabels[plannedLabels.count - 1] = label
+                    }
+                } else {
+                    mergedPlanned.append(
+                        PlannedSegment(
+                            index: mergedPlanned.count,
+                            requestedRange: item.requestedRange,
+                            actualRange: item.actualRange
+                        )
+                    )
+                    plannedLabels.append(label)
+                }
             }
         }
 
@@ -280,7 +311,32 @@ public struct ExportPlanner: Sendable {
             )
         }
 
-        // Stream mapping decisions respecting explicit audio selection & target container
+        // Lossless Rotation override
+        let rotationDegreesOverride: Int?
+        if session.rotationDeltaDegrees != 0 {
+            rotationDegreesOverride = EditSession.normalizeRotation(primaryVideo.rotationDegrees + session.rotationDeltaDegrees)
+            if container == .mkv || container == .webm {
+                warnings.append(
+                    ExportWarning(
+                        code: "rotation_container_note",
+                        message: "Lossless container display rotation is reliably supported in MP4/MOV/M4V; \(container.displayName) players may ignore display matrix tags."
+                    )
+                )
+            }
+        } else {
+            rotationDegreesOverride = nil
+        }
+
+        if session.stripMetadata {
+            warnings.append(
+                ExportWarning(
+                    code: "strip_metadata",
+                    message: "Source container metadata (GPS, camera tags, creation dates) will be stripped from the exported file."
+                )
+            )
+        }
+
+        // Stream mapping decisions respecting explicit audio selection, external tracks & target container
         var streamDecisions: [StreamMappingDecision] = []
         streamDecisions.append(
             StreamMappingDecision(
@@ -306,7 +362,21 @@ public struct ExportPlanner: Sendable {
             )
         }
 
+        let replaceSourceAudio = session.externalAudioURL != nil && session.replaceSourceAudioWithExternal
         for audio in mediaInfo.audioStreams {
+            if replaceSourceAudio {
+                streamDecisions.append(
+                    StreamMappingDecision(
+                        streamIndex: audio.index,
+                        codecType: "audio",
+                        codecName: audio.displayCodecName,
+                        included: false,
+                        reason: "Replaced by external audio track"
+                    )
+                )
+                continue
+            }
+
             let userSelected = session.isAudioStreamSelected(audio.index)
             let audioCodec = audio.codecName.lowercased()
             let containerCompatible = container.supportedAudioCodecs.contains(audioCodec)
@@ -346,6 +416,51 @@ public struct ExportPlanner: Sendable {
                         codecName: audio.displayCodecName,
                         included: true,
                         reason: "Audio track copied losslessly"
+                    )
+                )
+            }
+        }
+
+        if let extAudioURL = session.externalAudioURL {
+            if let extAudio = externalAudioInfo?.primaryAudio {
+                let codec = extAudio.codecName.lowercased()
+                if !container.supportedAudioCodecs.contains(codec) {
+                    blockingIssues.append(
+                        .incompatibleStreamForContainer(
+                            streamType: "external audio",
+                            codec: extAudio.displayCodecName,
+                            container: container.displayName
+                        )
+                    )
+                } else {
+                    streamDecisions.append(
+                        StreamMappingDecision(
+                            streamIndex: 10_000 + extAudio.index,
+                            codecType: "audio",
+                            codecName: extAudio.displayCodecName,
+                            included: true,
+                            reason: "External audio (\(extAudioURL.lastPathComponent)) copied losslessly"
+                        )
+                    )
+                }
+            } else if externalAudioInfo != nil {
+                blockingIssues.append(.externalTrackUnsupported("External file “\(extAudioURL.lastPathComponent)” has no readable audio stream."))
+            } else {
+                blockingIssues.append(.externalTrackUnsupported("Metadata for external audio “\(extAudioURL.lastPathComponent)” is still loading or unavailable."))
+            }
+        }
+
+        if let extSubURL = session.externalSubtitleURL {
+            let subExt = extSubURL.pathExtension.lowercased()
+            if !supportedExternalSubtitleExtensions.contains(subExt) {
+                blockingIssues.append(.externalTrackUnsupported("Unsupported subtitle format “.\(subExt)”. Use SRT, VTT, ASS, or SSA."))
+            } else if container == .webm && subExt != "vtt" {
+                blockingIssues.append(.externalTrackUnsupported("WebM only supports WebVTT (.vtt) external subtitles."))
+            } else {
+                warnings.append(
+                    ExportWarning(
+                        code: "external_subtitle_mux",
+                        message: "External subtitle “\(extSubURL.lastPathComponent)” will be muxed into \(container.displayName) while video and audio remain Stream Copy."
                     )
                 )
             }
@@ -396,8 +511,32 @@ public struct ExportPlanner: Sendable {
         if operation == .separateSegments {
             let folder = outputURL.hasDirectoryPath ? outputURL : outputURL.deletingLastPathComponent()
             let stem = session.sourceURL.deletingPathExtension().lastPathComponent
-            outputFileURLs = mergedPlanned.enumerated().map { idx, _ in
-                folder.appendingPathComponent(String(format: "%@_part%02d.%@", stem, idx + 1, containerExt))
+            let hasLabels = plannedLabels.contains { $0?.isEmpty == false }
+            let effectiveTemplate = segmentFilenameTemplate ?? (hasLabels ? "{name}_part{index}_{label}" : nil)
+
+            var usedNames = Set<String>()
+            outputFileURLs = mergedPlanned.enumerated().map { idx, seg in
+                let label = idx < plannedLabels.count ? plannedLabels[idx] : nil
+                var filename: String
+                if let effectiveTemplate {
+                    filename = AppSettings.renderFilename(
+                        template: effectiveTemplate,
+                        sourceStem: stem,
+                        index: idx + 1,
+                        label: label,
+                        start: seg.actualRange.start,
+                        end: seg.actualRange.end,
+                        ext: containerExt
+                    )
+                } else {
+                    filename = String(format: "%@_part%02d.%@", stem, idx + 1, containerExt)
+                }
+                if !usedNames.insert(filename).inserted {
+                    let base = URL(fileURLWithPath: filename).deletingPathExtension().lastPathComponent
+                    filename = "\(base)_\(idx + 1).\(containerExt)"
+                    usedNames.insert(filename)
+                }
+                return folder.appendingPathComponent(filename)
             }
             if outputFileURLs.contains(where: { OutputFiles.sameFile($0, session.sourceURL) }) {
                 blockingIssues.append(.outputMatchesSource)
@@ -434,7 +573,14 @@ public struct ExportPlanner: Sendable {
             requestedOutputDuration: requestedDuration,
             plannedOutputDuration: plannedDuration,
             estimatedOutputBytes: estimatedBytes,
-            smartCutSummary: smartCutSummary
+            smartCutSummary: smartCutSummary,
+            rotationDegreesOverride: rotationDegreesOverride,
+            stripMetadata: session.stripMetadata,
+            externalAudioURL: session.externalAudioURL,
+            replaceSourceAudioWithExternal: session.replaceSourceAudioWithExternal,
+            externalSubtitleURL: session.externalSubtitleURL,
+            segmentLabels: plannedLabels,
+            usesCustomOrder: usesCustomOrder
         )
     }
 
@@ -514,7 +660,8 @@ public struct ExportPlanner: Sendable {
             blockingIssues: issues,
             requestedOutputDuration: duration,
             plannedOutputDuration: duration,
-            estimatedOutputBytes: estimatedBytes
+            estimatedOutputBytes: estimatedBytes,
+            stripMetadata: session.stripMetadata
         )
     }
 
@@ -602,8 +749,8 @@ public struct ExportPlanner: Sendable {
             return outputContainer
         }
         let ext = outputURL.pathExtension.lowercased()
-        if let fromURL = OutputContainer(rawValue: ext) {
-            return fromURL
+        if !ext.isEmpty {
+            return OutputContainer(rawValue: ext)
         }
         return mediaInfo.defaultOutputContainer
     }

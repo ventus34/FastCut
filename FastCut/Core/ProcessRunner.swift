@@ -3,10 +3,17 @@ import Foundation
 public struct ToolLocator: Sendable {
     public static func locate(_ toolName: String) -> URL? {
         let envKey: String?
+        let settingsKey: String?
         switch toolName {
-        case "ffmpeg": envKey = "FASTCUT_FFMPEG_PATH"
-        case "ffprobe": envKey = "FASTCUT_FFPROBE_PATH"
-        default: envKey = nil
+        case "ffmpeg":
+            envKey = "FASTCUT_FFMPEG_PATH"
+            settingsKey = "FastCut.settings.customFFmpegPath"
+        case "ffprobe":
+            envKey = "FASTCUT_FFPROBE_PATH"
+            settingsKey = "FastCut.settings.customFFprobePath"
+        default:
+            envKey = nil
+            settingsKey = nil
         }
 
         if let envKey,
@@ -14,6 +21,14 @@ public struct ToolLocator: Sendable {
            !customPath.isEmpty,
            FileManager.default.isExecutableFile(atPath: customPath) {
             return URL(fileURLWithPath: customPath)
+        }
+
+        if let settingsKey,
+           let userPath = UserDefaults.standard.string(forKey: settingsKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !userPath.isEmpty,
+           FileManager.default.isExecutableFile(atPath: userPath) {
+            return URL(fileURLWithPath: userPath)
         }
 
         var candidates: [URL] = []
@@ -82,6 +97,7 @@ private final class ProcessExecutionState: @unchecked Sendable {
     private let lock = NSLock()
     private var process: Process?
     private var didLaunch = false
+    private var didTerminate = false
     private var cancelled = false
     private var resumed = false
     private var stdoutData = Data()
@@ -107,28 +123,38 @@ private final class ProcessExecutionState: @unchecked Sendable {
     func processDidLaunch() {
         lock.lock()
         didLaunch = true
-        let procToKill = cancelled ? process : nil
+        let procToKill = (cancelled && !didTerminate) ? process : nil
         lock.unlock()
         stop(procToKill)
     }
 
+    func markTerminated() {
+        lock.lock()
+        didTerminate = true
+        lock.unlock()
+    }
+
+    var hasTerminated: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return didTerminate
+    }
+
     func markCancelled() {
         lock.lock()
-        let procToKill = !cancelled && didLaunch ? process : nil
+        let procToKill = !cancelled && didLaunch && !didTerminate ? process : nil
         cancelled = true
         lock.unlock()
         stop(procToKill)
     }
 
     private func stop(_ procToKill: Process?) {
-        if let procToKill, procToKill.isRunning {
-            procToKill.terminate()
-            let pid = procToKill.processIdentifier
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5) {
-                if procToKill.isRunning && pid > 0 {
-                    kill(pid, SIGKILL)
-                }
-            }
+        guard let procToKill, !hasTerminated else { return }
+        procToKill.terminate()
+        let pid = procToKill.processIdentifier
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self, !self.hasTerminated, pid > 0 else { return }
+            kill(pid, SIGKILL)
         }
     }
 
@@ -263,28 +289,8 @@ public final class ProcessRunner: Sendable {
                 let stdoutHandle = stdoutPipe.fileHandleForReading
                 let stderrHandle = stderrPipe.fileHandleForReading
 
-                ioGroup.enter()
-                DispatchQueue.global(qos: .userInitiated).async {
-                    while true {
-                        let data = stdoutHandle.availableData
-                        if data.isEmpty { break }
-                        state.appendStdout(data)
-                    }
-                    state.flushRemainingStdoutLine()
-                    ioGroup.leave()
-                }
-
-                ioGroup.enter()
-                DispatchQueue.global(qos: .userInitiated).async {
-                    while true {
-                        let data = stderrHandle.availableData
-                        if data.isEmpty { break }
-                        state.appendStderr(data)
-                    }
-                    ioGroup.leave()
-                }
-
                 process.terminationHandler = { terminatedProcess in
+                    state.markTerminated()
                     ioGroup.notify(queue: .global(qos: .userInitiated)) {
                         try? stdoutHandle.close()
                         try? stderrHandle.close()
@@ -304,17 +310,128 @@ public final class ProcessRunner: Sendable {
 
                 do {
                     try process.run()
-                    state.processDidLaunch()
                 } catch {
                     try? stdoutHandle.close()
                     try? stderrHandle.close()
                     if state.tryClaimResume() {
                         continuation.resume(throwing: ProcessError.launchFailed(error.localizedDescription))
                     }
+                    return
                 }
+
+                ioGroup.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    do {
+                        while let data = try stdoutHandle.read(upToCount: 65_536), !data.isEmpty {
+                            state.appendStdout(data)
+                        }
+                    } catch {}
+                    state.flushRemainingStdoutLine()
+                    ioGroup.leave()
+                }
+
+                ioGroup.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    do {
+                        while let data = try stderrHandle.read(upToCount: 65_536), !data.isEmpty {
+                            state.appendStderr(data)
+                        }
+                    } catch {}
+                    ioGroup.leave()
+                }
+
+                state.processDidLaunch()
             }
         } onCancel: {
             state.markCancelled()
         }
+    }
+}
+
+final class FFmpegProgressParser: @unchecked Sendable {
+    private let lock = NSLock()
+    private let startedAt = Date()
+    private var bytesWritten: Int64?
+    private var speedMultiplier: Double?
+    private var currentOutTimeUs: Double?
+    private var fallbackOutTimeMsAsUs: Double?
+
+    func parseLine(
+        _ line: String,
+        durationMicros: Double,
+        baseFraction: Double = 0.0,
+        sliceFraction: Double = 1.0,
+        stage: String,
+        current: Int,
+        total: Int
+    ) -> ExportProgress? {
+        lock.lock()
+        defer { lock.unlock() }
+
+        if line.hasPrefix("total_size=") {
+            let val = line.dropFirst("total_size=".count)
+            if let bytes = Int64(val) {
+                bytesWritten = bytes
+            }
+            return nil
+        }
+
+        if line.hasPrefix("speed=") {
+            let raw = line.dropFirst("speed=".count)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "x", with: "")
+            if let spd = Double(raw), spd.isFinite, spd > 0 {
+                speedMultiplier = spd
+            }
+            return nil
+        }
+
+        if line.hasPrefix("out_time_us=") {
+            if let us = Double(line.dropFirst("out_time_us=".count)), us.isFinite {
+                currentOutTimeUs = us
+            }
+            return nil
+        }
+
+        if line.hasPrefix("out_time_ms=") {
+            if let ms = Double(line.dropFirst("out_time_ms=".count)), ms.isFinite {
+                fallbackOutTimeMsAsUs = ms
+            }
+            return nil
+        }
+
+        guard line == "progress=continue" || line == "progress=end" else {
+            return nil
+        }
+
+        let resolvedUs = currentOutTimeUs ?? fallbackOutTimeMsAsUs ?? 0
+        currentOutTimeUs = nil
+        fallbackOutTimeMsAsUs = nil
+
+        let safeDurationUs = max(1.0, durationMicros)
+        let localFraction = line == "progress=end"
+            ? 1.0
+            : min(1.0, max(0.0, resolvedUs / safeDurationUs))
+        let fraction = min(1.0, max(baseFraction, baseFraction + localFraction * sliceFraction))
+
+        let elapsed = Date().timeIntervalSince(startedAt)
+        let eta: Double?
+        if fraction >= 0.05 && fraction < 0.99 && elapsed >= 0.5 {
+            let totalEstimated = elapsed / fraction
+            eta = max(0, totalEstimated - elapsed)
+        } else {
+            eta = nil
+        }
+
+        return ExportProgress(
+            fractionCompleted: fraction,
+            stageDescription: stage,
+            currentSegment: current,
+            totalSegments: total,
+            bytesWritten: bytesWritten,
+            speedMultiplier: speedMultiplier,
+            elapsedSeconds: elapsed,
+            estimatedRemainingSeconds: eta
+        )
     }
 }

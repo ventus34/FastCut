@@ -141,6 +141,7 @@ public enum ExportBlockingIssue: Equatable, Sendable {
     case incompatibleStreamForContainer(streamType: String, codec: String, container: String)
     case noAudioStreamsSelected
     case smartCutUnsupported(String)
+    case externalTrackUnsupported(String)
 
     public var message: String {
         switch self {
@@ -168,6 +169,8 @@ public enum ExportBlockingIssue: Equatable, Sendable {
             return "No audio streams are available or selected for audio extraction."
         case .smartCutUnsupported(let reason):
             return "Experimental Smart Cut unavailable: \(reason)"
+        case .externalTrackUnsupported(let reason):
+            return "External track error: \(reason)"
         }
     }
 
@@ -195,6 +198,8 @@ public enum ExportBlockingIssue: Equatable, Sendable {
             return "Select at least one audio stream or use a source file with audio."
         case .smartCutUnsupported:
             return "Use lossless Stream Copy mode instead."
+        case .externalTrackUnsupported:
+            return "Choose a compatible audio/subtitle file or clear the external track."
         }
     }
 }
@@ -214,6 +219,13 @@ public struct ExportPlan: Equatable, Sendable {
     public let plannedOutputDuration: CMTime
     public let estimatedOutputBytes: Int64?
     public let smartCutSummary: SmartCutSummary?
+    public let rotationDegreesOverride: Int?
+    public let stripMetadata: Bool
+    public let externalAudioURL: URL?
+    public let replaceSourceAudioWithExternal: Bool
+    public let externalSubtitleURL: URL?
+    public let segmentLabels: [String?]
+    public let usesCustomOrder: Bool
 
     public init(
         sourceURL: URL,
@@ -229,7 +241,14 @@ public struct ExportPlan: Equatable, Sendable {
         requestedOutputDuration: CMTime,
         plannedOutputDuration: CMTime,
         estimatedOutputBytes: Int64? = nil,
-        smartCutSummary: SmartCutSummary? = nil
+        smartCutSummary: SmartCutSummary? = nil,
+        rotationDegreesOverride: Int? = nil,
+        stripMetadata: Bool = false,
+        externalAudioURL: URL? = nil,
+        replaceSourceAudioWithExternal: Bool = false,
+        externalSubtitleURL: URL? = nil,
+        segmentLabels: [String?] = [],
+        usesCustomOrder: Bool = false
     ) {
         self.sourceURL = sourceURL
         self.outputURL = outputURL
@@ -245,6 +264,13 @@ public struct ExportPlan: Equatable, Sendable {
         self.plannedOutputDuration = plannedOutputDuration
         self.estimatedOutputBytes = estimatedOutputBytes
         self.smartCutSummary = smartCutSummary
+        self.rotationDegreesOverride = rotationDegreesOverride
+        self.stripMetadata = stripMetadata
+        self.externalAudioURL = externalAudioURL
+        self.replaceSourceAudioWithExternal = replaceSourceAudioWithExternal
+        self.externalSubtitleURL = externalSubtitleURL
+        self.segmentLabels = segmentLabels
+        self.usesCustomOrder = usesCustomOrder
     }
 
     public var canExport: Bool {

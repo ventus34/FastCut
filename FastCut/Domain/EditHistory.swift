@@ -3,16 +3,22 @@ import Foundation
 
 public struct EditSnapshot: Equatable, Sendable {
     public let segments: [VideoSegment]
+    public let segmentOrder: [UUID]?
     public let markA: CMTime?
     public let markB: CMTime?
+    public let rotationDeltaDegrees: Int
+    public let stripMetadata: Bool
     public let actionDescription: String
     private let sourceRange: CMTimeRange
     private let hasEdits: Bool
 
     public init(session: EditSession, actionDescription: String) {
         self.segments = session.segments
+        self.segmentOrder = session.segmentOrder
         self.markA = session.markA
         self.markB = session.markB
+        self.rotationDeltaDegrees = session.rotationDeltaDegrees
+        self.stripMetadata = session.stripMetadata
         self.actionDescription = actionDescription
         self.sourceRange = session.sourceRange
         self.hasEdits = session.hasEdits
@@ -21,15 +27,21 @@ public struct EditSnapshot: Equatable, Sendable {
     fileprivate func restore(in session: inout EditSession) {
         if CMTimeRangeEqual(sourceRange, session.sourceRange) {
             session.segments = segments
+            session.segmentOrder = segmentOrder
         } else if hasEdits {
-            session.segments = EditSession.normalize(segments, within: session.sourceRange)
+            session.segments = EditSession.normalize(segments, within: session.sourceRange, mergeAdjacent: false)
+            session.segmentOrder = segmentOrder
         } else if session.duration > .zero {
             session.segments = [VideoSegment(sourceRange: session.sourceRange)]
+            session.segmentOrder = nil
         } else {
             session.segments = []
+            session.segmentOrder = nil
         }
         session.markA = markA?.clamped(to: session.sourceRange)
         session.markB = markB?.clamped(to: session.sourceRange)
+        session.rotationDeltaDegrees = rotationDeltaDegrees
+        session.stripMetadata = stripMetadata
     }
 }
 

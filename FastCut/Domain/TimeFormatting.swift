@@ -45,14 +45,16 @@ public struct Rational: Equatable, Hashable, Sendable, CustomStringConvertible {
 
     public func cmTime(forTicks ticks: Int64) -> CMTime {
         guard denominator > 0 else { return .invalid }
-        let clampedDen = Int32(clamping: denominator)
-        if numerator == 1 {
-            return CMTime(value: ticks, timescale: clampedDen)
-        }
-        // Avoid overflow when multiplying ticks * numerator
-        let (scaled, overflow) = ticks.multipliedReportingOverflow(by: numerator)
-        if !overflow {
-            return CMTime(value: scaled, timescale: clampedDen)
+        if denominator <= Int64(Int32.max) {
+            let clampedDen = Int32(denominator)
+            if numerator == 1 {
+                return CMTime(value: ticks, timescale: clampedDen)
+            }
+            // Avoid overflow when multiplying ticks * numerator
+            let (scaled, overflow) = ticks.multipliedReportingOverflow(by: numerator)
+            if !overflow {
+                return CMTime(value: scaled, timescale: clampedDen)
+            }
         }
         let seconds = Double(ticks) * (Double(numerator) / Double(denominator))
         return CMTime(seconds: seconds, preferredTimescale: 90_000)
@@ -119,5 +121,32 @@ public enum TimeFormatting {
         // High-precision decimal representation derived directly from rational CMTime
         let clamped = max(0.0, Double(time.value) / Double(time.timescale))
         return String(format: "%.6f", clamped)
+    }
+
+    public static func parseTimecode(_ text: String) -> CMTime? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let normalized = trimmed.replacingOccurrences(of: ",", with: ".")
+        let parts = normalized.split(separator: ":", omittingEmptySubsequences: false)
+        guard !parts.isEmpty, parts.count <= 3 else { return nil }
+
+        let totalSeconds: Double
+        switch parts.count {
+        case 1:
+            guard let s = Double(parts[0]), s.isFinite, s >= 0 else { return nil }
+            totalSeconds = s
+        case 2:
+            guard let m = Double(parts[0]), let s = Double(parts[1]),
+                  m.isFinite, s.isFinite, m >= 0, s >= 0 else { return nil }
+            totalSeconds = m * 60.0 + s
+        case 3:
+            guard let h = Double(parts[0]), let m = Double(parts[1]), let s = Double(parts[2]),
+                  h.isFinite, m.isFinite, s.isFinite, h >= 0, m >= 0, s >= 0 else { return nil }
+            totalSeconds = h * 3600.0 + m * 60.0 + s
+        default:
+            return nil
+        }
+
+        return CMTime(seconds: totalSeconds, preferredTimescale: 60_000)
     }
 }

@@ -71,6 +71,19 @@ public struct MergePlanner: Sendable {
         var totalDuration = CMTime.zero
         var totalBytes: Int64 = 0
         var hasSizes = true
+        let resolvedExt = resolveExtension(outputURL: outputURL, firstClip: clips.first)
+        let targetContainer = OutputContainer(rawValue: resolvedExt)
+
+        if targetContainer == nil {
+            issues.append(
+                MergeCompatibilityIssue(
+                    clipIndex: 0,
+                    clipName: outputURL.lastPathComponent,
+                    message: "Output container “.\(resolvedExt)” is not supported for lossless merge.",
+                    isBlocking: true
+                )
+            )
+        }
 
         if let (_, _, refInfo) = probedClips.first {
             guard let refVideo = refInfo.primaryVideo else {
@@ -85,11 +98,36 @@ public struct MergePlanner: Sendable {
                 return MergePlan(
                     clips: clips,
                     outputURL: outputURL,
-                    containerExtension: resolveExtension(outputURL: outputURL, firstClip: clips.first),
+                    containerExtension: resolvedExt,
                     totalDuration: .zero,
                     estimatedOutputBytes: nil,
                     issues: issues
                 )
+            }
+
+            if let targetContainer {
+                if !targetContainer.supportedVideoCodecs.contains(refVideo.codecName.lowercased()) {
+                    issues.append(
+                        MergeCompatibilityIssue(
+                            clipIndex: 0,
+                            clipName: refInfo.url.lastPathComponent,
+                            message: "Video codec \(refVideo.displayCodecName) is incompatible with \(targetContainer.displayName).",
+                            isBlocking: true
+                        )
+                    )
+                }
+                for (aIdx, refAudio) in refInfo.audioStreams.enumerated() {
+                    if !targetContainer.supportedAudioCodecs.contains(refAudio.codecName.lowercased()) {
+                        issues.append(
+                            MergeCompatibilityIssue(
+                                clipIndex: 0,
+                                clipName: refInfo.url.lastPathComponent,
+                                message: "Audio track #\(aIdx + 1) (\(refAudio.displayCodecName)) is incompatible with \(targetContainer.displayName).",
+                                isBlocking: true
+                            )
+                        )
+                    }
+                }
             }
 
             for (index, clip, info) in probedClips {
@@ -129,6 +167,17 @@ public struct MergePlanner: Sendable {
                             clipIndex: index,
                             clipName: clip.url.lastPathComponent,
                             message: "Resolution mismatch (\(v.width)×\(v.height) vs \(refVideo.width)×\(refVideo.height)).",
+                            isBlocking: true
+                        )
+                    )
+                }
+
+                if (v.rotationDegrees - refVideo.rotationDegrees) % 360 != 0 {
+                    issues.append(
+                        MergeCompatibilityIssue(
+                            clipIndex: index,
+                            clipName: clip.url.lastPathComponent,
+                            message: "Rotation differs (\(v.rotationDegrees)° vs \(refVideo.rotationDegrees)°).",
                             isBlocking: true
                         )
                     )
@@ -235,13 +284,24 @@ public struct MergePlanner: Sendable {
                         )
                     )
                 }
+
+                if !info.auxiliaryStreams.isEmpty {
+                    issues.append(
+                        MergeCompatibilityIssue(
+                            clipIndex: index,
+                            clipName: clip.url.lastPathComponent,
+                            message: "Subtitle/auxiliary streams (\(info.auxiliaryStreams.count)) will be omitted during merge.",
+                            isBlocking: false
+                        )
+                    )
+                }
             }
         }
 
         return MergePlan(
             clips: clips,
             outputURL: outputURL,
-            containerExtension: resolveExtension(outputURL: outputURL, firstClip: clips.first),
+            containerExtension: resolvedExt,
             totalDuration: totalDuration,
             estimatedOutputBytes: hasSizes ? totalBytes : nil,
             issues: issues

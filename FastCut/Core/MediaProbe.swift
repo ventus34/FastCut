@@ -37,6 +37,7 @@ public final class MediaProbe: Sendable {
             "-print_format", "json",
             "-show_format",
             "-show_streams",
+            "-show_chapters",
             url.path
         ]
 
@@ -140,6 +141,23 @@ public final class MediaProbe: Sendable {
             resolvedDuration = .zero
         }
 
+        let chapters: [ChapterInfo] = (decoded.chapters ?? []).enumerated().compactMap { idx, raw in
+            guard let rawStart = parseCMTime(secondsString: raw.startTime),
+                  let rawEnd = parseCMTime(secondsString: raw.endTime) else {
+                return nil
+            }
+            let start = max(.zero, CMTimeSubtract(rawStart, formatStart))
+            let end = max(start, CMTimeSubtract(rawEnd, formatStart))
+            guard end > start else { return nil }
+            let trimmedTitle = raw.tags?.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return ChapterInfo(
+                id: raw.id ?? idx,
+                start: start,
+                end: end,
+                title: (trimmedTitle?.isEmpty == false) ? trimmedTitle : nil
+            )
+        }
+
         return MediaInfo(
             url: url,
             formatName: formatName,
@@ -150,7 +168,8 @@ public final class MediaProbe: Sendable {
             bitRate: bitRate,
             videoStreams: videoStreams,
             audioStreams: audioStreams,
-            auxiliaryStreams: auxiliaryStreams
+            auxiliaryStreams: auxiliaryStreams,
+            chapters: chapters
         )
     }
 
@@ -319,6 +338,21 @@ private struct RawSubtitlePackets: Decodable {
 private struct RawProbeOutput: Decodable {
     let streams: [RawStream]?
     let format: RawFormat?
+    let chapters: [RawChapter]?
+}
+
+private struct RawChapter: Decodable {
+    let id: Int?
+    let startTime: String?
+    let endTime: String?
+    let tags: RawTags?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case startTime = "start_time"
+        case endTime = "end_time"
+        case tags
+    }
 }
 
 private struct RawFormat: Decodable {

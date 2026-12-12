@@ -10,9 +10,21 @@ public enum PlaybackStatus: Equatable, Sendable {
     case failed(String)
 }
 
+public struct PreviewAudioTrack: Identifiable, Equatable, Sendable {
+    public let id: Int
+    public let displayName: String
+
+    public init(id: Int, displayName: String) {
+        self.id = id
+        self.displayName = displayName
+    }
+}
+
 @Observable
 @MainActor
 public final class PlaybackController {
+    public static let supportedRates: [Float] = [0.25, 0.5, 1.0, 1.5, 2.0, 4.0]
+
     public let player = AVPlayer()
 
     public private(set) var status: PlaybackStatus = .idle
@@ -21,6 +33,25 @@ public final class PlaybackController {
     public private(set) var currentTime: CMTime = .zero
     public private(set) var duration: CMTime = .zero
     public private(set) var nominalFrameDuration: CMTime = CMTime(value: 1, timescale: 30)
+    public private(set) var playbackRate: Float = 1.0
+    public private(set) var availableAudioOptions: [PreviewAudioTrack] = []
+    public private(set) var selectedPreviewAudioIndex: Int = 0
+
+    public var isMuted: Bool = false {
+        didSet {
+            player.isMuted = isMuted
+        }
+    }
+
+    public var volume: Float = 1.0 {
+        didSet {
+            let clamped = min(1.0, max(0.0, volume))
+            if clamped != volume {
+                volume = clamped
+            }
+            player.volume = clamped
+        }
+    }
 
     public var skipRemovedDuringPlayback: Bool = false
     public var keptSegmentsProvider: (() -> [VideoSegment])?
@@ -28,14 +59,17 @@ public final class PlaybackController {
 
     private var loadGeneration: Int = 0
     private var loadTask: Task<Void, Never>?
+    private var stepSyncTask: Task<Void, Never>?
     private var timeObserverToken: Any?
     private var endObserverToken: NSObjectProtocol?
     private var itemStatusObservation: NSKeyValueObservation?
     private var rateObservation: NSKeyValueObservation?
+    private var audibleGroup: AVMediaSelectionGroup?
 
     private var isSeeking = false
     private var pendingSeekTime: CMTime?
     private var pendingSeekExact = true
+    private var pendingPlayAfterSeek = false
     private var lastSkipJumpDate: Date = .distantPast
 
     public init() {
@@ -43,10 +77,11 @@ public final class PlaybackController {
         observePlayerRate()
     }
 
-    public func load(url: URL) {
+    public func load(url: URL, initialTime: CMTime? = nil) {
         loadGeneration += 1
         let generation = loadGeneration
         loadTask?.cancel()
+        stepSyncTask?.cancel()
         cleanupItemObservers()
 
         player.pause()
@@ -54,10 +89,15 @@ public final class PlaybackController {
         status = .loading
         isPlaying = false
         isPreviewOnly = false
-        currentTime = .zero
+        currentTime = initialTime?.isValidNumeric == true ? initialTime! : .zero
         duration = .zero
-        pendingSeekTime = nil
+        pendingSeekTime = initialTime?.isValidNumeric == true && initialTime! > .zero ? initialTime : nil
+        pendingSeekExact = true
+        pendingPlayAfterSeek = false
         isSeeking = false
+        availableAudioOptions = []
+        selectedPreviewAudioIndex = 0
+        audibleGroup = nil
 
         loadTask = Task { [weak self] in
             guard let self else { return }
@@ -80,12 +120,26 @@ public final class PlaybackController {
                     }
                 }
 
+                let group = try? await asset.loadMediaSelectionGroup(for: .audible)
                 guard !Task.isCancelled, self.loadGeneration == generation else { return }
 
                 let item = AVPlayerItem(asset: asset)
+                self.audibleGroup = group
+                if let group {
+                    self.availableAudioOptions = group.options.enumerated().map { idx, opt in
+                        PreviewAudioTrack(id: idx, displayName: opt.displayName)
+                    }
+                    if let currentSelection = item.currentMediaSelection.selectedMediaOption(in: group),
+                       let selectedIdx = group.options.firstIndex(of: currentSelection) {
+                        self.selectedPreviewAudioIndex = selectedIdx
+                    }
+                }
+
                 self.duration = assetDuration.isValidNumeric ? assetDuration : .zero
                 self.attachItemObservers(to: item, generation: generation)
                 self.player.replaceCurrentItem(with: item)
+                self.player.isMuted = self.isMuted
+                self.player.volume = self.volume
                 self.performPendingSeek()
                 self.installPeriodicTimeObserver(generation: generation)
             } catch {
@@ -95,9 +149,10 @@ public final class PlaybackController {
         }
     }
 
-    public func configurePreviewOnly(duration: CMTime, nominalFPS: Double?) {
+    public func configurePreviewOnly(duration: CMTime, nominalFPS: Double?, initialTime: CMTime = .zero) {
         loadGeneration += 1
         loadTask?.cancel()
+        stepSyncTask?.cancel()
         cleanupItemObservers()
 
         player.pause()
@@ -105,14 +160,19 @@ public final class PlaybackController {
         isPlaying = false
         isPreviewOnly = true
         pendingSeekTime = nil
+        pendingPlayAfterSeek = false
         isSeeking = false
+        availableAudioOptions = []
+        selectedPreviewAudioIndex = 0
+        audibleGroup = nil
         self.duration = duration.isValidNumeric ? duration : .zero
         if let nominalFPS, nominalFPS > 0 {
             self.nominalFrameDuration = CMTime(seconds: 1.0 / nominalFPS, preferredTimescale: 60_000)
         }
-        currentTime = .zero
+        let clampedInitial = initialTime.isValidNumeric ? clampToDuration(initialTime) : .zero
+        currentTime = clampedInitial
         status = .ready
-        onPreviewTimeChanged?(.zero)
+        onPreviewTimeChanged?(clampedInitial)
     }
 
     public func togglePlayPause() {
@@ -129,26 +189,85 @@ public final class PlaybackController {
     public func play() {
         guard status == .ready, !isPreviewOnly else { return }
 
+        var seekTarget: CMTime?
         if skipRemovedDuringPlayback, let segments = keptSegmentsProvider?(), !segments.isEmpty {
             if let nextRange = Self.nextKeptRange(atOrAfter: currentTime, in: segments) {
                 if CMTimeCompare(currentTime, nextRange.start) < 0 {
-                    seek(to: nextRange.start, exact: true)
+                    seekTarget = nextRange.start
                 }
             } else if let firstStart = segments.first?.start {
-                seek(to: firstStart, exact: true)
+                seekTarget = firstStart
             }
         } else if duration.isValidNumeric, duration > .zero,
                   CMTimeCompare(currentTime, CMTimeSubtract(duration, CMTime(value: 20, timescale: 1000))) >= 0 {
-            seek(to: .zero, exact: true)
+            seekTarget = .zero
         }
 
-        player.play()
+        if let seekTarget {
+            lastSkipJumpDate = Date()
+            pendingPlayAfterSeek = true
+            isPlaying = true
+            seek(to: seekTarget, exact: true)
+            return
+        }
+
+        player.playImmediately(atRate: playbackRate)
         isPlaying = true
     }
 
     public func pause() {
+        pendingPlayAfterSeek = false
         player.pause()
         isPlaying = false
+    }
+
+    public func setPlaybackRate(_ newRate: Float) {
+        let clamped = Self.supportedRates.min(by: { abs($0 - newRate) < abs($1 - newRate) }) ?? 1.0
+        playbackRate = clamped
+        if isPlaying && !isPreviewOnly {
+            player.rate = clamped
+        }
+    }
+
+    public func increasePlaybackRate() {
+        guard status == .ready, !isPreviewOnly else { return }
+        if !isPlaying {
+            playbackRate = 1.0
+            play()
+            return
+        }
+        if let currentIdx = Self.supportedRates.firstIndex(of: playbackRate),
+           currentIdx + 1 < Self.supportedRates.count {
+            setPlaybackRate(Self.supportedRates[currentIdx + 1])
+        }
+    }
+
+    public func decreasePlaybackRate() {
+        guard status == .ready, !isPreviewOnly else { return }
+        if let currentIdx = Self.supportedRates.firstIndex(of: playbackRate), currentIdx > 0 {
+            setPlaybackRate(Self.supportedRates[currentIdx - 1])
+        }
+        if !isPlaying {
+            play()
+        }
+    }
+
+    public func resetPlaybackRate() {
+        setPlaybackRate(1.0)
+    }
+
+    public func toggleMute() {
+        isMuted.toggle()
+    }
+
+    public func selectPreviewAudioTrack(at index: Int) {
+        guard let item = player.currentItem,
+              let group = audibleGroup,
+              index >= 0, index < group.options.count else {
+            return
+        }
+        item.select(group.options[index], in: group)
+        selectedPreviewAudioIndex = index
     }
 
     public func seek(to time: CMTime, exact: Bool = true) {
@@ -176,13 +295,17 @@ public final class PlaybackController {
 
         if !isPreviewOnly, let item = player.currentItem {
             if (count > 0 && item.canStepForward) || (count < 0 && item.canStepBackward) {
+                let generation = loadGeneration
+                stepSyncTask?.cancel()
                 item.step(byCount: count)
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    try? await Task.sleep(for: .milliseconds(16))
-                    let t = self.player.currentTime()
-                    if t.isValidNumeric {
-                        self.currentTime = self.clampToDuration(t)
+                stepSyncTask = Task { @MainActor [weak self] in
+                    for delayMs in [16, 48] {
+                        try? await Task.sleep(for: .milliseconds(delayMs))
+                        guard let self, !Task.isCancelled, self.loadGeneration == generation else { return }
+                        let t = self.player.currentTime()
+                        if t.isValidNumeric {
+                            self.currentTime = self.clampToDuration(t)
+                        }
                     }
                 }
                 return
@@ -214,6 +337,7 @@ public final class PlaybackController {
     public func shutdown() {
         loadGeneration += 1
         loadTask?.cancel()
+        stepSyncTask?.cancel()
         cleanupItemObservers()
         rateObservation?.invalidate()
         rateObservation = nil
@@ -266,6 +390,7 @@ public final class PlaybackController {
 
     private func performSeek(to target: CMTime, exact: Bool) {
         isSeeking = true
+        stepSyncTask?.cancel()
         let generation = loadGeneration
         let tolerance: CMTime = exact ? .zero : CMTime(value: 1, timescale: 30)
         player.seek(to: target, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] _ in
@@ -278,6 +403,11 @@ public final class PlaybackController {
                     let actual = self.player.currentTime()
                     if actual.isValidNumeric {
                         self.currentTime = self.clampToDuration(actual)
+                    }
+                    if self.pendingPlayAfterSeek {
+                        self.pendingPlayAfterSeek = false
+                        self.player.playImmediately(atRate: self.playbackRate)
+                        self.isPlaying = true
                     }
                 }
             }
@@ -301,7 +431,10 @@ public final class PlaybackController {
     private func observePlayerRate() {
         rateObservation = player.observe(\.rate, options: [.new]) { [weak self] player, _ in
             Task { @MainActor [weak self] in
-                self?.isPlaying = player.rate > 0
+                guard let self else { return }
+                if !self.pendingPlayAfterSeek {
+                    self.isPlaying = player.rate > 0
+                }
             }
         }
     }

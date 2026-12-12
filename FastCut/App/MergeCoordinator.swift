@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
 @MainActor
 public final class MergeCoordinator {
     public var isShowingSheet: Bool = false
+    public var isDropTargeted: Bool = false
     public private(set) var clips: [MergeClip] = []
     public private(set) var plan: MergePlan?
     public private(set) var isMerging: Bool = false
@@ -34,9 +35,22 @@ public final class MergeCoordinator {
         error = nil
         progress = nil
         if clips.isEmpty, let initialURL {
-            clips = [MergeClip(url: initialURL, mediaInfo: initialMediaInfo)]
+            let clip = MergeClip(url: initialURL.standardizedFileURL, mediaInfo: initialMediaInfo)
+            clips = [clip]
+            if initialMediaInfo == nil {
+                probeClip(id: clip.id, url: clip.url)
+            }
         }
         refreshPlan()
+        isShowingSheet = true
+    }
+
+    public func openSheet(with urls: [URL]) {
+        guard !isMerging else { return }
+        error = nil
+        progress = nil
+        clips = []
+        addClips(urls: urls)
         isShowingSheet = true
     }
 
@@ -52,34 +66,56 @@ public final class MergeCoordinator {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = true
         var types: [UTType] = [.mpeg4Movie, .quickTimeMovie, .movie, .audiovisualContent]
-        if let mkv = UTType(filenameExtension: "mkv") { types.append(mkv) }
+        for ext in ["mkv", "webm", "ts", "mts"] {
+            if let ut = UTType(filenameExtension: ext) {
+                types.append(ut)
+            }
+        }
         panel.allowedContentTypes = types
         panel.message = "Select compatible video clips to join losslessly"
         panel.prompt = "Add Clips"
 
         guard panel.runModal() == .OK else { return }
-        for url in panel.urls {
-            let clip = MergeClip(url: url.standardizedFileURL)
+        addClips(urls: panel.urls)
+    }
+
+    public func addClips(urls: [URL]) {
+        for url in urls {
+            let standardized = url.standardizedFileURL
+            let clip = MergeClip(url: standardized)
             clips.append(clip)
-            probeClip(id: clip.id, url: clip.url)
+            probeClip(id: clip.id, url: standardized)
         }
         refreshPlan()
     }
 
+    public func clearClips() {
+        guard !isMerging else { return }
+        clips.removeAll()
+        refreshPlan()
+    }
+
     public func removeClip(id: UUID) {
+        guard !isMerging else { return }
         clips.removeAll { $0.id == id }
         refreshPlan()
     }
 
     public func moveClipUp(id: UUID) {
-        guard let idx = clips.firstIndex(where: { $0.id == id }), idx > 0 else { return }
+        guard !isMerging, let idx = clips.firstIndex(where: { $0.id == id }), idx > 0 else { return }
         clips.swapAt(idx, idx - 1)
         refreshPlan()
     }
 
     public func moveClipDown(id: UUID) {
-        guard let idx = clips.firstIndex(where: { $0.id == id }), idx < clips.count - 1 else { return }
+        guard !isMerging, let idx = clips.firstIndex(where: { $0.id == id }), idx < clips.count - 1 else { return }
         clips.swapAt(idx, idx + 1)
+        refreshPlan()
+    }
+
+    public func moveClips(fromOffsets source: IndexSet, toOffset destination: Int) {
+        guard !isMerging else { return }
+        clips.move(fromOffsets: source, toOffset: destination)
         refreshPlan()
     }
 
@@ -120,9 +156,12 @@ public final class MergeCoordinator {
     }
 
     public func chooseDestinationAndMerge(
+        exportQueue: ExportJobQueue? = nil,
+        runInBackground: Bool = false,
         onSuccess: @escaping @MainActor (URL) -> Void,
         onCancel: @escaping @MainActor () -> Void
     ) {
+        guard !isMerging else { return }
         refreshPlan()
         guard let initialPlan = plan, initialPlan.canMerge, let first = clips.first else {
             error = plan?.blockingIssues.first?.message
@@ -151,6 +190,13 @@ public final class MergeCoordinator {
             return
         }
         plan = finalPlan
+
+        if runInBackground, let exportQueue {
+            exportQueue.enqueueMerge(plan: finalPlan)
+            isShowingSheet = false
+            onSuccess(outURL)
+            return
+        }
 
         error = nil
         isMerging = true

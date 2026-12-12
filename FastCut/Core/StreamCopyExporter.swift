@@ -77,71 +77,6 @@ public enum StreamCopyExportError: Error, LocalizedError, Sendable {
     }
 }
 
-private final class FFmpegProgressParser: @unchecked Sendable {
-    private let lock = NSLock()
-    private let startedAt = Date()
-    private var bytesWritten: Int64?
-    private var speedMultiplier: Double?
-
-    func parse(line: String, fraction: Double, stage: String, current: Int, total: Int) -> ExportProgress? {
-        lock.lock()
-        defer { lock.unlock() }
-
-        if line.hasPrefix("total_size=") {
-            let val = line.dropFirst("total_size=".count)
-            if let bytes = Int64(val) {
-                bytesWritten = bytes
-            }
-            return nil
-        }
-
-        if line.hasPrefix("speed=") {
-            let raw = line.dropFirst("speed=".count)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .replacingOccurrences(of: "x", with: "")
-            if let spd = Double(raw), spd.isFinite, spd > 0 {
-                speedMultiplier = spd
-            }
-            return nil
-        }
-
-        guard let outUs = Self.parseOutTimeMicros(line) else {
-            return nil
-        }
-
-        let elapsed = Date().timeIntervalSince(startedAt)
-        let eta: Double?
-        if fraction >= 0.05 && fraction < 0.99 && elapsed >= 0.5 {
-            let totalEstimated = elapsed / fraction
-            eta = max(0, totalEstimated - elapsed)
-        } else {
-            eta = nil
-        }
-
-        _ = outUs
-        return ExportProgress(
-            fractionCompleted: fraction,
-            stageDescription: stage,
-            currentSegment: current,
-            totalSegments: total,
-            bytesWritten: bytesWritten,
-            speedMultiplier: speedMultiplier,
-            elapsedSeconds: elapsed,
-            estimatedRemainingSeconds: eta
-        )
-    }
-
-    static func parseOutTimeMicros(_ line: String) -> Double? {
-        if line.hasPrefix("out_time_us=") {
-            return Double(line.dropFirst("out_time_us=".count))
-        }
-        if line.hasPrefix("out_time_ms=") {
-            return Double(line.dropFirst("out_time_ms=".count))
-        }
-        return nil
-    }
-}
-
 public final class StreamCopyExporter: Sendable {
     private let runner: ProcessRunner
     private let probe: MediaProbe
@@ -168,7 +103,9 @@ public final class StreamCopyExporter: Sendable {
         sourceRange: CMTimeRange,
         streamIndices: [Int],
         containerExtension: String,
-        sourceVideo: VideoStreamInfo? = nil
+        sourceVideo: VideoStreamInfo? = nil,
+        rotationDegreesOverride: Int? = nil,
+        stripMetadata: Bool = false
     ) -> [String] {
         var args = ["-nostdin", "-hide_banner", "-y"]
         let targetContainer = outputURL.pathExtension.lowercased()
@@ -176,6 +113,10 @@ public final class StreamCopyExporter: Sendable {
 
         let trimStart = CMTimeCompare(segment.actualRange.start, CMTimeAdd(sourceRange.start, .fastCutTolerance)) > 0
         let trimEnd = CMTimeCompare(segment.actualRange.end, CMTimeSubtract(sourceRange.end, .fastCutTolerance)) < 0
+
+        if let rotationDegreesOverride, usesEditLists {
+            args.append(contentsOf: ["-display_rotation:v:0", "\(rotationDegreesOverride)"])
+        }
 
         if trimStart {
             args.append(contentsOf: ["-ss", TimeFormatting.formatFFmpegSeconds(segment.actualRange.start)])
@@ -193,7 +134,7 @@ public final class StreamCopyExporter: Sendable {
 
         args.append(contentsOf: [
             "-c", "copy",
-            "-map_metadata", "0",
+            "-map_metadata", stripMetadata ? "-1" : "0",
             "-avoid_negative_ts", usesEditLists ? "disabled" : "make_zero"
         ])
 
@@ -234,7 +175,8 @@ public final class StreamCopyExporter: Sendable {
         segment: PlannedSegment,
         sourceRange: CMTimeRange,
         audioStreamIndices: [Int],
-        containerExtension: String
+        containerExtension: String,
+        stripMetadata: Bool = false
     ) -> [String] {
         var args = ["-nostdin", "-hide_banner", "-y"]
 
@@ -258,7 +200,7 @@ public final class StreamCopyExporter: Sendable {
 
         args.append(contentsOf: [
             "-c:a", "copy",
-            "-map_metadata", "0",
+            "-map_metadata", stripMetadata ? "-1" : "0",
             "-avoid_negative_ts", "make_zero"
         ])
 
@@ -276,7 +218,8 @@ public final class StreamCopyExporter: Sendable {
         segment: PlannedSegment,
         sourceRange: CMTimeRange,
         streamIndices: [Int],
-        sourceVideo: VideoStreamInfo? = nil
+        sourceVideo: VideoStreamInfo? = nil,
+        stripMetadata: Bool = false
     ) -> [String] {
         singleSegmentArguments(
             sourceURL: sourceURL,
@@ -285,7 +228,9 @@ public final class StreamCopyExporter: Sendable {
             sourceRange: sourceRange,
             streamIndices: streamIndices,
             containerExtension: "",
-            sourceVideo: sourceVideo
+            sourceVideo: sourceVideo,
+            rotationDegreesOverride: nil,
+            stripMetadata: stripMetadata
         )
     }
 
@@ -293,10 +238,15 @@ public final class StreamCopyExporter: Sendable {
         concatListURL: URL,
         outputURL: URL,
         containerExtension: String,
-        sourceVideo: VideoStreamInfo? = nil
+        sourceVideo: VideoStreamInfo? = nil,
+        rotationDegreesOverride: Int? = nil,
+        stripMetadata: Bool = false
     ) -> [String] {
         var args = ["-nostdin", "-hide_banner", "-y"]
         let usesEditLists = ["mov", "mp4", "m4v"].contains(containerExtension)
+        if let rotationDegreesOverride, usesEditLists {
+            args.append(contentsOf: ["-display_rotation:v:0", "\(rotationDegreesOverride)"])
+        }
         if usesEditLists {
             // Concat can report the first audio preroll packet as the input start.
             // Keep the segment timeline anchored to zero for the final edit list.
@@ -308,7 +258,7 @@ public final class StreamCopyExporter: Sendable {
             "-i", concatListURL.path,
             "-map", "0",
             "-c", "copy",
-            "-map_metadata", "0"
+            "-map_metadata", stripMetadata ? "-1" : "0"
         ]
         if usesEditLists {
             args += ["-avoid_negative_ts", "disabled"]
@@ -320,6 +270,76 @@ public final class StreamCopyExporter: Sendable {
 
         args += StreamCopyHDR.muxerArguments(container: containerExtension, video: sourceVideo)
         args.append(contentsOf: ["-progress", "pipe:1", "-nostats", outputURL.path])
+        return args
+    }
+
+    static func attachExternalTracksArguments(
+        videoURL: URL,
+        outputURL: URL,
+        externalAudioURL: URL?,
+        replaceSourceAudio: Bool,
+        externalSubtitleURL: URL?,
+        targetDuration: CMTime,
+        containerExtension: String,
+        sourceVideo: VideoStreamInfo?,
+        rotationDegreesOverride: Int?,
+        stripMetadata: Bool
+    ) -> [String] {
+        var args = ["-nostdin", "-hide_banner", "-y"]
+        let usesEditLists = ["mov", "mp4", "m4v"].contains(containerExtension)
+        if let rotationDegreesOverride, usesEditLists {
+            args.append(contentsOf: ["-display_rotation:v:0", "\(rotationDegreesOverride)"])
+        }
+        args.append(contentsOf: ["-i", videoURL.path])
+
+        var nextInput = 1
+        var extAudioInput: Int?
+        if let externalAudioURL {
+            args.append(contentsOf: ["-i", externalAudioURL.path])
+            extAudioInput = nextInput
+            nextInput += 1
+        }
+        var extSubInput: Int?
+        if let externalSubtitleURL {
+            args.append(contentsOf: ["-i", externalSubtitleURL.path])
+            extSubInput = nextInput
+            nextInput += 1
+        }
+
+        args.append(contentsOf: ["-map", "0:v:0"])
+        if !replaceSourceAudio {
+            args.append(contentsOf: ["-map", "0:a?"])
+        }
+        if let extAudioInput {
+            args.append(contentsOf: ["-map", "\(extAudioInput):a:0"])
+        }
+        args.append(contentsOf: ["-map", "0:s?"])
+        if let extSubInput {
+            args.append(contentsOf: ["-map", "\(extSubInput):s:0"])
+        }
+
+        args.append(contentsOf: ["-c:v", "copy", "-c:a", "copy"])
+        if extSubInput != nil {
+            if usesEditLists {
+                args.append(contentsOf: ["-c:s", "mov_text"])
+            } else if containerExtension == "webm" {
+                args.append(contentsOf: ["-c:s", "webvtt"])
+            } else {
+                args.append(contentsOf: ["-c:s", "copy"])
+            }
+        } else {
+            args.append(contentsOf: ["-c:s", "copy"])
+        }
+
+        args.append(contentsOf: ["-map_metadata", stripMetadata ? "-1" : "0"])
+        if targetDuration.isValidNumeric && targetDuration > .zero {
+            args.append(contentsOf: ["-t", TimeFormatting.formatFFmpegSeconds(targetDuration)])
+        }
+        if containerExtension == "mp4" || containerExtension == "m4v" {
+            args.append(contentsOf: ["-movflags", "+faststart"])
+        }
+        args += StreamCopyHDR.muxerArguments(container: containerExtension, video: sourceVideo)
+        args.append(outputURL.path)
         return args
     }
 
@@ -359,7 +379,7 @@ public final class StreamCopyExporter: Sendable {
         }
 
         let ext = plan.containerExtension.isEmpty ? "mp4" : plan.containerExtension
-        let streamIndices = plan.includedStreamIndices
+        let streamIndices = plan.includedStreamIndices.filter { $0 < 10_000 }
         let tracker = FFmpegProgressParser()
         let source: MediaInfo
         if let sourceMediaInfo {
@@ -383,6 +403,9 @@ public final class StreamCopyExporter: Sendable {
             )
         }
 
+        let needsExternalAttach = plan.operation != .extractAudio
+            && (plan.externalAudioURL != nil || plan.externalSubtitleURL != nil)
+        let tempCoreURL = tempDir.appendingPathComponent("core.\(ext)")
         let tempFinalURL = tempDir.appendingPathComponent("output.\(ext)")
 
         if plan.plannedSegments.count == 1, let single = plan.plannedSegments.first {
@@ -396,32 +419,38 @@ public final class StreamCopyExporter: Sendable {
             if plan.operation == .extractAudio {
                 args = Self.audioExtractArguments(
                     sourceURL: plan.sourceURL,
-                    outputURL: tempFinalURL,
+                    outputURL: tempCoreURL,
                     segment: single,
                     sourceRange: sourceRange,
                     audioStreamIndices: streamIndices,
-                    containerExtension: ext
+                    containerExtension: ext,
+                    stripMetadata: plan.stripMetadata
                 )
             } else {
                 args = Self.singleSegmentArguments(
                     sourceURL: plan.sourceURL,
-                    outputURL: tempFinalURL,
+                    outputURL: tempCoreURL,
                     segment: single,
                     sourceRange: sourceRange,
                     streamIndices: streamIndices,
                     containerExtension: ext,
-                    sourceVideo: sourceVideo
+                    sourceVideo: sourceVideo,
+                    rotationDegreesOverride: plan.rotationDegreesOverride,
+                    stripMetadata: plan.stripMetadata
                 )
             }
 
-            _ = try await runner.run(executableURL: ffmpeg, arguments: args) { line in
-                if let outUs = FFmpegProgressParser.parseOutTimeMicros(line) {
-                    let frac = min(0.92, max(0.02, (outUs / durationUs) * 0.92))
-                    if let progress = tracker.parse(line: line, fraction: frac, stage: stageLabel, current: 1, total: 1) {
-                        onProgress(progress)
-                    }
-                } else {
-                    _ = tracker.parse(line: line, fraction: 0.02, stage: stageLabel, current: 1, total: 1)
+            _ = try await runner.run(executableURL: ffmpeg, arguments: args, captureStdout: false) { line in
+                if let progress = tracker.parseLine(
+                    line,
+                    durationMicros: durationUs,
+                    baseFraction: 0.02,
+                    sliceFraction: needsExternalAttach ? 0.84 : 0.90,
+                    stage: stageLabel,
+                    current: 1,
+                    total: 1
+                ) {
+                    onProgress(progress)
                 }
             }
         } else {
@@ -454,7 +483,8 @@ public final class StreamCopyExporter: Sendable {
                         segment: segment,
                         sourceRange: sourceRange,
                         audioStreamIndices: streamIndices,
-                        containerExtension: ext
+                        containerExtension: ext,
+                        stripMetadata: plan.stripMetadata
                     )
                 } else {
                     args = Self.segmentExtractArguments(
@@ -463,24 +493,22 @@ public final class StreamCopyExporter: Sendable {
                         segment: segment,
                         sourceRange: sourceRange,
                         streamIndices: streamIndices,
-                        sourceVideo: sourceVideo
+                        sourceVideo: sourceVideo,
+                        stripMetadata: plan.stripMetadata
                     )
                 }
 
-                _ = try await runner.run(executableURL: ffmpeg, arguments: args) { line in
-                    if let outUs = FFmpegProgressParser.parseOutTimeMicros(line) {
-                        let local = min(1.0, max(0.0, outUs / segDurUs))
-                        if let progress = tracker.parse(
-                            line: line,
-                            fraction: baseFraction + local * sliceFraction,
-                            stage: stage,
-                            current: idx + 1,
-                            total: total
-                        ) {
-                            onProgress(progress)
-                        }
-                    } else {
-                        _ = tracker.parse(line: line, fraction: baseFraction, stage: stage, current: idx + 1, total: total)
+                _ = try await runner.run(executableURL: ffmpeg, arguments: args, captureStdout: false) { line in
+                    if let progress = tracker.parseLine(
+                        line,
+                        durationMicros: segDurUs,
+                        baseFraction: baseFraction,
+                        sliceFraction: sliceFraction,
+                        stage: stage,
+                        current: idx + 1,
+                        total: total
+                    ) {
+                        onProgress(progress)
                     }
                 }
             }
@@ -502,31 +530,56 @@ public final class StreamCopyExporter: Sendable {
             let totalDurUs = max(1.0, plan.plannedOutputDuration.seconds * 1_000_000.0)
             let concatArgs = Self.concatArguments(
                 concatListURL: concatListURL,
-                outputURL: tempFinalURL,
+                outputURL: tempCoreURL,
                 containerExtension: ext,
-                sourceVideo: sourceVideo
+                sourceVideo: sourceVideo,
+                rotationDegreesOverride: plan.rotationDegreesOverride,
+                stripMetadata: plan.stripMetadata
             )
 
             _ = try await runner.run(
                 executableURL: ffmpeg,
                 arguments: concatArgs,
-                currentDirectoryURL: tempDir
+                currentDirectoryURL: tempDir,
+                captureStdout: false
             ) { line in
-                if let outUs = FFmpegProgressParser.parseOutTimeMicros(line) {
-                    let local = min(1.0, max(0.0, outUs / totalDurUs))
-                    if let progress = tracker.parse(
-                        line: line,
-                        fraction: 0.78 + local * 0.16,
-                        stage: "Joining segments…",
-                        current: total,
-                        total: total
-                    ) {
-                        onProgress(progress)
-                    }
-                } else {
-                    _ = tracker.parse(line: line, fraction: 0.78, stage: "Joining segments…", current: total, total: total)
+                if let progress = tracker.parseLine(
+                    line,
+                    durationMicros: totalDurUs,
+                    baseFraction: 0.78,
+                    sliceFraction: needsExternalAttach ? 0.12 : 0.16,
+                    stage: "Joining segments…",
+                    current: total,
+                    total: total
+                ) {
+                    onProgress(progress)
                 }
             }
+        }
+
+        if needsExternalAttach {
+            try Task.checkCancellation()
+            onProgress(ExportProgress(
+                fractionCompleted: 0.91,
+                stageDescription: "Attaching external tracks…",
+                currentSegment: plan.plannedSegments.count,
+                totalSegments: plan.plannedSegments.count
+            ))
+            let attachArgs = Self.attachExternalTracksArguments(
+                videoURL: tempCoreURL,
+                outputURL: tempFinalURL,
+                externalAudioURL: plan.externalAudioURL,
+                replaceSourceAudio: plan.replaceSourceAudioWithExternal,
+                externalSubtitleURL: plan.externalSubtitleURL,
+                targetDuration: plan.plannedOutputDuration,
+                containerExtension: ext,
+                sourceVideo: sourceVideo,
+                rotationDegreesOverride: plan.rotationDegreesOverride,
+                stripMetadata: plan.stripMetadata
+            )
+            _ = try await runner.run(executableURL: ffmpeg, arguments: attachArgs)
+        } else {
+            try fm.moveItem(at: tempCoreURL, to: tempFinalURL)
         }
 
         try Task.checkCancellation()
@@ -562,7 +615,8 @@ public final class StreamCopyExporter: Sendable {
             bitRate: verified.bitRate,
             videoStreams: verified.videoStreams,
             audioStreams: verified.audioStreams,
-            auxiliaryStreams: verified.auxiliaryStreams
+            auxiliaryStreams: verified.auxiliaryStreams,
+            chapters: verified.chapters
         )
 
         return ExportResult(
@@ -588,9 +642,11 @@ public final class StreamCopyExporter: Sendable {
         var tempOutputs: [URL] = []
         var totalSize: Int64 = 0
         var firstVerified: MediaInfo?
+        let needsExternalAttach = plan.externalAudioURL != nil || plan.externalSubtitleURL != nil
 
         for (idx, segment) in plan.plannedSegments.enumerated() {
             try Task.checkCancellation()
+            let tempCore = tempDir.appendingPathComponent(String(format: "part_core_%04d.%@", idx, ext))
             let tempOut = tempDir.appendingPathComponent(String(format: "part_%04d.%@", idx, ext))
             let baseFraction = Double(idx) / Double(total) * 0.92
             let sliceFraction = (1.0 / Double(total)) * 0.92
@@ -606,27 +662,46 @@ public final class StreamCopyExporter: Sendable {
 
             let args = Self.singleSegmentArguments(
                 sourceURL: plan.sourceURL,
-                outputURL: tempOut,
+                outputURL: tempCore,
                 segment: segment,
                 sourceRange: sourceRange,
                 streamIndices: streamIndices,
                 containerExtension: ext,
-                sourceVideo: source.primaryVideo
+                sourceVideo: source.primaryVideo,
+                rotationDegreesOverride: plan.rotationDegreesOverride,
+                stripMetadata: plan.stripMetadata
             )
 
-            _ = try await runner.run(executableURL: ffmpeg, arguments: args) { line in
-                if let outUs = FFmpegProgressParser.parseOutTimeMicros(line) {
-                    let local = min(1.0, max(0.0, outUs / segDurUs))
-                    if let progress = tracker.parse(
-                        line: line,
-                        fraction: baseFraction + local * sliceFraction,
-                        stage: stage,
-                        current: idx + 1,
-                        total: total
-                    ) {
-                        onProgress(progress)
-                    }
+            _ = try await runner.run(executableURL: ffmpeg, arguments: args, captureStdout: false) { line in
+                if let progress = tracker.parseLine(
+                    line,
+                    durationMicros: segDurUs,
+                    baseFraction: baseFraction,
+                    sliceFraction: sliceFraction,
+                    stage: stage,
+                    current: idx + 1,
+                    total: total
+                ) {
+                    onProgress(progress)
                 }
+            }
+
+            if needsExternalAttach {
+                let attachArgs = Self.attachExternalTracksArguments(
+                    videoURL: tempCore,
+                    outputURL: tempOut,
+                    externalAudioURL: plan.externalAudioURL,
+                    replaceSourceAudio: plan.replaceSourceAudioWithExternal,
+                    externalSubtitleURL: plan.externalSubtitleURL,
+                    targetDuration: segment.actualRange.duration,
+                    containerExtension: ext,
+                    sourceVideo: source.primaryVideo,
+                    rotationDegreesOverride: plan.rotationDegreesOverride,
+                    stripMetadata: plan.stripMetadata
+                )
+                _ = try await runner.run(executableURL: ffmpeg, arguments: attachArgs)
+            } else {
+                try FileManager.default.moveItem(at: tempCore, to: tempOut)
             }
 
             try Task.checkCancellation()

@@ -9,23 +9,41 @@ public final class KeyboardMonitor {
         public let nextFrame: () -> Void
         public let jumpBackward: () -> Void
         public let jumpForward: () -> Void
+        public let jumpShortBackward: () -> Void
+        public let jumpShortForward: () -> Void
+        public let jumpLongBackward: () -> Void
+        public let jumpLongForward: () -> Void
         public let previousKeyframe: () -> Void
         public let nextKeyframe: () -> Void
         public let markA: () -> Void
         public let markB: () -> Void
+        public let trimStartToPlayhead: () -> Void
+        public let trimEndToPlayhead: () -> Void
+        public let splitAtPlayhead: () -> Void
+        public let toggleSegmentAtPlayhead: () -> Void
+        public let invertSelection: () -> Void
         public let removeSelection: () -> Void
         public let keepSelection: () -> Void
         public let clearSelection: () -> Void
         public let undo: () -> Void
         public let redo: () -> Void
         public let openExport: () -> Void
+        public let quickExport: () -> Void
+        public let exportSnapshot: () -> Void
         public let openFile: () -> Void
         public let openMerge: () -> Void
         public let jumpStart: () -> Void
         public let jumpEnd: () -> Void
+        public let focusTimecodeJump: () -> Void
         public let zoomIn: () -> Void
         public let zoomOut: () -> Void
         public let resetZoom: () -> Void
+        public let toggleMute: () -> Void
+        public let toggleSnapToKeyframes: () -> Void
+        public let decreasePlaybackRate: () -> Void
+        public let increasePlaybackRate: () -> Void
+        public let rotateClockwise: () -> Void
+        public let rotateCounterClockwise: () -> Void
         public let toggleShortcuts: () -> Void
         public let toggleFullScreen: () -> Void
         public let shouldIgnoreEvents: () -> Bool
@@ -37,23 +55,41 @@ public final class KeyboardMonitor {
             nextFrame: @escaping () -> Void,
             jumpBackward: @escaping () -> Void,
             jumpForward: @escaping () -> Void,
+            jumpShortBackward: @escaping () -> Void = {},
+            jumpShortForward: @escaping () -> Void = {},
+            jumpLongBackward: @escaping () -> Void = {},
+            jumpLongForward: @escaping () -> Void = {},
             previousKeyframe: @escaping () -> Void,
             nextKeyframe: @escaping () -> Void,
             markA: @escaping () -> Void,
             markB: @escaping () -> Void,
+            trimStartToPlayhead: @escaping () -> Void = {},
+            trimEndToPlayhead: @escaping () -> Void = {},
+            splitAtPlayhead: @escaping () -> Void = {},
+            toggleSegmentAtPlayhead: @escaping () -> Void = {},
+            invertSelection: @escaping () -> Void = {},
             removeSelection: @escaping () -> Void,
             keepSelection: @escaping () -> Void,
             clearSelection: @escaping () -> Void,
             undo: @escaping () -> Void,
             redo: @escaping () -> Void,
             openExport: @escaping () -> Void,
+            quickExport: @escaping () -> Void = {},
+            exportSnapshot: @escaping () -> Void = {},
             openFile: @escaping () -> Void,
             openMerge: @escaping () -> Void = {},
             jumpStart: @escaping () -> Void,
             jumpEnd: @escaping () -> Void,
+            focusTimecodeJump: @escaping () -> Void = {},
             zoomIn: @escaping () -> Void = {},
             zoomOut: @escaping () -> Void = {},
             resetZoom: @escaping () -> Void = {},
+            toggleMute: @escaping () -> Void = {},
+            toggleSnapToKeyframes: @escaping () -> Void = {},
+            decreasePlaybackRate: @escaping () -> Void = {},
+            increasePlaybackRate: @escaping () -> Void = {},
+            rotateClockwise: @escaping () -> Void = {},
+            rotateCounterClockwise: @escaping () -> Void = {},
             toggleShortcuts: @escaping () -> Void = {},
             toggleFullScreen: @escaping () -> Void,
             shouldIgnoreEvents: @escaping () -> Bool = { false }
@@ -64,29 +100,48 @@ public final class KeyboardMonitor {
             self.nextFrame = nextFrame
             self.jumpBackward = jumpBackward
             self.jumpForward = jumpForward
+            self.jumpShortBackward = jumpShortBackward
+            self.jumpShortForward = jumpShortForward
+            self.jumpLongBackward = jumpLongBackward
+            self.jumpLongForward = jumpLongForward
             self.previousKeyframe = previousKeyframe
             self.nextKeyframe = nextKeyframe
             self.markA = markA
             self.markB = markB
+            self.trimStartToPlayhead = trimStartToPlayhead
+            self.trimEndToPlayhead = trimEndToPlayhead
+            self.splitAtPlayhead = splitAtPlayhead
+            self.toggleSegmentAtPlayhead = toggleSegmentAtPlayhead
+            self.invertSelection = invertSelection
             self.removeSelection = removeSelection
             self.keepSelection = keepSelection
             self.clearSelection = clearSelection
             self.undo = undo
             self.redo = redo
             self.openExport = openExport
+            self.quickExport = quickExport
+            self.exportSnapshot = exportSnapshot
             self.openFile = openFile
             self.openMerge = openMerge
             self.jumpStart = jumpStart
             self.jumpEnd = jumpEnd
+            self.focusTimecodeJump = focusTimecodeJump
             self.zoomIn = zoomIn
             self.zoomOut = zoomOut
             self.resetZoom = resetZoom
+            self.toggleMute = toggleMute
+            self.toggleSnapToKeyframes = toggleSnapToKeyframes
+            self.decreasePlaybackRate = decreasePlaybackRate
+            self.increasePlaybackRate = increasePlaybackRate
+            self.rotateClockwise = rotateClockwise
+            self.rotateCounterClockwise = rotateCounterClockwise
             self.toggleShortcuts = toggleShortcuts
             self.toggleFullScreen = toggleFullScreen
             self.shouldIgnoreEvents = shouldIgnoreEvents
         }
     }
 
+    public weak var targetWindow: NSWindow?
     private let actions: Actions
     private nonisolated(unsafe) var monitor: Any?
 
@@ -116,6 +171,9 @@ public final class KeyboardMonitor {
     }
 
     private func handleKeyEvent(_ event: NSEvent) -> NSEvent? {
+        if let targetWindow, event.window !== targetWindow {
+            return event
+        }
         if NSApp.modalWindow != nil || event.window?.sheets.isEmpty == false {
             return event
         }
@@ -140,6 +198,9 @@ public final class KeyboardMonitor {
             case "o":
                 if !event.isARepeat { actions.openFile() }
                 return nil
+            case "g":
+                if !event.isARepeat { actions.focusTimecodeJump() }
+                return nil
             case "=", "+":
                 actions.zoomIn()
                 return nil
@@ -159,20 +220,57 @@ public final class KeyboardMonitor {
 
         if relevantModifiers == [.command, .shift] {
             let key = event.charactersIgnoringModifiers?.lowercased()
-            if key == "z" {
+            switch key {
+            case "z":
                 if !event.isARepeat { actions.redo() }
                 return nil
-            }
-            if key == "m" {
+            case "m":
                 if !event.isARepeat { actions.openMerge() }
                 return nil
+            case "s":
+                if !event.isARepeat { actions.quickExport() }
+                return nil
+            case "e":
+                if !event.isARepeat { actions.exportSnapshot() }
+                return nil
+            default:
+                return event
             }
-            return event
+        }
+
+        if relevantModifiers == .option {
+            switch event.keyCode {
+            case 123: // Option + Left Arrow
+                actions.jumpShortBackward()
+                return nil
+            case 124: // Option + Right Arrow
+                actions.jumpShortForward()
+                return nil
+            default:
+                return event
+            }
+        }
+
+        if relevantModifiers == [.shift, .option] {
+            switch event.keyCode {
+            case 123: // Shift + Option + Left Arrow
+                actions.jumpLongBackward()
+                return nil
+            case 124: // Shift + Option + Right Arrow
+                actions.jumpLongForward()
+                return nil
+            default:
+                return event
+            }
         }
 
         if relevantModifiers == .shift {
             if event.characters == "?" {
                 if !event.isARepeat { actions.toggleShortcuts() }
+                return nil
+            }
+            if event.charactersIgnoringModifiers?.lowercased() == "r" {
+                if !event.isARepeat { actions.rotateCounterClockwise() }
                 return nil
             }
             switch event.keyCode {
@@ -234,6 +332,21 @@ public final class KeyboardMonitor {
         case "b":
             if !event.isARepeat { actions.markB() }
             return nil
+        case "[":
+            if !event.isARepeat { actions.trimStartToPlayhead() }
+            return nil
+        case "]":
+            if !event.isARepeat { actions.trimEndToPlayhead() }
+            return nil
+        case "c":
+            if !event.isARepeat { actions.splitAtPlayhead() }
+            return nil
+        case "x":
+            if !event.isARepeat { actions.toggleSegmentAtPlayhead() }
+            return nil
+        case "i":
+            if !event.isARepeat { actions.invertSelection() }
+            return nil
         case "d":
             if !event.isARepeat { actions.removeSelection() }
             return nil
@@ -242,6 +355,21 @@ public final class KeyboardMonitor {
             return nil
         case "p":
             if !event.isARepeat { actions.toggleSkipRemoved() }
+            return nil
+        case "m":
+            if !event.isARepeat { actions.toggleMute() }
+            return nil
+        case "s":
+            if !event.isARepeat { actions.toggleSnapToKeyframes() }
+            return nil
+        case "j":
+            if !event.isARepeat { actions.decreasePlaybackRate() }
+            return nil
+        case "l":
+            if !event.isARepeat { actions.increasePlaybackRate() }
+            return nil
+        case "r":
+            if !event.isARepeat { actions.rotateClockwise() }
             return nil
         case "f":
             if !event.isARepeat { actions.toggleFullScreen() }

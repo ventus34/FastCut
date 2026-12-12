@@ -14,24 +14,61 @@ struct TransportBarView: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            // Left: Current timecode + active A/B indicators
+            // Left: Current timecode (clickable / ⌘G) + active A/B indicators
             HStack(spacing: 8) {
-                Text(TimeFormatting.formatTimecode(appState.currentTime))
-                    .font(.system(size: 13, weight: .medium).monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.92))
+                if appState.isTimecodeJumpFocused {
+                    TextField(
+                        "HH:MM:SS.mmm",
+                        text: Binding(
+                            get: { appState.timecodeJumpText },
+                            set: { appState.timecodeJumpText = $0 }
+                        )
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12, weight: .medium).monospacedDigit())
+                    .frame(width: 112)
+                    .onSubmit {
+                        _ = appState.jumpToTimecode(appState.timecodeJumpText)
+                    }
+                    .onExitCommand {
+                        appState.isTimecodeJumpFocused = false
+                    }
+                } else {
+                    Button {
+                        appState.focusTimecodeJump()
+                    } label: {
+                        Text(TimeFormatting.formatTimecode(appState.currentTime))
+                            .font(.system(size: 13, weight: .medium).monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.92))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Click or press ⌘G to jump to timecode")
                     .accessibilityLabel("Playhead \(TimeFormatting.formatTimecode(appState.currentTime))")
+                }
 
                 if let markA = appState.session?.markA {
-                    markBadge(label: "A", time: markA)
+                    Button {
+                        appState.scrub(to: markA)
+                    } label: {
+                        markBadge(label: "A", time: markA)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Jump to Mark A")
                 }
                 if let markB = appState.session?.markB {
-                    markBadge(label: "B", time: markB)
+                    Button {
+                        appState.scrub(to: markB)
+                    } label: {
+                        markBadge(label: "B", time: markB)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Jump to Mark B")
                 }
             }
             .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
             // Center: Keyframe & Frame transport controls
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 transportIconButton(
                     systemName: "backward.end",
                     help: "Previous Keyframe (↑)",
@@ -81,6 +118,71 @@ struct TransportBarView: View {
                     appState.jumpToNextKeyframe()
                 }
 
+                if !isPreviewOnly {
+                    Menu {
+                        ForEach(PlaybackController.supportedRates, id: \.self) { rate in
+                            Button {
+                                appState.setPlaybackRate(rate)
+                            } label: {
+                                HStack {
+                                    Text(String(format: "%g×", rate))
+                                    if abs(appState.playbackController.playbackRate - rate) < 0.01 {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        Text(String(format: "%g×", appState.playbackController.playbackRate))
+                            .font(.system(size: 10, weight: .medium).monospacedDigit())
+                            .foregroundStyle(abs(appState.playbackController.playbackRate - 1.0) > 0.01 ? Color.cyan : .white.opacity(0.75))
+                            .padding(.horizontal, 6)
+                            .frame(height: 20)
+                            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help("Playback Speed (J slower / L faster)")
+
+                    Button {
+                        appState.toggleMute()
+                    } label: {
+                        Image(systemName: appState.playbackController.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(appState.playbackController.isMuted ? .orange : .white.opacity(0.75))
+                            .frame(width: 22, height: 20)
+                            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Toggle Mute (M)")
+
+                    if appState.playbackController.availableAudioOptions.count > 1 {
+                        Menu {
+                            ForEach(appState.playbackController.availableAudioOptions) { option in
+                                Button {
+                                    appState.selectPreviewAudioTrack(at: option.id)
+                                } label: {
+                                    HStack {
+                                        Text(option.displayName)
+                                        if appState.playbackController.selectedPreviewAudioIndex == option.id {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "waveform.and.mic")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.white.opacity(0.75))
+                                .frame(width: 22, height: 20)
+                                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                        .help("Select preview audio track")
+                    }
+                }
+
                 if appState.session?.hasEdits == true && !isPreviewOnly {
                     Button {
                         appState.toggleSkipRemovedDuringPlayback()
@@ -108,8 +210,23 @@ struct TransportBarView: View {
                 }
             }
 
-            // Right: Source duration + Kept output duration
+            // Right: Rotation badge + Kept output duration + Source duration
             HStack(spacing: 8) {
+                if let rot = appState.session?.rotationDeltaDegrees, rot != 0 {
+                    Button {
+                        appState.rotateClockwise()
+                    } label: {
+                        Label("\(rot)°", systemImage: "rotate.right")
+                            .font(.system(size: 10, weight: .medium).monospacedDigit())
+                            .foregroundStyle(.cyan)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.cyan.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Lossless container rotation applied (R to rotate CW, ⇧R CCW)")
+                }
+
                 if let session = appState.session, session.hasEdits {
                     Text("Out \(TimeFormatting.formatTimecode(session.keptDuration))")
                         .font(.system(size: 11, weight: .medium).monospacedDigit())

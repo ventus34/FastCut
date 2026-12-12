@@ -6,16 +6,18 @@ Minimalist, keyboard-first macOS 14.0+ native video trimmer for fast lossless cu
 
 ## Features
 
-- **Lossless Stream Copy Export**: Uses FFmpeg (`-c copy`) to trim and remove segments without re-encoding video or audio streams. Never silently falls back to transcoding.
-- **Native Playback & MKV/WebM Preview Mode**: `AVPlayerLayer` hardware-accelerated playback for `MP4`/`MOV`/`M4V` with coalesced scrubbing, single-frame stepping, and skip-removed playback (`P`). Non-AVFoundation containers (`MKV`, `WebM`, `TS`/`MTS`) use on-demand FFmpeg frame extraction while preserving full Stream Copy cutting.
-- **Timeline Editing**: Shift-drag or set A/B markers to select a range. Press `K` to keep it, then repeat to add more segments from the same recording. Export them together with **Single File** or individually with **Segments**.
-- **Timeline Ergonomics**: Asynchronous thumbnail strip, hover timestamps, pinch/button/keyboard zoom (`⌘+` / `⌘-` / `⌘0`), kept and removed ranges, and dashed Stream Copy boundary hints.
-- **Session Resume**: Automatically saves your last session with file size & modification checks so you can resume right where you left off.
+- **Lossless Stream Copy Export**: Uses FFmpeg (`-c copy`) to trim, split, reorder, and remove segments without re-encoding video or audio streams. Never silently falls back to transcoding.
+- **Native Playback & MKV/WebM/TS Preview**: `AVPlayerLayer` hardware-accelerated playback for `MP4`/`MOV`/`M4V` with variable playback speed (`0.25×`–`4×`), audio track switching, mute (`M`), jump-to-timecode (`⌘G`), single-frame stepping, and skip-removed playback (`P`). Non-AVFoundation containers (`MKV`, `WebM`, `TS`/`MTS`) provide FFmpeg frame previews, keyframe thumbnails, and optional instant lossless `.mov` temporary preview remuxing.
+- **Timeline Editing & Audio Waveform**: Asynchronous thumbnail strip, audio waveform visualization, embedded chapter markers, hover frame preview, pinch/button/keyboard zoom (`⌘+` / `⌘-` / `⌘0`), interactive edge-handle dragging with optional Snap to Keyframes (`S`), quick trim (`[` / `]`), split (`C`), toggle (`X`), invert (`I`), segment labeling & reordering, and dashed Stream Copy boundary hints.
+- **Multi-Window & Background Queue**: Open independent windows (`⌘N`), queue multiple exports/merges in the background, and keep recent sessions (`File → Open Recent`) with file size & modification checks.
 - **Extended Lossless Operations**:
-  - **Single File** or **Separate Segments** (`_part01`, `_part02`, …).
+  - **Single File** or **Separate Segments** (custom filename templates `{name}_part{index}_{label}`).
   - **Container Remuxing** across `MP4`, `MOV`, `M4V`, `MKV`, and `WebM` with explicit codec compatibility checks.
   - **Lossless Audio Extraction** (`M4A`, `MP3`, `Opus`, `FLAC`, `WAV`, `AC3`, `MKA`) with multi-track selection.
-  - **Merge Compatible Videos** (`⇧⌘M`) with pre-merge codec/resolution/pixel-format/audio validation.
+  - **Merge Compatible Videos** (`⇧⌘M` or drop 2+ files) with pre-merge codec/resolution/rotation/pixel-format/audio/container validation.
+  - **Lossless Transforms & External Tracks**: Container rotation (`R` / `⇧R`), metadata stripping (GPS/camera tags), external audio mux/replace, and external `.srt`/`.vtt`/`.ass` subtitles.
+  - **Auto-Detection & Smart Splitting**: FFmpeg `silencedetect`, `blackdetect`, and `scdet` scene detection, plus splitting by embedded chapters, fixed duration, or target file size.
+  - **Snapshots & Cut Lists**: Export current frame (`⇧⌘E`) to PNG/JPEG/HEIC, copy YouTube chapters, and import/export JSON, CSV, or CMX 3600 EDL cut lists.
   - **Experimental Smart Cut** (opt-in only for 8-bit SDR H.264/HEVC): re-encodes only partial boundary GOPs while stream-copying the interior body.
 
 ## Keyboard Shortcuts
@@ -23,28 +25,41 @@ Minimalist, keyboard-first macOS 14.0+ native video trimmer for fast lossless cu
 | Key | Action |
 | --- | --- |
 | `Space` | Play / Pause |
+| `J` / `L` | Slow down / Speed up playback (`0.25×` – `4×`) |
+| `M` | Mute / Unmute audio |
 | `←` / `→` | Step backward / forward one frame |
-| `Shift + ←` / `Shift + →` | Jump ±5 seconds |
+| `Option + ←` / `→` | Jump ±1 second |
+| `Shift + ←` / `Shift + →` | Jump ±5 seconds (configurable in Settings) |
+| `Shift + Option + ←` / `→` | Jump ±30 seconds |
 | `↑` / `↓` | Jump to previous / next keyframe |
 | `Home` / `End` | Jump to start / end |
+| `Cmd + G` | Jump to timecode |
+| `[` / `]` | Trim start / end to playhead |
+| `C` | Split segment at playhead |
+| `X` | Toggle kept / removed segment at playhead |
 | `A` / `B` | Set selection start / end at playhead |
 | `Shift` + drag | Select a range on the timeline |
 | `D` / `Backspace` | Remove selected range |
 | `K` | Keep the first selected range or add another to the output |
+| `I` | Invert kept and removed ranges |
+| `S` | Toggle Snap to Keyframes |
 | `Esc` | Clear A/B selection |
 | `P` | Toggle Skip Removed Sections during playback |
+| `R` / `Shift + R` | Rotate 90° CW / CCW (lossless) |
 | `Cmd + +` / `Cmd + -` / `Cmd + 0` | Zoom in / out / reset timeline |
 | `Cmd + Z` / `Cmd + Shift + Z` | Undo / Redo |
-| `Cmd + O` | Open video file |
-| `Cmd + S` | Review plan & export |
+| `Cmd + O` / `Cmd + N` | Open video file / New window |
+| `Cmd + S` / `Cmd + Shift + S` | Review plan & export / Quick Export to queue |
+| `Cmd + Shift + E` | Save frame snapshot |
 | `Cmd + Shift + M` | Merge compatible videos |
+| `Cmd + ,` | Open Settings |
 | `F` | Toggle full screen |
 | `?` / `Cmd + /` | Show keyboard shortcuts |
 
 ## Requirements & FFmpeg Notes
 
 - **macOS 14.0+** (Apple Silicon or Intel).
-- **FFmpeg & ffprobe**: FastCut locates `ffmpeg` and `ffprobe` via `FASTCUT_FFMPEG_PATH` / `FASTCUT_FFPROBE_PATH`, inside the app bundle (`Contents/Resources/bin`), `/opt/homebrew/bin`, `/usr/local/bin`, or `PATH`.
+- **FFmpeg & ffprobe**: FastCut locates `ffmpeg` and `ffprobe` via `FASTCUT_FFMPEG_PATH` / `FASTCUT_FFPROBE_PATH`, Settings (`⌘,`), inside the app bundle (`Contents/Resources/bin`), `/opt/homebrew/bin`, `/usr/local/bin`, or `PATH`.
 - Install locally with Homebrew:
   ```bash
   brew install ffmpeg

@@ -145,11 +145,12 @@ public struct ExportVerifier: Sendable {
                     if plan.mode == .streamCopy {
                         issues += hdrIssues(source: srcVideo, output: outVideo, container: plan.containerExtension)
                     }
+                    let expectedRotation = plan.rotationDegreesOverride ?? srcVideo.rotationDegrees
                     if ["mp4", "mov", "m4v"].contains(plan.containerExtension.lowercased()),
-                       (srcVideo.rotationDegrees - outVideo.rotationDegrees) % 360 != 0 {
+                       (expectedRotation - outVideo.rotationDegrees) % 360 != 0 {
                         issues.append(ExportVerificationIssue(
                             field: "Rotation",
-                            expected: "\(srcVideo.rotationDegrees)°",
+                            expected: "\(expectedRotation)°",
                             actual: "\(outVideo.rotationDegrees)°"
                         ))
                     }
@@ -171,7 +172,7 @@ public struct ExportVerifier: Sendable {
             }
         }
 
-        if let expectedSubtitles {
+        if let expectedSubtitles, plan.externalSubtitleURL == nil {
             let actualSubtitles = output.auxiliaryStreams.filter { $0.codecType == "subtitle" }
             let expectedCodecs = expectedSubtitles.map { canonicalCodec($0.codecName ?? "") }
             let actualCodecs = actualSubtitles.map { canonicalCodec($0.codecName ?? "") }
@@ -182,20 +183,30 @@ public struct ExportVerifier: Sendable {
                     actual: "\(actualCodecs.count) (\(actualCodecs.joined(separator: ", ")))"
                 ))
             }
+        } else if plan.externalSubtitleURL != nil {
+            let actualSubtitles = output.auxiliaryStreams.filter { $0.codecType == "subtitle" }
+            if actualSubtitles.isEmpty {
+                issues.append(ExportVerificationIssue(
+                    field: "External subtitle",
+                    expected: "1+ subtitle stream",
+                    actual: "0"
+                ))
+            }
         }
 
         // Compare included audio streams
         let includedAudioIndices = Set(
             plan.streamDecisions
-                .filter { $0.included && $0.codecType == "audio" }
+                .filter { $0.included && $0.codecType == "audio" && $0.streamIndex < 10_000 }
                 .map(\.streamIndex)
         )
         let expectedAudioStreams = source.audioStreams.filter { includedAudioIndices.contains($0.index) }
+        let expectedTotalAudioCount = expectedAudioStreams.count + (plan.externalAudioURL != nil && plan.operation != .extractAudio ? 1 : 0)
 
-        if output.audioStreams.count != expectedAudioStreams.count {
+        if output.audioStreams.count != expectedTotalAudioCount {
             issues.append(ExportVerificationIssue(
                 field: "Audio stream count",
-                expected: "\(expectedAudioStreams.count)",
+                expected: "\(expectedTotalAudioCount)",
                 actual: "\(output.audioStreams.count)"
             ))
         } else {

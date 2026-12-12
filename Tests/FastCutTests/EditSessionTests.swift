@@ -247,4 +247,80 @@ struct EditSessionTests {
         history.record(previousSession: prev4, actionDescription: "Cut 4")
         #expect(!history.canRedo)
     }
+
+    @Test
+    func trimStartEndSplitToggleInvertAndReorderPreserveUndo() {
+        var session = EditSession(sourceURL: sampleURL, duration: t(100))
+        var history = EditHistory()
+
+        let prev1 = session
+        let trimmedStart = session.trimStart(to: t(10))
+        let trimmedEnd = session.trimEnd(to: t(90))
+        #expect(trimmedStart)
+        #expect(trimmedEnd)
+        history.record(previousSession: prev1, actionDescription: "Trim edges")
+        #expect(session.segments.count == 1)
+        #expect(session.segments[0].start == t(10))
+        #expect(session.segments[0].end == t(90))
+
+        // Split at 50s creates two touching discrete segments
+        let prev2 = session
+        let didSplit = session.split(at: t(50))
+        #expect(didSplit)
+        history.record(previousSession: prev2, actionDescription: "Split")
+        #expect(session.segments.count == 2)
+        #expect(session.segments[0].end == t(50))
+        #expect(session.segments[1].start == t(50))
+
+        // Labeling and reordering
+        let firstID = session.segments[0].id
+        let secondID = session.segments[1].id
+        let l1 = session.setSegmentLabel("Intro", for: firstID)
+        let l2 = session.setSegmentLabel("Part 2", for: secondID)
+        let moved = session.moveSegmentOrder(id: secondID, by: -1)
+        #expect(l1)
+        #expect(l2)
+        #expect(moved)
+        #expect(session.hasCustomOrder)
+        #expect(session.orderedSegments.map(\.id) == [secondID, firstID])
+
+        // Toggle segment at 25s removes [10, 50), toggling again at 25s restores the removed gap [0, 50)
+        let t1 = session.toggleSegment(at: t(25))
+        #expect(t1)
+        #expect(session.segments.count == 1)
+        let t2 = session.toggleSegment(at: t(25))
+        #expect(t2)
+        #expect(session.segments.count == 2)
+        #expect(session.segments[0].start == t(0))
+
+        // Re-trim start to 10s, then invert selection -> [0, 10) + [90, 100)
+        let retrimmed = session.trimStart(to: t(10))
+        #expect(retrimmed)
+        let inverted = session.invertSelection()
+        #expect(inverted)
+        #expect(session.segments.count == 2)
+        #expect(session.segments[0].start == t(0))
+        #expect(session.segments[0].end == t(10))
+        #expect(session.segments[1].start == t(90))
+        #expect(session.segments[1].end == t(100))
+
+        // Undo back to pre-split
+        let undone = history.undo(currentSession: &session)
+        #expect(undone == "Split")
+        #expect(session.segments.count == 1)
+        #expect(session.segments[0].duration == t(80))
+    }
+
+    @Test
+    func updateSegmentRangeClampsToNeighbors() {
+        var session = EditSession(sourceURL: sampleURL, duration: t(100))
+        let removed = session.removeRange(CMTimeRange(start: t(30), end: t(60)))
+        #expect(removed)
+        let leftID = session.segments[0].id
+        // Try extending left segment past right segment start (60s) -> clamped to 60s
+        let updated = session.updateSegmentRange(id: leftID, start: t(5), end: t(75))
+        #expect(updated)
+        #expect(session.segments[0].start == t(5))
+        #expect(session.segments[0].end == t(60))
+    }
 }

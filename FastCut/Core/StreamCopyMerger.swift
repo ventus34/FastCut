@@ -86,6 +86,7 @@ public final class StreamCopyMerger: Sendable {
         ))
 
         let totalUs = max(1.0, plan.totalDuration.seconds * 1_000_000.0)
+        let tracker = FFmpegProgressParser()
         let args = Self.mergeArguments(
             concatListURL: concatListURL,
             outputURL: tempFinalURL,
@@ -93,15 +94,17 @@ public final class StreamCopyMerger: Sendable {
             sourceVideo: reference?.primaryVideo
         )
 
-        _ = try await runner.run(executableURL: ffmpeg, arguments: args) { line in
-            if let outUs = Self.parseOutTimeMicros(line) {
-                let frac = min(0.94, max(0.05, (outUs / totalUs) * 0.94))
-                onProgress(ExportProgress(
-                    fractionCompleted: frac,
-                    stageDescription: "Merging \(plan.clips.count) clips…",
-                    currentSegment: plan.clips.count,
-                    totalSegments: plan.clips.count
-                ))
+        _ = try await runner.run(executableURL: ffmpeg, arguments: args, captureStdout: false) { line in
+            if let progress = tracker.parseLine(
+                line,
+                durationMicros: totalUs,
+                baseFraction: 0.05,
+                sliceFraction: 0.89,
+                stage: "Merging \(plan.clips.count) clips…",
+                current: plan.clips.count,
+                total: plan.clips.count
+            ) {
+                onProgress(progress)
             }
         }
 
@@ -153,15 +156,5 @@ public final class StreamCopyMerger: Sendable {
             verifiedMediaInfo: verified,
             fileSize: fileSize
         )
-    }
-
-    private static func parseOutTimeMicros(_ line: String) -> Double? {
-        if line.hasPrefix("out_time_us=") {
-            return Double(line.dropFirst("out_time_us=".count))
-        }
-        if line.hasPrefix("out_time_ms=") {
-            return Double(line.dropFirst("out_time_ms=".count))
-        }
-        return nil
     }
 }

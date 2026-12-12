@@ -339,7 +339,11 @@ public struct AudioStreamInfo: Equatable, Sendable {
             parts.append(channels == 1 ? "Mono" : (channels == 2 ? "Stereo" : "\(channels)ch"))
         }
         if let sampleRate {
-            parts.append("\(sampleRate / 1000) kHz")
+            if sampleRate % 1000 == 0 {
+                parts.append("\(sampleRate / 1000) kHz")
+            } else {
+                parts.append(String(format: "%.1f kHz", Double(sampleRate) / 1000.0))
+            }
         }
         if let language, !language.isEmpty, language != "und" {
             parts.append(language.uppercased())
@@ -373,6 +377,36 @@ public struct AuxiliaryStreamInfo: Equatable, Sendable {
     }
 }
 
+public struct ChapterInfo: Identifiable, Equatable, Hashable, Sendable {
+    public let id: Int
+    public let start: CMTime
+    public let end: CMTime
+    public let title: String?
+
+    public init(id: Int, start: CMTime, end: CMTime, title: String? = nil) {
+        self.id = id
+        self.start = start
+        self.end = end
+        self.title = title
+    }
+
+    public static func == (lhs: ChapterInfo, rhs: ChapterInfo) -> Bool {
+        lhs.id == rhs.id
+            && CMTimeCompare(lhs.start, rhs.start) == 0
+            && CMTimeCompare(lhs.end, rhs.end) == 0
+            && lhs.title == rhs.title
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(id)
+        hasher.combine(start.value)
+        hasher.combine(start.timescale)
+        hasher.combine(end.value)
+        hasher.combine(end.timescale)
+        hasher.combine(title)
+    }
+}
+
 public struct MediaInfo: Equatable, Sendable {
     public static let supportedAVPlayerExtensions: Set<String> = ["mp4", "mov", "m4v"]
     public static let supportedStreamCopyExtensions: Set<String> = ["mp4", "mov", "m4v", "mkv", "webm", "ts", "mts"]
@@ -387,6 +421,7 @@ public struct MediaInfo: Equatable, Sendable {
     public let videoStreams: [VideoStreamInfo]
     public let audioStreams: [AudioStreamInfo]
     public let auxiliaryStreams: [AuxiliaryStreamInfo]
+    public let chapters: [ChapterInfo]
 
     public init(
         url: URL,
@@ -398,7 +433,8 @@ public struct MediaInfo: Equatable, Sendable {
         bitRate: Int64? = nil,
         videoStreams: [VideoStreamInfo],
         audioStreams: [AudioStreamInfo],
-        auxiliaryStreams: [AuxiliaryStreamInfo] = []
+        auxiliaryStreams: [AuxiliaryStreamInfo] = [],
+        chapters: [ChapterInfo] = []
     ) {
         self.url = url
         self.formatName = formatName
@@ -410,6 +446,7 @@ public struct MediaInfo: Equatable, Sendable {
         self.videoStreams = videoStreams
         self.audioStreams = audioStreams
         self.auxiliaryStreams = auxiliaryStreams
+        self.chapters = chapters
     }
 
     public var primaryVideo: VideoStreamInfo? { videoStreams.first }
