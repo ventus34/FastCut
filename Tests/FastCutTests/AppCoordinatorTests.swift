@@ -168,6 +168,44 @@ struct AppCoordinatorTests {
 
     @Test
     @MainActor
+    func committedSplitPersistsAndCanBeUndoneAndRedone() throws {
+        let suiteName = "FastCutSplitTest-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let source = FileManager.default.temporaryDirectory.appendingPathComponent("\(suiteName).mp4")
+        try Data().write(to: source)
+        defer { try? FileManager.default.removeItem(at: source) }
+
+        let store = SessionPersistenceStore(userDefaults: defaults)
+        store.save(session: EditSession(sourceURL: source, duration: t(10)), playheadTime: t(4))
+        let saved = try #require(store.savedSession(for: source))
+        let appState = AppState(
+            sessionStore: store,
+            settings: AppSettings(userDefaults: defaults),
+            ffmpegAvailableProvider: { false }
+        )
+        defer { appState.shutdownResources() }
+        appState.resumeSavedSession(saved)
+
+        appState.splitAtPlayhead()
+        #expect(appState.session?.segments.map(\.start) == [t(0), t(4)])
+        #expect(store.savedSession(for: source)?.segments.count == 2)
+        #expect(appState.history.nextUndoDescription == "Split segment")
+
+        appState.splitAtPlayhead()
+        #expect(appState.history.undoStack.count == 1)
+
+        appState.undo()
+        #expect(appState.session?.segments.count == 1)
+        #expect(store.savedSession(for: source)?.segments.count == 1)
+
+        appState.redo()
+        #expect(appState.session?.segments.map(\.start) == [t(0), t(4)])
+        #expect(store.savedSession(for: source)?.segments.count == 2)
+    }
+
+    @Test
+    @MainActor
     func exportJobQueueExecutesAndCancelsCleanly() async throws {
         let ffmpeg = try #require(ToolLocator.locate("ffmpeg"))
         let ffprobe = try #require(ToolLocator.locate("ffprobe"))
@@ -193,11 +231,20 @@ struct AppCoordinatorTests {
             smartCutExporter: SmartCutExporter(runner: runner, probe: probe, ffmpegURL: ffmpeg, ffprobeURL: ffprobe),
             merger: StreamCopyMerger(runner: runner, probe: probe, ffmpegURL: ffmpeg, ffprobeURL: ffprobe)
         )
+        var completionIDs: [UUID] = []
+        queue.onJobCompleted = { completionIDs.append($0.id) }
         let jobID = queue.enqueueExport(plan: plan, mediaInfo: info, keyframeIndex: nil, sourceRange: session.sourceRange)
+        let cancelledID = queue.enqueueExport(plan: plan, mediaInfo: info, keyframeIndex: nil, sourceRange: session.sourceRange)
+        queue.cancel(id: cancelledID)
+
+        let invalidPlan = ExportPlanner.makePlan(
+            session: session, mediaInfo: info, keyframeIndex: nil, outputURL: src, ffmpegAvailable: true
+        )
+        let failedID = queue.enqueueExport(
+            plan: invalidPlan, mediaInfo: info, keyframeIndex: nil, sourceRange: session.sourceRange
+        )
         for _ in 0..<80 {
-            if let job = queue.jobs.first(where: { $0.id == jobID }), !job.status.isActive {
-                break
-            }
+            if !queue.hasActiveJobs { break }
             try await Task.sleep(for: .milliseconds(50))
         }
         let finished = try #require(queue.jobs.first(where: { $0.id == jobID }))
@@ -208,5 +255,12 @@ struct AppCoordinatorTests {
             Issue.record("Expected completed job, got \(finished.status)")
         }
         #expect(FileManager.default.fileExists(atPath: out.path))
+        #expect(queue.jobs.first(where: { $0.id == cancelledID })?.status == .cancelled)
+        #expect(completionIDs == [jobID, failedID])
+        let failed = try #require(queue.jobs.first(where: { $0.id == failedID }))
+        guard case .failed = failed.status else {
+            Issue.record("Expected failed job, got \(failed.status)")
+            return
+        }
     }
 }

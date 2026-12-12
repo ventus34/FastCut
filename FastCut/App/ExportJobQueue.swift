@@ -57,11 +57,9 @@ public final class ExportJobQueue {
     public private(set) var jobs: [Job] = []
     public var onJobCompleted: (@MainActor (Job) -> Void)?
 
-    private let exporter: StreamCopyExporter
-    private let smartCutExporter: SmartCutExporter
+    private let videoExporter: VideoExporter
     private let merger: StreamCopyMerger
     private var workerTask: Task<Void, Never>?
-    private var activeJobID: UUID?
     private var activeTask: Task<ExportResult, Error>?
 
     public init(
@@ -69,8 +67,7 @@ public final class ExportJobQueue {
         smartCutExporter: SmartCutExporter = SmartCutExporter(),
         merger: StreamCopyMerger = StreamCopyMerger()
     ) {
-        self.exporter = exporter
-        self.smartCutExporter = smartCutExporter
+        self.videoExporter = VideoExporter(streamCopy: exporter, smartCut: smartCutExporter)
         self.merger = merger
     }
 
@@ -125,9 +122,7 @@ public final class ExportJobQueue {
         case .queued:
             jobs[idx].status = .cancelled
         case .running:
-            if activeJobID == id {
-                activeTask?.cancel()
-            }
+            activeTask?.cancel()
         case .completed, .cancelled, .failed:
             break
         }
@@ -156,7 +151,6 @@ public final class ExportJobQueue {
             guard let self else { return }
             while let nextIndex = self.jobs.firstIndex(where: { $0.status == .queued }) {
                 let job = self.jobs[nextIndex]
-                self.activeJobID = job.id
                 let initialProgress = ExportProgress(
                     fractionCompleted: 0,
                     stageDescription: "Starting…",
@@ -165,64 +159,42 @@ public final class ExportJobQueue {
                 )
                 self.jobs[nextIndex].status = .running(initialProgress)
 
-                let task = Task<ExportResult, Error> { [weak self] in
-                    guard let self else { throw CancellationError() }
+                let onProgress: @Sendable (ExportProgress) -> Void = { [weak self, jobID = job.id] update in
+                    Task { @MainActor [weak self] in
+                        self?.updateProgress(jobID: jobID, progress: update)
+                    }
+                }
+                let task = Task { [videoExporter = self.videoExporter, merger = self.merger] in
                     switch job.payload {
                     case .export(let plan, let mediaInfo, let keyframeIndex, let sourceRange):
-                        if plan.mode == .smartCutExperimental {
-                            return try await self.smartCutExporter.export(
-                                plan: plan,
-                                mediaInfo: mediaInfo,
-                                keyframeIndex: keyframeIndex,
-                                sourceRange: sourceRange
-                            ) { [weak self] update in
-                                Task { @MainActor [weak self] in
-                                    self?.updateProgress(jobID: job.id, progress: update)
-                                }
-                            }
-                        } else {
-                            return try await self.exporter.export(
-                                plan: plan,
-                                sourceRange: sourceRange,
-                                sourceMediaInfo: mediaInfo
-                            ) { [weak self] update in
-                                Task { @MainActor [weak self] in
-                                    self?.updateProgress(jobID: job.id, progress: update)
-                                }
-                            }
-                        }
+                        return try await videoExporter.export(
+                            plan: plan,
+                            mediaInfo: mediaInfo,
+                            keyframeIndex: keyframeIndex,
+                            sourceRange: sourceRange,
+                            onProgress: onProgress
+                        )
                     case .merge(let plan):
-                        return try await self.merger.merge(plan: plan) { [weak self] update in
-                            Task { @MainActor [weak self] in
-                                self?.updateProgress(jobID: job.id, progress: update)
-                            }
-                        }
+                        return try await merger.merge(plan: plan, onProgress: onProgress)
                     }
                 }
                 self.activeTask = task
 
+                let status: JobStatus
                 do {
                     let result = try await task.value
-                    if let idx = self.jobs.firstIndex(where: { $0.id == job.id }) {
-                        self.jobs[idx].status = .completed(outputURLs: result.outputURLs, fileSize: result.fileSize)
-                        self.onJobCompleted?(self.jobs[idx])
-                    }
-                } catch is CancellationError {
-                    if let idx = self.jobs.firstIndex(where: { $0.id == job.id }) {
-                        self.jobs[idx].status = .cancelled
-                    }
-                } catch let procErr as ProcessError where Self.isCancelledProcessError(procErr) {
-                    if let idx = self.jobs.firstIndex(where: { $0.id == job.id }) {
-                        self.jobs[idx].status = .cancelled
-                    }
+                    status = .completed(outputURLs: result.outputURLs, fileSize: result.fileSize)
+                } catch is CancellationError, ProcessError.cancelled {
+                    status = .cancelled
                 } catch {
-                    if let idx = self.jobs.firstIndex(where: { $0.id == job.id }) {
-                        self.jobs[idx].status = .failed(error.localizedDescription)
+                    status = .failed(error.localizedDescription)
+                }
+                if let idx = self.jobs.firstIndex(where: { $0.id == job.id }) {
+                    self.jobs[idx].status = status
+                    if status != .cancelled {
                         self.onJobCompleted?(self.jobs[idx])
                     }
                 }
-
-                self.activeJobID = nil
                 self.activeTask = nil
             }
             self.workerTask = nil
@@ -235,10 +207,5 @@ public final class ExportJobQueue {
             return
         }
         jobs[idx].status = .running(progress)
-    }
-
-    private static func isCancelledProcessError(_ error: ProcessError) -> Bool {
-        if case .cancelled = error { return true }
-        return false
     }
 }

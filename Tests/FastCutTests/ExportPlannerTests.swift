@@ -102,6 +102,9 @@ struct ExportPlannerTests {
     func shortGapWithinSingleGOPMergesSegmentsWithWarning() {
         var session = EditSession(sourceURL: sourceURL, duration: t(10))
         session.removeRange(CMTimeRange(start: t(4.5), end: t(5.5)))
+        let outroID = session.segments[1].id
+        let labeled = session.setSegmentLabel("Outro", for: outroID)
+        #expect(labeled)
 
         let plan = ExportPlanner.makePlan(
             session: session,
@@ -113,6 +116,7 @@ struct ExportPlannerTests {
 
         #expect(plan.canExport)
         #expect(plan.plannedSegments.count == 1)
+        #expect(plan.segmentLabels == ["Outro"])
         #expect(plan.warnings.contains { $0.code == "gop_merge" })
     }
 
@@ -389,6 +393,7 @@ struct ExportPlannerTests {
         #expect(reorderedPlan.canExport)
         #expect(reorderedPlan.usesCustomOrder)
         #expect(reorderedPlan.plannedSegments.count == 2)
+        #expect(reorderedPlan.segmentLabels == ["Outro", "Intro"])
         #expect(reorderedPlan.plannedSegments[0].actualRange.start == t(4))
         #expect(reorderedPlan.plannedSegments[1].actualRange.start == t(0))
     }

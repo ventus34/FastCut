@@ -8,6 +8,12 @@ public struct ExportPlanner: Sendable {
     public static let supportedContainers: Set<String> = ["mp4", "mov", "m4v", "mkv", "webm"]
     public static let supportedExternalSubtitleExtensions: Set<String> = ["srt", "vtt", "ass", "ssa"]
 
+    private struct SegmentCut {
+        let requestedRange: CMTimeRange
+        let actualRange: CMTimeRange
+        let label: String?
+    }
+
     public static func makePlan(
         session: EditSession,
         mediaInfo: MediaInfo,
@@ -135,122 +141,59 @@ public struct ExportPlanner: Sendable {
                 || !seg.end.isApproximatelyEqual(to: session.sourceRange.end)
         }
 
-        if needsInteriorSnapping && (keyframeIndex == nil || keyframeIndex?.isEmpty == true) {
+        var cuts: [SegmentCut] = []
+        var firstOpenGOPCut: CMTime?
+        if needsInteriorSnapping && keyframeIndex?.isEmpty != false {
             blockingIssues.append(.missingKeyframeIndex)
-        }
-
-        // Plan segments (snapped in Stream Copy, frame-exact in Smart Cut)
-        var rawPlanned: [(PlannedSegment, String?)] = []
-        var openGOPStartCuts: [CMTime] = []
-        if !effectiveSegments.isEmpty && (!needsInteriorSnapping || (keyframeIndex != nil && keyframeIndex?.isEmpty == false)) {
-            if mode == .smartCutExperimental {
-                for (idx, seg) in effectiveSegments.enumerated() {
-                    rawPlanned.append((
-                        PlannedSegment(index: idx, requestedRange: seg.sourceRange, actualRange: seg.sourceRange),
-                        seg.label
-                    ))
-                }
-            } else {
-                for (idx, seg) in effectiveSegments.enumerated() {
-                    let actualStart: CMTime
-                    if operation == .remuxOnly || seg.start.isApproximatelyEqual(to: session.sourceRange.start) {
-                        actualStart = session.sourceRange.start
-                    } else if let kf = keyframeIndex?.nearestAtOrBefore(seg.start), kf.isRandomAccess {
-                        actualStart = max(session.sourceRange.start, kf.pts)
-                        if kf.safety == .openGOPWithLeadingFrames {
-                            openGOPStartCuts.append(actualStart)
-                        }
-                    } else {
-                        blockingIssues.append(.noAccessPointForCut(seg.start))
-                        continue
-                    }
-
-                    let actualEnd: CMTime
-                    if operation == .remuxOnly || seg.end.isApproximatelyEqual(to: session.sourceRange.end) {
-                        actualEnd = session.sourceRange.end
-                    } else if let boundary = keyframeIndex?.endBoundary(atOrAfter: seg.end) {
-                        actualEnd = min(session.sourceRange.end, boundary)
-                    } else {
-                        actualEnd = session.sourceRange.end
-                    }
-
-                    if CMTimeCompare(actualEnd, actualStart) <= 0 {
-                        continue
-                    }
-
-                    rawPlanned.append((
-                        PlannedSegment(
-                            index: idx,
-                            requestedRange: seg.sourceRange,
-                            actualRange: CMTimeRange(start: actualStart, end: actualEnd)
-                        ),
-                        seg.label
-                    ))
-                }
-            }
-        }
-
-        // Preserve user order when segments are reordered; otherwise sort chronologically and
-        // merge overlapping (or touching, for singleFile) snapped segments.
-        var mergedPlanned: [PlannedSegment] = []
-        var plannedLabels: [String?] = []
-        var didMergeGOP = false
-
-        if usesCustomOrder {
-            for (idx, (item, label)) in rawPlanned.enumerated() {
-                mergedPlanned.append(
-                    PlannedSegment(
-                        id: item.id,
-                        index: idx,
-                        requestedRange: item.requestedRange,
-                        actualRange: item.actualRange
-                    )
-                )
-                plannedLabels.append(label)
-            }
         } else {
-            let sortedRaw = rawPlanned.sorted { CMTimeCompare($0.0.actualRange.start, $1.0.actualRange.start) < 0 }
-            for (item, label) in sortedRaw {
-                guard let last = mergedPlanned.last else {
-                    mergedPlanned.append(
-                        PlannedSegment(index: 0, requestedRange: item.requestedRange, actualRange: item.actualRange)
-                    )
-                    plannedLabels.append(label)
+            for segment in effectiveSegments {
+                let requestedRange = segment.sourceRange
+                if mode == .smartCutExperimental {
+                    cuts.append(SegmentCut(
+                        requestedRange: requestedRange,
+                        actualRange: requestedRange,
+                        label: segment.label
+                    ))
                     continue
                 }
-                let cmp = CMTimeCompare(item.actualRange.start, last.actualRange.end)
-                let shouldMerge = operation == .separateSegments ? (cmp < 0) : (cmp <= 0)
-                if shouldMerge {
-                    didMergeGOP = true
-                    let newEnd = CMTimeCompare(item.actualRange.end, last.actualRange.end) > 0
-                        ? item.actualRange.end
-                        : last.actualRange.end
-                    let reqEnd = CMTimeCompare(item.requestedRange.end, last.requestedRange.end) > 0
-                        ? item.requestedRange.end
-                        : last.requestedRange.end
-                    mergedPlanned[mergedPlanned.count - 1] = PlannedSegment(
-                        id: last.id,
-                        index: last.index,
-                        requestedRange: CMTimeRange(start: last.requestedRange.start, end: reqEnd),
-                        actualRange: CMTimeRange(start: last.actualRange.start, end: newEnd)
-                    )
-                    if plannedLabels[plannedLabels.count - 1] == nil {
-                        plannedLabels[plannedLabels.count - 1] = label
+
+                let actualStart: CMTime
+                if operation == .remuxOnly || segment.start.isApproximatelyEqual(to: session.sourceRange.start) {
+                    actualStart = session.sourceRange.start
+                } else if let keyframe = keyframeIndex?.nearestAtOrBefore(segment.start), keyframe.isRandomAccess {
+                    actualStart = max(session.sourceRange.start, keyframe.pts)
+                    if firstOpenGOPCut == nil, keyframe.safety == .openGOPWithLeadingFrames {
+                        firstOpenGOPCut = actualStart
                     }
                 } else {
-                    mergedPlanned.append(
-                        PlannedSegment(
-                            index: mergedPlanned.count,
-                            requestedRange: item.requestedRange,
-                            actualRange: item.actualRange
-                        )
-                    )
-                    plannedLabels.append(label)
+                    blockingIssues.append(.noAccessPointForCut(segment.start))
+                    continue
                 }
+
+                let actualEnd: CMTime
+                if operation == .remuxOnly || segment.end.isApproximatelyEqual(to: session.sourceRange.end) {
+                    actualEnd = session.sourceRange.end
+                } else if let boundary = keyframeIndex?.endBoundary(atOrAfter: segment.end) {
+                    actualEnd = min(session.sourceRange.end, boundary)
+                } else {
+                    actualEnd = session.sourceRange.end
+                }
+                guard actualEnd > actualStart else { continue }
+                cuts.append(SegmentCut(
+                    requestedRange: requestedRange,
+                    actualRange: CMTimeRange(start: actualStart, end: actualEnd),
+                    label: segment.label
+                ))
             }
         }
 
-        if didMergeGOP {
+        let plannedCuts = usesCustomOrder ? cuts : mergeCuts(cuts, includingTouching: operation != .separateSegments)
+        let plannedSegments = plannedCuts.enumerated().map { index, cut in
+            PlannedSegment(index: index, requestedRange: cut.requestedRange, actualRange: cut.actualRange)
+        }
+        let plannedLabels = plannedCuts.map(\.label)
+
+        if plannedCuts.count < cuts.count {
             warnings.append(
                 ExportWarning(
                     code: "gop_merge",
@@ -259,7 +202,7 @@ public struct ExportPlanner: Sendable {
             )
         }
 
-        let hasShifts = mergedPlanned.contains { !$0.isExact }
+        let hasShifts = plannedSegments.contains { !$0.isExact }
         if hasShifts && mode == .streamCopy {
             warnings.append(
                 ExportWarning(
@@ -269,19 +212,19 @@ public struct ExportPlanner: Sendable {
             )
         }
 
-        if let firstOpenGOP = openGOPStartCuts.first, mode == .streamCopy {
+        if let firstOpenGOPCut, mode == .streamCopy {
             warnings.append(
                 ExportWarning(
                     code: "open_gop_cut",
-                    message: "Cut at \(TimeFormatting.formatTimecode(firstOpenGOP)) aligns to an open-GOP access point with leading frames (e.g. HEVC CRA); initial frames near the boundary may be skipped or glitch in some players."
+                    message: "Cut at \(TimeFormatting.formatTimecode(firstOpenGOPCut)) aligns to an open-GOP access point with leading frames (e.g. HEVC CRA); initial frames near the boundary may be skipped or glitch in some players."
                 )
             )
         }
 
         var smartCutSummary: SmartCutSummary?
-        if mode == .smartCutExperimental && !mergedPlanned.isEmpty {
+        if mode == .smartCutExperimental && !plannedSegments.isEmpty {
             smartCutSummary = computeSmartCutSummary(
-                plannedSegments: mergedPlanned,
+                plannedSegments: plannedSegments,
                 sourceRange: session.sourceRange,
                 keyframeIndex: keyframeIndex
             )
@@ -515,17 +458,16 @@ public struct ExportPlanner: Sendable {
             let effectiveTemplate = segmentFilenameTemplate ?? (hasLabels ? "{name}_part{index}_{label}" : nil)
 
             var usedNames = Set<String>()
-            outputFileURLs = mergedPlanned.enumerated().map { idx, seg in
-                let label = idx < plannedLabels.count ? plannedLabels[idx] : nil
+            outputFileURLs = plannedCuts.enumerated().map { idx, cut in
                 var filename: String
                 if let effectiveTemplate {
                     filename = AppSettings.renderFilename(
                         template: effectiveTemplate,
                         sourceStem: stem,
                         index: idx + 1,
-                        label: label,
-                        start: seg.actualRange.start,
-                        end: seg.actualRange.end,
+                        label: cut.label,
+                        start: cut.actualRange.start,
+                        end: cut.actualRange.end,
                         ext: containerExt
                     )
                 } else {
@@ -549,7 +491,7 @@ public struct ExportPlanner: Sendable {
         }
 
         let requestedDuration = effectiveSegments.reduce(CMTime.zero) { CMTimeAdd($0, $1.duration) }
-        let plannedDuration = mergedPlanned.reduce(CMTime.zero) { CMTimeAdd($0, $1.actualRange.duration) }
+        let plannedDuration = plannedSegments.reduce(CMTime.zero) { CMTimeAdd($0, $1.actualRange.duration) }
 
         let estimatedBytes: Int64?
         if let fileSize = mediaInfo.fileSize, fileSize > 0, mediaInfo.duration.seconds > 0 {
@@ -566,7 +508,7 @@ public struct ExportPlanner: Sendable {
             operation: operation,
             mode: mode,
             containerExtension: containerExt,
-            plannedSegments: mergedPlanned,
+            plannedSegments: plannedSegments,
             streamDecisions: streamDecisions,
             warnings: warnings,
             blockingIssues: blockingIssues,
@@ -582,6 +524,29 @@ public struct ExportPlanner: Sendable {
             segmentLabels: plannedLabels,
             usesCustomOrder: usesCustomOrder
         )
+    }
+
+    private static func mergeCuts(_ cuts: [SegmentCut], includingTouching: Bool) -> [SegmentCut] {
+        let sorted = cuts.sorted { $0.actualRange.start < $1.actualRange.start }
+        var merged: [SegmentCut] = []
+        for cut in sorted {
+            let start = cut.actualRange.start
+            guard let last = merged.last,
+                  start < last.actualRange.end || (includingTouching && start == last.actualRange.end) else {
+                merged.append(cut)
+                continue
+            }
+
+            let requestedEnd = cut.requestedRange.end > last.requestedRange.end
+                ? cut.requestedRange.end : last.requestedRange.end
+            let actualEnd = cut.actualRange.end > last.actualRange.end ? cut.actualRange.end : last.actualRange.end
+            merged[merged.count - 1] = SegmentCut(
+                requestedRange: CMTimeRange(start: last.requestedRange.start, end: requestedEnd),
+                actualRange: CMTimeRange(start: last.actualRange.start, end: actualEnd),
+                label: last.label ?? cut.label
+            )
+        }
+        return merged
     }
 
     private static func makeAudioExtractPlan(

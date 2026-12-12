@@ -220,11 +220,7 @@ public final class MergeCoordinator {
                 self.lastMergedURL = result.outputURL
                 self.isShowingSheet = false
                 onSuccess(result.outputURL)
-            } catch is CancellationError {
-                self.isMerging = false
-                self.progress = nil
-                onCancel()
-            } catch let procErr as ProcessError where isCancelledError(procErr) {
+            } catch is CancellationError, ProcessError.cancelled {
                 self.isMerging = false
                 self.progress = nil
                 onCancel()
@@ -240,10 +236,5 @@ public final class MergeCoordinator {
     public func cancelMerge() -> Task<Void, Never>? {
         mergeTask?.cancel()
         return mergeTask
-    }
-
-    private func isCancelledError(_ error: ProcessError) -> Bool {
-        if case .cancelled = error { return true }
-        return false
     }
 }

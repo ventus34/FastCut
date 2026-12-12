@@ -726,48 +726,36 @@ public final class AppState {
     public func trimStartToPlayhead() {
         ensureSessionReadyFromPlaybackIfNeeded()
         guard var currentSession = session else { return }
-        let previous = currentSession
         let target = snappedTimeIfEnabled(currentTime.clamped(to: currentSession.sourceRange))
         guard currentSession.trimStart(to: target) else {
             showToast("Move playhead right of start to trim start", isError: true)
             return
         }
-        history.record(previousSession: previous, actionDescription: "Trim start")
-        playbackController.pause()
-        session = currentSession
-        persistCurrentSession()
+        commitEdit(currentSession, action: "Trim start", pausePlayback: true)
         showToast("Trimmed start to \(TimeFormatting.formatTimecode(target))")
     }
 
     public func trimEndToPlayhead() {
         ensureSessionReadyFromPlaybackIfNeeded()
         guard var currentSession = session else { return }
-        let previous = currentSession
         let target = snappedTimeIfEnabled(currentTime.clamped(to: currentSession.sourceRange))
         guard currentSession.trimEnd(to: target) else {
             showToast("Move playhead left of end to trim end", isError: true)
             return
         }
-        history.record(previousSession: previous, actionDescription: "Trim end")
-        playbackController.pause()
-        session = currentSession
-        persistCurrentSession()
+        commitEdit(currentSession, action: "Trim end", pausePlayback: true)
         showToast("Trimmed end at \(TimeFormatting.formatTimecode(target))")
     }
 
     public func splitAtPlayhead() {
         ensureSessionReadyFromPlaybackIfNeeded()
         guard var currentSession = session else { return }
-        let previous = currentSession
         let target = snappedTimeIfEnabled(currentTime.clamped(to: currentSession.sourceRange))
         guard currentSession.split(at: target) else {
             showToast("Place playhead inside a kept segment to split", isError: true)
             return
         }
-        history.record(previousSession: previous, actionDescription: "Split segment")
-        playbackController.pause()
-        session = currentSession
-        persistCurrentSession()
+        commitEdit(currentSession, action: "Split segment", pausePlayback: true)
         showToast("Split at \(TimeFormatting.formatTimecode(target))")
     }
 
@@ -778,46 +766,32 @@ public final class AppState {
     public func toggleSegment(at time: CMTime) {
         ensureSessionReadyFromPlaybackIfNeeded()
         guard var currentSession = session else { return }
-        let previous = currentSession
         guard currentSession.toggleSegment(at: time) else { return }
-        history.record(previousSession: previous, actionDescription: "Toggle segment")
-        playbackController.pause()
-        session = currentSession
-        persistCurrentSession()
+        commitEdit(currentSession, action: "Toggle segment", pausePlayback: true)
     }
 
     public func invertSelection() {
         ensureSessionReadyFromPlaybackIfNeeded()
         guard var currentSession = session else { return }
-        let previous = currentSession
         guard currentSession.invertSelection() else {
             showToast("Nothing to invert", isError: true)
             return
         }
-        history.record(previousSession: previous, actionDescription: "Invert selection")
-        playbackController.pause()
-        session = currentSession
-        persistCurrentSession()
+        commitEdit(currentSession, action: "Invert selection", pausePlayback: true)
         showToast("Inverted kept/removed ranges")
     }
 
     public func removeSegment(id: UUID) {
         guard var currentSession = session else { return }
-        let previous = currentSession
         guard currentSession.removeSegment(id: id) else { return }
-        history.record(previousSession: previous, actionDescription: "Remove segment")
-        session = currentSession
-        persistCurrentSession()
+        commitEdit(currentSession, action: "Remove segment")
         refreshActiveExportPlan()
     }
 
     public func setSegmentLabel(_ label: String?, for id: UUID) {
         guard var currentSession = session else { return }
-        let previous = currentSession
         guard currentSession.setSegmentLabel(label, for: id) else { return }
-        history.record(previousSession: previous, actionDescription: "Rename segment")
-        session = currentSession
-        persistCurrentSession()
+        commitEdit(currentSession, action: "Rename segment")
         refreshActiveExportPlan()
     }
 
@@ -836,22 +810,16 @@ public final class AppState {
 
     public func moveSegmentOrder(id: UUID, by delta: Int) {
         guard var currentSession = session else { return }
-        let previous = currentSession
         guard currentSession.moveSegmentOrder(id: id, by: delta) else { return }
-        history.record(previousSession: previous, actionDescription: "Reorder segments")
-        session = currentSession
-        persistCurrentSession()
+        commitEdit(currentSession, action: "Reorder segments")
         refreshActiveExportPlan()
     }
 
     public func rotateClockwise() {
         ensureSessionReadyFromPlaybackIfNeeded()
         guard var currentSession = session else { return }
-        let previous = currentSession
         currentSession.rotateClockwise()
-        history.record(previousSession: previous, actionDescription: "Rotate 90° CW")
-        session = currentSession
-        persistCurrentSession()
+        commitEdit(currentSession, action: "Rotate 90° CW")
         refreshActiveExportPlan()
         showToast("Lossless Rotation: \(currentSession.rotationDeltaDegrees)°")
     }
@@ -859,11 +827,8 @@ public final class AppState {
     public func rotateCounterClockwise() {
         ensureSessionReadyFromPlaybackIfNeeded()
         guard var currentSession = session else { return }
-        let previous = currentSession
         currentSession.rotateCounterClockwise()
-        history.record(previousSession: previous, actionDescription: "Rotate 90° CCW")
-        session = currentSession
-        persistCurrentSession()
+        commitEdit(currentSession, action: "Rotate 90° CCW")
         refreshActiveExportPlan()
         showToast("Lossless Rotation: \(currentSession.rotationDeltaDegrees)°")
     }
@@ -873,11 +838,8 @@ public final class AppState {
         guard var currentSession = session else { return }
         let normalized = EditSession.normalizeRotation(degrees)
         guard currentSession.rotationDeltaDegrees != normalized else { return }
-        let previous = currentSession
         currentSession.rotationDeltaDegrees = normalized
-        history.record(previousSession: previous, actionDescription: "Change rotation")
-        session = currentSession
-        persistCurrentSession()
+        commitEdit(currentSession, action: "Change rotation")
         refreshActiveExportPlan()
     }
 
@@ -957,16 +919,12 @@ public final class AppState {
             showToast("Set both A and B markers first", isError: true)
             return
         }
-        let previous = currentSession
         let durText = TimeFormatting.formatTimecode(selection.duration)
         guard currentSession.removeSelection() else {
             showToast("That range is already removed", isError: true)
             return
         }
-        history.record(previousSession: previous, actionDescription: "Remove \(durText)")
-        playbackController.pause()
-        session = currentSession
-        persistCurrentSession()
+        commitEdit(currentSession, action: "Remove \(durText)", pausePlayback: true)
         showToast("Removed \(durText)")
     }
 
@@ -993,27 +951,20 @@ public final class AppState {
             showToast("Set both A and B markers first", isError: true)
             return
         }
-        let previous = currentSession
         let durText = TimeFormatting.formatTimecode(selection.duration)
         guard currentSession.keepOnlySelection() else { return }
         guard !currentSession.segments.isEmpty else {
             showToast("Use Keep / Add Segment for this range", isError: true)
             return
         }
-        history.record(previousSession: previous, actionDescription: "Keep only \(durText)")
-        playbackController.pause()
-        session = currentSession
-        persistCurrentSession()
+        commitEdit(currentSession, action: "Keep only \(durText)", pausePlayback: true)
         showToast("Kept \(durText)")
     }
 
     public func resetEdits() {
         guard var currentSession = session, currentSession.hasEdits else { return }
-        let previous = currentSession
         guard currentSession.resetEdits() else { return }
-        history.record(previousSession: previous, actionDescription: "Reset edits")
-        session = currentSession
-        persistCurrentSession()
+        commitEdit(currentSession, action: "Reset edits")
         showToast("Reset all cuts")
     }
 
@@ -1056,6 +1007,16 @@ public final class AppState {
         session = currentSession
         persistCurrentSession()
         refreshActiveExportPlan()
+    }
+
+    private func commitEdit(_ editedSession: EditSession, action: String, pausePlayback: Bool = false) {
+        guard let previous = session else { return }
+        history.record(previousSession: previous, actionDescription: action)
+        if pausePlayback {
+            playbackController.pause()
+        }
+        session = editedSession
+        persistCurrentSession()
     }
 
     // MARK: - Detection, Splitting, Snapshots & Cut Lists

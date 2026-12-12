@@ -21,8 +21,7 @@ public final class ExportCoordinator {
     public private(set) var externalAudioInfo: MediaInfo?
     public private(set) var isProbingExternalAudio: Bool = false
 
-    private let exporter: StreamCopyExporter
-    private let smartCutExporter: SmartCutExporter
+    private let videoExporter: VideoExporter
     private let ffmpegAvailableProvider: @Sendable () -> Bool
     private var exportTask: Task<Void, Never>?
     private var externalAudioProbeTask: Task<Void, Never>?
@@ -32,8 +31,7 @@ public final class ExportCoordinator {
         smartCutExporter: SmartCutExporter = SmartCutExporter(),
         ffmpegAvailableProvider: @escaping @Sendable () -> Bool = { ToolLocator.locate("ffmpeg") != nil }
     ) {
-        self.exporter = exporter
-        self.smartCutExporter = smartCutExporter
+        self.videoExporter = VideoExporter(streamCopy: exporter, smartCut: smartCutExporter)
         self.ffmpegAvailableProvider = ffmpegAvailableProvider
     }
 
@@ -317,27 +315,14 @@ public final class ExportCoordinator {
         exportTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let result: ExportResult
-                if plan.mode == .smartCutExperimental {
-                    result = try await self.smartCutExporter.export(
-                        plan: plan,
-                        mediaInfo: mediaInfo,
-                        keyframeIndex: keyframeIndex,
-                        sourceRange: sourceRange
-                    ) { [weak self] update in
-                        Task { @MainActor [weak self] in
-                            self?.progress = update
-                        }
-                    }
-                } else {
-                    result = try await self.exporter.export(
-                        plan: plan,
-                        sourceRange: sourceRange,
-                        sourceMediaInfo: mediaInfo
-                    ) { [weak self] update in
-                        Task { @MainActor [weak self] in
-                            self?.progress = update
-                        }
+                let result = try await self.videoExporter.export(
+                    plan: plan,
+                    mediaInfo: mediaInfo,
+                    keyframeIndex: keyframeIndex,
+                    sourceRange: sourceRange
+                ) { [weak self] update in
+                    Task { @MainActor [weak self] in
+                        self?.progress = update
                     }
                 }
                 self.isExporting = false
@@ -352,11 +337,7 @@ public final class ExportCoordinator {
                 } else {
                     onSuccess("Exported \(result.outputURL.lastPathComponent)")
                 }
-            } catch is CancellationError {
-                self.isExporting = false
-                self.progress = nil
-                onCancel()
-            } catch let procErr as ProcessError where isCancelledError(procErr) {
+            } catch is CancellationError, ProcessError.cancelled {
                 self.isExporting = false
                 self.progress = nil
                 onCancel()
@@ -416,10 +397,5 @@ public final class ExportCoordinator {
             counter += 1
         }
         return resolved
-    }
-
-    private func isCancelledError(_ error: ProcessError) -> Bool {
-        if case .cancelled = error { return true }
-        return false
     }
 }
