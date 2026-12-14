@@ -121,6 +121,9 @@ struct StatusBarView: View {
     private var queueBadge: some View {
         let jobs = appState.exportQueue.jobs
         let activeCount = appState.exportQueue.activeCount
+        let interruptedCount = appState.exportQueue.interruptedCount
+        let failedCount = appState.exportQueue.failedCount
+        let attentionCount = interruptedCount + failedCount
         let runningProgress: Int? = {
             if let running = appState.exportQueue.runningJob,
                case .running(let prog) = running.status {
@@ -136,9 +139,17 @@ struct StatusBarView: View {
             } else {
                 label = "Queue \(activeCount)"
             }
+        } else if interruptedCount > 0 {
+            label = "\(interruptedCount) Interrupted"
+        } else if failedCount > 0 {
+            label = "\(failedCount) Failed"
         } else {
             label = "\(jobs.count) Job\(jobs.count == 1 ? "" : "s")"
         }
+
+        let badgeColor: Color = activeCount > 0
+            ? Color.cyan
+            : (attentionCount > 0 ? Color.orange : .white.opacity(0.8))
 
         return Button {
             appState.isShowingQueuePopover.toggle()
@@ -148,13 +159,13 @@ struct StatusBarView: View {
                     ProgressView()
                         .controlSize(.mini)
                 } else {
-                    Image(systemName: "tray.full")
+                    Image(systemName: attentionCount > 0 ? "exclamationmark.triangle.fill" : "tray.full")
                         .font(.system(size: 9))
                 }
                 Text(label)
                     .font(.system(size: 10, weight: .medium).monospacedDigit())
             }
-            .foregroundStyle(activeCount > 0 ? Color.cyan : .white.opacity(0.8))
+            .foregroundStyle(badgeColor)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))

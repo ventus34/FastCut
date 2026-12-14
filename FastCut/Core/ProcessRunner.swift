@@ -106,11 +106,18 @@ private final class ProcessExecutionState: @unchecked Sendable {
     private let captureStdout: Bool
     private let maxStderrBytes: Int
     private let onStdoutLine: (@Sendable (String) -> Void)?
+    private let onStdoutChunk: (@Sendable (Data) -> Void)?
 
-    init(captureStdout: Bool, maxStderrBytes: Int, onStdoutLine: (@Sendable (String) -> Void)?) {
+    init(
+        captureStdout: Bool,
+        maxStderrBytes: Int,
+        onStdoutLine: (@Sendable (String) -> Void)?,
+        onStdoutChunk: (@Sendable (Data) -> Void)? = nil
+    ) {
         self.captureStdout = captureStdout
         self.maxStderrBytes = max(1024, maxStderrBytes)
         self.onStdoutLine = onStdoutLine
+        self.onStdoutChunk = onStdoutChunk
     }
 
     func setProcess(_ process: Process) -> Bool {
@@ -166,6 +173,9 @@ private final class ProcessExecutionState: @unchecked Sendable {
 
     func appendStdout(_ chunk: Data) {
         guard !chunk.isEmpty else { return }
+        if let onStdoutChunk {
+            onStdoutChunk(chunk)
+        }
         var linesToEmit: [String] = []
 
         lock.lock()
@@ -253,14 +263,16 @@ public final class ProcessRunner: Sendable {
         currentDirectoryURL: URL? = nil,
         captureStdout: Bool = true,
         maxStderrBytes: Int = 262_144,
-        onStdoutLine: (@Sendable (String) -> Void)? = nil
+        onStdoutLine: (@Sendable (String) -> Void)? = nil,
+        onStdoutChunk: (@Sendable (Data) -> Void)? = nil
     ) async throws -> ProcessOutput {
         try Task.checkCancellation()
 
         let state = ProcessExecutionState(
             captureStdout: captureStdout,
             maxStderrBytes: maxStderrBytes,
-            onStdoutLine: onStdoutLine
+            onStdoutLine: onStdoutLine,
+            onStdoutChunk: onStdoutChunk
         )
 
         return try await withTaskCancellationHandler {

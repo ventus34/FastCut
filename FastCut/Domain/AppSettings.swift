@@ -15,10 +15,13 @@ public final class AppSettings {
         public static let defaultOutputDirectoryPath = "FastCut.settings.defaultOutputDirectoryPath"
         public static let revealInFinderAfterExport = "FastCut.settings.revealInFinderAfterExport"
         public static let autoRemuxPreviewForMKV = "FastCut.settings.autoRemuxPreviewForMKV"
+        public static let nonNativePlaybackPreference = "FastCut.settings.nonNativePlaybackPreference"
         public static let showWaveform = "FastCut.settings.showWaveform"
+        public static let diskCacheLimitMB = "FastCut.settings.diskCacheLimitMB"
     }
 
     private let userDefaults: UserDefaults
+    private let diskCache: MediaDiskCache?
 
     public var customFFmpegPath: String {
         didSet { userDefaults.set(customFFmpegPath, forKey: Keys.customFFmpegPath) }
@@ -47,12 +50,38 @@ public final class AppSettings {
     public var autoRemuxPreviewForMKV: Bool {
         didSet { userDefaults.set(autoRemuxPreviewForMKV, forKey: Keys.autoRemuxPreviewForMKV) }
     }
+    public var nonNativePlaybackPreference: NonNativePlaybackPreference {
+        didSet {
+            userDefaults.set(nonNativePlaybackPreference.rawValue, forKey: Keys.nonNativePlaybackPreference)
+            let remuxFlag = (nonNativePlaybackPreference == .temporaryMOVRemux)
+            if autoRemuxPreviewForMKV != remuxFlag {
+                autoRemuxPreviewForMKV = remuxFlag
+            }
+        }
+    }
     public var showWaveform: Bool {
         didSet { userDefaults.set(showWaveform, forKey: Keys.showWaveform) }
     }
+    public var diskCacheLimitMB: Int {
+        didSet {
+            let clamped = max(16, min(4096, diskCacheLimitMB))
+            if clamped != diskCacheLimitMB {
+                diskCacheLimitMB = clamped
+                return
+            }
+            userDefaults.set(clamped, forKey: Keys.diskCacheLimitMB)
+            let bytes = Int64(clamped) * 1024 * 1024
+            if let diskCache {
+                Task {
+                    await diskCache.setMaxBytes(bytes)
+                }
+            }
+        }
+    }
 
-    public init(userDefaults: UserDefaults = .standard) {
+    public init(userDefaults: UserDefaults = .standard, diskCache: MediaDiskCache? = .shared) {
         self.userDefaults = userDefaults
+        self.diskCache = diskCache
         self.customFFmpegPath = userDefaults.string(forKey: Keys.customFFmpegPath) ?? ""
         self.customFFprobePath = userDefaults.string(forKey: Keys.customFFprobePath) ?? ""
         let step = userDefaults.double(forKey: Keys.jumpSecondsStep)
@@ -64,8 +93,26 @@ public final class AppSettings {
         self.segmentFileTemplate = (segTmpl?.isEmpty == false) ? segTmpl! : "{name}_part{index}"
         self.defaultOutputDirectoryPath = userDefaults.string(forKey: Keys.defaultOutputDirectoryPath) ?? ""
         self.revealInFinderAfterExport = userDefaults.object(forKey: Keys.revealInFinderAfterExport) as? Bool ?? false
-        self.autoRemuxPreviewForMKV = userDefaults.object(forKey: Keys.autoRemuxPreviewForMKV) as? Bool ?? true
+        let resolvedPref: NonNativePlaybackPreference
+        if let rawPref = userDefaults.string(forKey: Keys.nonNativePlaybackPreference),
+           let pref = NonNativePlaybackPreference(rawValue: rawPref) {
+            resolvedPref = pref
+        } else {
+            resolvedPref = .continuousEngine
+        }
+        self.nonNativePlaybackPreference = resolvedPref
+        self.autoRemuxPreviewForMKV = userDefaults.object(forKey: Keys.autoRemuxPreviewForMKV) as? Bool
+            ?? (resolvedPref == .temporaryMOVRemux)
         self.showWaveform = userDefaults.object(forKey: Keys.showWaveform) as? Bool ?? true
+        let cachedMB = userDefaults.integer(forKey: Keys.diskCacheLimitMB)
+        let resolvedMB = cachedMB > 0 ? max(16, min(4096, cachedMB)) : 256
+        self.diskCacheLimitMB = resolvedMB
+        let bytes = Int64(resolvedMB) * 1024 * 1024
+        if let diskCache {
+            Task {
+                await diskCache.setMaxBytes(bytes)
+            }
+        }
     }
 
     public func resetToDefaults() {
@@ -77,8 +124,10 @@ public final class AppSettings {
         segmentFileTemplate = "{name}_part{index}"
         defaultOutputDirectoryPath = ""
         revealInFinderAfterExport = false
-        autoRemuxPreviewForMKV = true
+        nonNativePlaybackPreference = .continuousEngine
+        autoRemuxPreviewForMKV = false
         showWaveform = true
+        diskCacheLimitMB = 256
     }
 
     public var defaultOutputDirectoryURL: URL? {

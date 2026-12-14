@@ -1,7 +1,7 @@
 import CoreMedia
 import Foundation
 
-public enum OutputContainer: String, CaseIterable, Identifiable, Sendable {
+public enum OutputContainer: String, CaseIterable, Identifiable, Codable, Sendable {
     case mp4
     case mov
     case m4v

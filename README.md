@@ -7,18 +7,20 @@ Minimalist, keyboard-first macOS 14.0+ native video trimmer for fast lossless cu
 ## Features
 
 - **Lossless Stream Copy Export**: Uses FFmpeg (`-c copy`) to trim, split, reorder, and remove segments without re-encoding video or audio streams. Never silently falls back to transcoding.
-- **Native Playback & MKV/WebM/TS Preview**: `AVPlayerLayer` hardware-accelerated playback for `MP4`/`MOV`/`M4V` with variable playback speed (`0.25×`–`4×`), audio track switching, mute (`M`), jump-to-timecode (`⌘G`), single-frame stepping, and skip-removed playback (`P`). Non-AVFoundation containers (`MKV`, `WebM`, `TS`/`MTS`) provide FFmpeg frame previews, keyframe thumbnails, and optional instant lossless `.mov` temporary preview remuxing.
-- **Timeline Editing & Audio Waveform**: Asynchronous thumbnail strip, audio waveform visualization, embedded chapter markers, hover frame preview, pinch/button/keyboard zoom (`⌘+` / `⌘-` / `⌘0`), interactive edge-handle dragging with optional Snap to Keyframes (`S`), quick trim (`[` / `]`), split (`C`), toggle (`X`), invert (`I`), segment labeling & reordering, and dashed Stream Copy boundary hints.
-- **Multi-Window & Background Queue**: Open independent windows (`⌘N`), queue multiple exports/merges in the background, and keep recent sessions (`File → Open Recent`) with file size & modification checks.
-- **Extended Lossless Operations**:
+- **Native Playback & Continuous MKV/WebM/TS Playback**: `AVPlayerLayer` hardware-accelerated playback for `MP4`/`MOV`/`M4V`, plus a zero-copy-to-disk `AVSampleBufferDisplayLayer` + FFmpeg continuous decode backend (`VideoToolbox` hardware decode when available, with CPU fallback) for `MKV`, `WebM`, and `TS`/`MTS` without creating temporary `.mov` copies. Includes variable playback speed (`0.25×`–`4×`), audio track switching, embedded (`SRT`/`WebVTT`/`ASS`/`PGS`) & external subtitle preview, mute (`M`), jump-to-timecode (`⌘G`), single-frame stepping, and **Original / Edited / Export Preview** modes (`P`) plus a side-by-side **Join Inspector** (`±2 s` loop, frame-by-frame inspection, and Plan Simulation vs Encoded Output comparison). Fallbacks to temporary lossless `.mov` remuxing or frame-by-frame preview remain configurable in Settings (`⌘,`).
+- **Dynamic Timeline Editing, Storyboard, Audio Waveform & Disk Cache**: Viewport- and zoom-aware thumbnail strip and multi-resolution audio waveform (`1×`–`32×`), embedded chapter markers, hover frame preview, pinch/button/keyboard zoom (`⌘+` / `⌘-` / `⌘0`), interactive edge-handle dragging with optional Snap to Keyframes (`S`), quick trim (`[` / `]`), split (`C`), toggle (`X`), invert (`I`), a drag-and-drop & keyboard-driven **Visual Storyboard** (`⌘B`, reorder with `⌘[` / `⌘]`), segment labeling & reordering, dashed Stream Copy boundary hints, and a verified LRU disk cache for keyframe indices, waveforms, and thumbnails (configurable in Settings `⌘,`).
+- **Projects, Multi-Window & Crash-Safe Persistent Queue**: Save and reopen versioned `.fastcut` project files (`⌥⌘S` / `⌥⌘O`) with relative paths, relinking, and source-change warnings; open independent windows (`⌘N`); persist active and queued export/merge jobs atomically across restarts (`interrupted` recovery with in-place Retry / Retry Anyway / Retry New Name and pre-flight verification for source changes, unmounted volumes, disk space, and destination name collisions), queue multiple exports/merges in the background, and keep recent sessions (`File → Open Recent`) with file size & modification checks.
+- **Presets, Batch Processing & Extended Lossless Operations**:
+  - **Operation Presets & Profiles**: Save, edit, duplicate, delete, and quick-run export/split/remux profiles with language-matched audio track selection (independent of stream indices) and missing-language policies.
+  - **Batch Processing (`⇧⌘B`)**: Drop or pick multiple files to choose between Merge or independent batch processing with head/tail trims, edge black-frame removal, audio language selection, metadata stripping, audio extraction, compatible remuxing, and duration splits—previewing per-file plans, deterministic non-colliding filenames, warnings, and errors before queueing.
   - **Single File** or **Separate Segments** (custom filename templates `{name}_part{index}_{label}`).
   - **Container Remuxing** across `MP4`, `MOV`, `M4V`, `MKV`, and `WebM` with explicit codec compatibility checks.
   - **Lossless Audio Extraction** (`M4A`, `MP3`, `Opus`, `FLAC`, `WAV`, `AC3`, `MKA`) with multi-track selection.
   - **Merge Compatible Videos** (`⇧⌘M` or drop 2+ files) with pre-merge codec/resolution/rotation/pixel-format/audio/container validation.
   - **Lossless Transforms & External Tracks**: Container rotation (`R` / `⇧R`), metadata stripping (GPS/camera tags), external audio mux/replace, and external `.srt`/`.vtt`/`.ass` subtitles.
-  - **Auto-Detection & Smart Splitting**: FFmpeg `silencedetect`, `blackdetect`, and `scdet` scene detection, plus splitting by embedded chapters, fixed duration, or target file size.
-  - **Snapshots & Cut Lists**: Export current frame (`⇧⌘E`) to PNG/JPEG/HEIC, copy YouTube chapters, and import/export JSON, CSV, or CMX 3600 EDL cut lists.
-  - **Experimental Smart Cut** (opt-in only for 8-bit SDR H.264/HEVC): re-encodes only partial boundary GOPs while stream-copying the interior body.
+  - **Selective Silence Removal & Exact Size-Limit Splitting**: FFmpeg `silencedetect` (`Podcast`, `Interview`, `Gameplay`, `Screen Recording` presets, adjustable pre/post speech margins, short-speech protection, unlimited hit list with per-hit checkboxes & audition, real Stream Copy savings preview, single-step Undo), `blackdetect`, `scdet` scene detection, plus splitting by chapters, duration, approximate size, or **Exact Byte-Limit Split** (per-GOP packet byte analysis + container overhead model + on-disk byte verification and automatic boundary rollback).
+  - **Snapshots & Cut Lists**: Export current frame (`⇧⌘E`) to PNG/JPEG/HEIC, copy YouTube chapters, import JSON or CSV cut lists, and export JSON, CSV, or CMX 3600 EDL cut lists.
+  - **Smart Cut (Experimental)** (opt-in only for verified 8-bit SDR profiles: `H.264` & `HEVC` in `MP4`/`MOV`/`M4V`/`MKV`, `VP9` in `MKV`/`WebM`): re-encodes only partial boundary GOPs with decoupled lossless segment audio copy and open-GOP safety handling while stream-copying the interior body. 10-bit and HDR sources remain strictly lossless Stream Copy.
 
 ## Screenshots
 
@@ -57,15 +59,20 @@ Minimalist, keyboard-first macOS 14.0+ native video trimmer for fast lossless cu
 | `K` | Keep the first selected range or add another to the output |
 | `I` | Invert kept and removed ranges |
 | `S` | Toggle Snap to Keyframes |
+| `Cmd + B` | Toggle visual Storyboard |
+| `Cmd + [` / `Cmd + ]` | Move selected segment earlier / later |
 | `Esc` | Clear A/B selection |
-| `P` | Toggle Skip Removed Sections during playback |
+| `P` | Toggle Original / Edited preview mode |
 | `R` / `Shift + R` | Rotate 90° CW / CCW (lossless) |
 | `Cmd + +` / `Cmd + -` / `Cmd + 0` | Zoom in / out / reset timeline |
 | `Cmd + Z` / `Cmd + Shift + Z` | Undo / Redo |
 | `Cmd + O` / `Cmd + N` | Open video file / New window |
+| `Option + Cmd + O` | Open `.fastcut` project |
+| `Option + Cmd + S` / `Shift + Option + Cmd + S` | Save / Save As `.fastcut` project |
 | `Cmd + S` / `Cmd + Shift + S` | Review plan & export / Quick Export to queue |
 | `Cmd + Shift + E` | Save frame snapshot |
 | `Cmd + Shift + M` | Merge compatible videos |
+| `Cmd + Shift + B` | Batch process multiple videos |
 | `Cmd + ,` | Open Settings |
 | `F` | Toggle full screen |
 | `?` / `Cmd + /` | Show keyboard shortcuts |
@@ -80,7 +87,7 @@ Minimalist, keyboard-first macOS 14.0+ native video trimmer for fast lossless cu
   ```
 - **Limitations**:
   - Stream Copy cuts snap to verified keyframes/access points; exact frame-level cuts inside a GOP require explicit opt-in to **Smart Cut (Experimental)**.
-  - Smart Cut is intentionally restricted to 8-bit SDR H.264/HEVC; 10-bit and HDR sources remain strictly lossless Stream Copy.
+  - Smart Cut is intentionally restricted to verified 8-bit SDR profiles (`H.264`/`HEVC` in `MP4`/`MOV`/`M4V`/`MKV`, and `VP9` in `MKV`/`WebM`); 10-bit and HDR sources remain strictly lossless Stream Copy.
   - Note on FFmpeg distribution: If bundling FFmpeg binaries in future releases, review FFmpeg's LGPL/GPL build configuration and license obligations.
 
 ## Build, Test & Releases

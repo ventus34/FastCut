@@ -25,16 +25,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func application(_ sender: NSApplication, openFile filename: String) -> Bool {
         let url = URL(fileURLWithPath: filename)
-        AppManager.shared.activeWindowState?.openVideo(url: url)
+        if url.pathExtension.lowercased() == "fastcut" {
+            _ = AppManager.shared.activeWindowState?.openProject(url: url)
+        } else {
+            AppManager.shared.activeWindowState?.openVideo(url: url)
+        }
         return true
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
         guard let target = AppManager.shared.activeWindowState else { return }
         if urls.count >= 2 {
-            target.openMergeSheet(with: urls)
+            target.pendingMultiFileURLs = urls
         } else if let first = urls.first {
-            target.openVideo(url: first)
+            if first.pathExtension.lowercased() == "fastcut" {
+                _ = target.openProject(url: first)
+            } else {
+                target.openVideo(url: first)
+            }
         }
     }
 
@@ -75,6 +83,24 @@ struct FastCutApp: App {
                 .keyboardShortcut("o", modifiers: .command)
                 .disabled(focusedAppState == nil || isBusy)
 
+                Button("Open Project…") {
+                    focusedAppState?.openProjectPicker()
+                }
+                .keyboardShortcut("o", modifiers: [.command, .option])
+                .disabled(focusedAppState == nil || isBusy)
+
+                Button("Save Project") {
+                    focusedAppState?.saveProject()
+                }
+                .keyboardShortcut("s", modifiers: [.command, .option])
+                .disabled(!hasSession || isBusy)
+
+                Button("Save Project As…") {
+                    focusedAppState?.saveProjectAs()
+                }
+                .keyboardShortcut("s", modifiers: [.command, .option, .shift])
+                .disabled(!hasSession || isBusy)
+
                 Menu("Open Recent") {
                     if appManager.recentSessions.isEmpty {
                         Text("No Recent Files")
@@ -95,10 +121,29 @@ struct FastCutApp: App {
                 .keyboardShortcut("m", modifiers: [.command, .shift])
                 .disabled(focusedAppState == nil || isBusy)
 
+                Button("Batch Process Videos…") {
+                    focusedAppState?.openBatchSheet()
+                }
+                .keyboardShortcut("b", modifiers: [.command, .shift])
+                .disabled(focusedAppState == nil || isBusy)
+
+                Menu("Run Preset") {
+                    if appManager.presetStore.presets.isEmpty {
+                        Text("No Presets")
+                    } else {
+                        ForEach(appManager.presetStore.presets) { preset in
+                            Button(preset.name) {
+                                focusedAppState?.runPreset(preset)
+                            }
+                        }
+                    }
+                }
+                .disabled(!hasSession || isBusy)
+
                 Divider()
 
                 Button("Export (Stream Copy)…") {
-                    focusedAppState?.openExportSheet(initialOperation: .singleFile)
+                    focusedAppState?.openExportSheet()
                 }
                 .keyboardShortcut("s", modifiers: .command)
                 .disabled(!hasSession || isBusy)
@@ -211,6 +256,44 @@ struct FastCutApp: App {
             }
 
             CommandMenu("Playback") {
+                Picker(
+                    "Preview Mode",
+                    selection: Binding(
+                        get: { focusedAppState?.previewMode ?? .original },
+                        set: { focusedAppState?.setPreviewMode($0) }
+                    )
+                ) {
+                    ForEach(PlaybackPreviewMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                .disabled(!hasSession || isBusy)
+
+                Button("Inspect Joins…") {
+                    focusedAppState?.openJoinInspector()
+                }
+                .disabled(!hasSession || isBusy)
+
+                Button(focusedAppState?.isShowingStoryboard == true ? "Hide Storyboard" : "Show Storyboard") {
+                    focusedAppState?.toggleStoryboard()
+                }
+                .keyboardShortcut("b", modifiers: .command)
+                .disabled(!hasSession || isBusy)
+
+                Button("Move Selected Segment Earlier") {
+                    focusedAppState?.moveSelectedSegmentOrder(by: -1)
+                }
+                .keyboardShortcut("[", modifiers: .command)
+                .disabled(!hasSession || isBusy)
+
+                Button("Move Selected Segment Later") {
+                    focusedAppState?.moveSelectedSegmentOrder(by: 1)
+                }
+                .keyboardShortcut("]", modifiers: .command)
+                .disabled(!hasSession || isBusy)
+
+                Divider()
+
                 Button(focusedAppState?.skipRemovedDuringPlayback == true ? "Disable Skip Removed Sections" : "Skip Removed Sections") {
                     focusedAppState?.toggleSkipRemovedDuringPlayback()
                 }
@@ -258,6 +341,11 @@ struct FastCutApp: App {
                     focusedAppState?.isShowingSplitSheet = true
                 }
                 .disabled(!hasSession || isBusy)
+
+                Button("Manage Presets…") {
+                    focusedAppState?.isShowingPresetsSheet = true
+                }
+                .disabled(focusedAppState == nil || isBusy)
 
                 Divider()
 

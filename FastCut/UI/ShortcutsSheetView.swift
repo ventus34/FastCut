@@ -15,7 +15,7 @@ struct ShortcutsSheetView: View {
             ("↑ / ↓", "Previous / Next keyframe"),
             ("Home / End", "Jump to start / end"),
             ("⌘ G", "Jump to timecode"),
-            ("P", "Toggle Skip Removed Sections playback")
+            ("P", "Toggle Original / Edited preview")
         ]),
         ("Cutting & Timeline", [
             ("[ / ]", "Trim start / end to playhead"),
@@ -27,6 +27,8 @@ struct ShortcutsSheetView: View {
             ("K", "Keep a range or add it to the output"),
             ("I", "Invert kept and removed ranges"),
             ("S", "Toggle Snap to Keyframes"),
+            ("⌘ B", "Toggle Storyboard view"),
+            ("⌘ [ / ⌘ ]", "Move selected segment earlier / later"),
             ("Esc", "Clear A/B selection"),
             ("⌘ + / ⌘ - / ⌘ 0", "Zoom in / out / reset timeline"),
             ("⌘ Z / ⇧ ⌘ Z", "Undo / Redo")
@@ -34,11 +36,14 @@ struct ShortcutsSheetView: View {
         ("Export, Tools & Windows", [
             ("R / ⇧ R", "Rotate 90° CW / CCW (lossless)"),
             ("⌘ O", "Open video"),
+            ("⌥ ⌘ O", "Open .fastcut project"),
+            ("⌥ ⌘ S / ⇧ ⌥ ⌘ S", "Save / Save As .fastcut project"),
             ("⌘ N", "New window"),
             ("⌘ S", "Review plan & Export"),
             ("⇧ ⌘ S", "Quick Export to background queue"),
             ("⇧ ⌘ E", "Save frame snapshot (PNG/JPEG/HEIC)"),
             ("⇧ ⌘ M", "Merge compatible videos"),
+            ("⇧ ⌘ B", "Batch process multiple videos"),
             ("⌘ ,", "Open Settings"),
             ("F", "Toggle full screen"),
             ("? / ⌘ /", "Show keyboard shortcuts")

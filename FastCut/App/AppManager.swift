@@ -9,6 +9,7 @@ public final class AppManager {
 
     public let settings: AppSettings
     public let exportQueue: ExportJobQueue
+    public let presetStore: PresetStore
     public let sessionStore: SessionPersistenceStore
     public private(set) var recentSessions: [SavedSession] = []
 
@@ -22,12 +23,18 @@ public final class AppManager {
     public init(
         settings: AppSettings? = nil,
         exportQueue: ExportJobQueue? = nil,
+        presetStore: PresetStore? = nil,
         sessionStore: SessionPersistenceStore = SessionPersistenceStore()
     ) {
         let resolvedSettings = settings ?? AppSettings()
-        let resolvedQueue = exportQueue ?? ExportJobQueue()
+        let resolvedQueue = exportQueue ?? ExportJobQueue(
+            storageURL: PersistentQueueStore.defaultStorageURL,
+            autoStartRecoveredQueued: true
+        )
+        let resolvedPresets = presetStore ?? PresetStore(storageURL: PresetStore.defaultStorageURL)
         self.settings = resolvedSettings
         self.exportQueue = resolvedQueue
+        self.presetStore = resolvedPresets
         self.sessionStore = sessionStore
         self.recentSessions = sessionStore.loadRecentSessions()
 
@@ -44,6 +51,8 @@ public final class AppManager {
                 }
             case .failed(let message):
                 self.activeWindowState?.showToast("Export failed: \(message)", isError: true)
+            case .interrupted(let message):
+                self.activeWindowState?.showToast("Interrupted: \(message)", isError: true)
             default:
                 break
             }
@@ -55,6 +64,7 @@ public final class AppManager {
             sessionStore: sessionStore,
             settings: settings,
             exportQueue: exportQueue,
+            presetStore: presetStore,
             onSessionSaved: { [weak self] in
                 self?.refreshRecentSessions()
             }
@@ -105,7 +115,7 @@ public final class AppManager {
             state.persistCurrentSession()
         }
 
-        let anyWindowExporting = states.contains { $0.export.isExporting || $0.merge.isMerging }
+        let anyWindowExporting = states.contains { $0.export.isExporting || $0.merge.isMerging || $0.split.isExportingExactSplit }
         let queueBusy = exportQueue.hasActiveJobs
 
         guard anyWindowExporting || queueBusy else {
@@ -117,22 +127,33 @@ public final class AppManager {
 
         let alert = NSAlert()
         alert.messageText = "Export or Merge in Progress"
-        alert.informativeText = "FastCut is currently running a lossless FFmpeg operation. Quitting now will cancel it and clean up temporary files."
+        alert.informativeText = queueBusy && !anyWindowExporting
+            ? "FastCut has active background queue jobs. You can pause the queue so pending jobs resume on next launch, or cancel all jobs."
+            : "FastCut is currently running a lossless FFmpeg operation. Pausing saves pending queue jobs for recovery; cancelling discards active tasks."
         alert.alertStyle = .warning
-        alert.addButton(withTitle: "Cancel & Quit")
+        alert.addButton(withTitle: "Pause Queue & Quit")
+        alert.addButton(withTitle: "Cancel All & Quit")
         alert.addButton(withTitle: "Continue")
 
-        guard alert.runModal() == .alertFirstButtonReturn else {
+        let response = alert.runModal()
+        guard response == .alertFirstButtonReturn || response == .alertSecondButtonReturn else {
             return .terminateCancel
         }
+        let pauseQueue = response == .alertFirstButtonReturn
 
         let exportTasks = states.compactMap { $0.export.cancelExport() }
         let mergeTasks = states.compactMap { $0.merge.cancelMerge() }
+        let splitTasks = states.compactMap { $0.split.cancelExactSizeSplit() }
 
         Task { @MainActor in
             for t in exportTasks { await t.value }
             for t in mergeTasks { await t.value }
-            await exportQueue.cancelAllAndWait()
+            for t in splitTasks { await t.value }
+            if pauseQueue {
+                await exportQueue.pauseActiveForTermination()
+            } else {
+                await exportQueue.cancelAllAndWait()
+            }
             for state in states {
                 state.shutdownResources()
             }

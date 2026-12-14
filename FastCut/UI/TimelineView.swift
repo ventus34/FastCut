@@ -20,10 +20,32 @@ struct TimelineView: View {
                 ScrollViewReader { scrollProxy in
                     ScrollView(.horizontal, showsIndicators: appState.timeline.zoom > 1.05) {
                         ZStack(alignment: .topLeading) {
+                            GeometryReader { innerGeo in
+                                let offsetX = max(0, -innerGeo.frame(in: .named("timelineScroll")).minX)
+                                Color.clear.preference(key: TimelineScrollOffsetKey.self, value: offsetX)
+                            }
+                            .frame(width: 1, height: 1)
+                            .allowsHitTesting(false)
+
                             autoScrollAnchors(width: trackWidth)
                             timelineCanvas(width: trackWidth)
                                 .frame(width: trackWidth, height: 80)
                         }
+                    }
+                    .coordinateSpace(name: "timelineScroll")
+                    .onPreferenceChange(TimelineScrollOffsetKey.self) { offsetX in
+                        appState.updateTimelineViewport(
+                            scrollOffsetX: offsetX,
+                            viewportWidth: viewportWidth,
+                            trackWidth: trackWidth
+                        )
+                    }
+                    .onChange(of: viewportWidth) { _, newWidth in
+                        appState.updateTimelineViewport(
+                            scrollOffsetX: 0,
+                            viewportWidth: newWidth,
+                            trackWidth: newWidth * CGFloat(appState.timeline.zoom)
+                        )
                     }
                     .background(TimelineAutoScrollObserver(appState: appState, scrollProxy: scrollProxy))
                 }
@@ -103,9 +125,9 @@ struct TimelineView: View {
 
             // 2. Main Segment Track (Thumbnails + Waveform + Kept/Removed + Hatching + Detection + Boundaries + Selection)
             ZStack(alignment: .topLeading) {
-                if !appState.timeline.thumbnails.isEmpty {
+                if !appState.timeline.overviewThumbnails.isEmpty || !appState.timeline.detailThumbnails.isEmpty {
                     thumbnailStrip(width: width)
-                        .opacity(0.34)
+                        .opacity(0.36)
                         .clipShape(RoundedRectangle(cornerRadius: 3))
                 }
 
@@ -114,19 +136,29 @@ struct TimelineView: View {
                     let rounded = Path(roundedRect: trackRect, cornerRadius: 3)
                     context.clip(to: rounded)
 
-                    if appState.timeline.thumbnails.isEmpty {
+                    if appState.timeline.overviewThumbnails.isEmpty && appState.timeline.detailThumbnails.isEmpty {
                         context.fill(rounded, with: .color(Color.white.opacity(0.08)))
                     }
 
-                    // Audio waveform behind overlays
-                    if appState.settings.showWaveform, !appState.timeline.waveformPeaks.isEmpty {
-                        let peaks = appState.timeline.waveformPeaks
-                        let barWidth = size.width / CGFloat(peaks.count)
+                    // Audio waveform behind overlays (mapped to activeWaveformRange for crisp zoomed detail)
+                    if appState.settings.showWaveform, !appState.timeline.activeWaveformPeaks.isEmpty {
+                        let peaks = appState.timeline.activeWaveformPeaks
+                        let startOffset = appState.session?.sourceRange.start.seconds ?? 0
+                        let wfRange = appState.timeline.activeWaveformRange
+                        let hasValidRange = wfRange.isValid && wfRange.duration.seconds > 0.01
+                        let wfStartSec = hasValidRange ? wfRange.start.seconds : startOffset
+                        let wfEndSec = hasValidRange ? wfRange.end.seconds : (startOffset + totalSeconds)
+                        let x0 = CGFloat((wfStartSec - startOffset) / totalSeconds) * size.width
+                        let x1 = CGFloat((wfEndSec - startOffset) / totalSeconds) * size.width
+                        let spanWidth = max(1.0, x1 - x0)
+                        let barWidth = spanWidth / CGFloat(peaks.count)
                         let midY = size.height / 2.0
                         let maxHalfH = size.height * 0.44
+
                         for (idx, peak) in peaks.enumerated() {
+                            let bx = x0 + CGFloat(idx) * barWidth
+                            if bx + barWidth < 0 || bx > size.width { continue }
                             let h = max(1.0, CGFloat(peak) * maxHalfH * 2.0)
-                            let bx = CGFloat(idx) * barWidth
                             let rect = CGRect(x: bx, y: midY - h / 2.0, width: max(1.0, barWidth * 0.8), height: h)
                             context.fill(Path(rect), with: .color(.white.opacity(0.28)))
                         }
@@ -134,7 +166,7 @@ struct TimelineView: View {
 
                     if let session = appState.session {
                         let startOffset = session.sourceRange.start.seconds
-                        let thumbPresent = !appState.timeline.thumbnails.isEmpty
+                        let thumbPresent = !appState.timeline.overviewThumbnails.isEmpty || !appState.timeline.detailThumbnails.isEmpty
 
                         // Removed segments with burgundy fill + diagonal hatch pattern
                         for removed in session.removedRanges {
@@ -157,12 +189,15 @@ struct TimelineView: View {
                             }
                         }
 
-                        // Kept segments in sage green tint
+                        // Kept segments in sage green tint + selected segment highlight
                         for segment in session.segments {
                             let x0 = CGFloat((segment.start.seconds - startOffset) / totalSeconds) * size.width
                             let x1 = CGFloat((segment.end.seconds - startOffset) / totalSeconds) * size.width
                             let rect = CGRect(x: x0, y: 0, width: max(1, x1 - x0), height: size.height)
                             context.fill(Path(rect), with: .color(keptColor.opacity(thumbPresent ? 0.45 : 0.72)))
+                            if appState.selectedSegmentID == segment.id {
+                                context.stroke(Path(rect.insetBy(dx: 0.75, dy: 0.75)), with: .color(Color.cyan), lineWidth: 1.5)
+                            }
                         }
 
                         // Detection preview overlay
@@ -432,17 +467,37 @@ struct TimelineView: View {
     }
 
     private func thumbnailStrip(width: CGFloat) -> some View {
-        let thumbs = appState.timeline.thumbnails
-        let count = max(1, thumbs.count)
-        let tileWidth = width / CGFloat(count)
+        let totalSeconds = max(0.001, appState.duration.seconds)
+        let startOffset = appState.session?.sourceRange.start.seconds ?? 0
+        let overview = appState.timeline.overviewThumbnails
+        let details = appState.timeline.detailThumbnails
 
-        return HStack(spacing: 0) {
-            ForEach(thumbs) { item in
-                Image(decorative: item.image, scale: 1.0)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .frame(width: tileWidth, height: 38)
-                    .clipped()
+        return ZStack(alignment: .topLeading) {
+            if !overview.isEmpty {
+                let tileWidth = width / CGFloat(max(1, overview.count))
+                HStack(spacing: 0) {
+                    ForEach(overview) { item in
+                        Image(decorative: item.image, scale: 1.0)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                            .frame(width: tileWidth, height: 38)
+                            .clipped()
+                    }
+                }
+                .frame(width: width, height: 38, alignment: .leading)
+            }
+
+            if appState.timeline.zoom > 1.05 && !details.isEmpty {
+                ForEach(details) { tile in
+                    let x0 = CGFloat((tile.range.start.seconds - startOffset) / totalSeconds) * width
+                    let w = max(2, CGFloat(tile.range.duration.seconds / totalSeconds) * width)
+                    Image(decorative: tile.image, scale: 1.0)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: w, height: 38)
+                        .clipped()
+                        .offset(x: x0)
+                }
             }
         }
         .frame(width: width, height: 38, alignment: .leading)
@@ -522,6 +577,25 @@ struct TimelineView: View {
             if let session = appState.session {
                 let count = session.segments.count
                 Button {
+                    appState.isShowingStoryboard.toggle()
+                    if appState.isShowingStoryboard {
+                        appState.scheduleStoryboardThumbnailsIfNeeded()
+                    }
+                } label: {
+                    Label("Storyboard", systemImage: "rectangle.grid.2x2")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(appState.isShowingStoryboard ? .black : .white.opacity(0.8))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            appState.isShowingStoryboard ? Color.cyan : Color.white.opacity(0.08),
+                            in: RoundedRectangle(cornerRadius: 4)
+                        )
+                }
+                .buttonStyle(.plain)
+                .help("Toggle Storyboard View (⌘B)")
+
+                Button {
                     appState.isShowingSegmentsPopover.toggle()
                 } label: {
                     Text(count == 1 ? "1 segment" : "\(count) segments")
@@ -556,6 +630,13 @@ struct TimelineView: View {
                 .help("Reset Timeline Zoom (⌘0)")
             }
         }
+    }
+}
+
+private struct TimelineScrollOffsetKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
     }
 }
 

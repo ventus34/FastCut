@@ -17,15 +17,33 @@ public enum DetectionKind: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+public enum MediaDetectionError: Error, LocalizedError, Sendable, Equatable {
+    case noAudioStream
+
+    public var errorDescription: String? {
+        switch self {
+        case .noAudioStream:
+            return "Source file has no audio stream for silence detection."
+        }
+    }
+}
+
 public struct DetectionResult: Equatable, Sendable {
     public let kind: DetectionKind
     public let ranges: [CMTimeRange]
     public let splitPoints: [CMTime]
+    public let audioStreamIndex: Int?
 
-    public init(kind: DetectionKind, ranges: [CMTimeRange] = [], splitPoints: [CMTime] = []) {
+    public init(
+        kind: DetectionKind,
+        ranges: [CMTimeRange] = [],
+        splitPoints: [CMTime] = [],
+        audioStreamIndex: Int? = nil
+    ) {
         self.kind = kind
         self.ranges = ranges
         self.splitPoints = splitPoints
+        self.audioStreamIndex = audioStreamIndex
     }
 
     public var count: Int {
@@ -42,22 +60,42 @@ public final class MediaDetector: Sendable {
         self.ffmpegURL = ffmpegURL
     }
 
+    public static func silenceDetectionArguments(
+        url: URL,
+        audioStreamIndex: Int,
+        noiseDB: Double = -35.0,
+        minDuration: Double = 0.8
+    ) -> [String] {
+        let filter = String(format: "silencedetect=n=%.1fdB:d=%.2f", noiseDB, max(0.05, minDuration))
+        return [
+            "-nostdin", "-hide_banner", "-nostats",
+            "-i", url.path,
+            "-map", "0:\(audioStreamIndex)",
+            "-vn", "-sn", "-dn",
+            "-af", filter,
+            "-f", "null", "-"
+        ]
+    }
+
     public func detectSilence(
         url: URL,
         duration: CMTime,
+        audioStreamIndex: Int?,
         noiseDB: Double = -35.0,
         minDuration: Double = 0.8
     ) async throws -> DetectionResult {
+        guard let audioStreamIndex else {
+            throw MediaDetectionError.noAudioStream
+        }
         guard let ffmpeg = ffmpegURL ?? ToolLocator.locate("ffmpeg") else {
             throw StreamCopyExportError.ffmpegNotFound
         }
-        let filter = String(format: "silencedetect=n=%.1fdB:d=%.2f", noiseDB, max(0.05, minDuration))
-        let args = [
-            "-nostdin", "-hide_banner",
-            "-i", url.path,
-            "-af", filter,
-            "-vn", "-f", "null", "-"
-        ]
+        let args = Self.silenceDetectionArguments(
+            url: url,
+            audioStreamIndex: audioStreamIndex,
+            noiseDB: noiseDB,
+            minDuration: minDuration
+        )
         let output = try await runner.run(
             executableURL: ffmpeg,
             arguments: args,
@@ -65,7 +103,7 @@ public final class MediaDetector: Sendable {
             maxStderrBytes: 4 * 1024 * 1024
         )
         let ranges = Self.parseSilenceDetect(output.stderr, mediaDuration: duration)
-        return DetectionResult(kind: .silence, ranges: ranges)
+        return DetectionResult(kind: .silence, ranges: ranges, audioStreamIndex: audioStreamIndex)
     }
 
     public func detectBlackFrames(
@@ -79,7 +117,7 @@ public final class MediaDetector: Sendable {
         }
         let filter = String(format: "blackdetect=d=%.2f:pix_th=%.2f", max(0.04, minDuration), min(1.0, max(0.01, pixelThreshold)))
         let args = [
-            "-nostdin", "-hide_banner",
+            "-nostdin", "-hide_banner", "-nostats",
             "-i", url.path,
             "-vf", filter,
             "-an", "-f", "null", "-"
@@ -104,7 +142,7 @@ public final class MediaDetector: Sendable {
         }
         let filter = String(format: "scdet=threshold=%.1f", max(1.0, threshold))
         let args = [
-            "-nostdin", "-hide_banner",
+            "-nostdin", "-hide_banner", "-nostats",
             "-i", url.path,
             "-vf", filter,
             "-an", "-f", "null", "-"

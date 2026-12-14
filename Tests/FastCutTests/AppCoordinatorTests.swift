@@ -181,7 +181,8 @@ struct AppCoordinatorTests {
         let saved = try #require(store.savedSession(for: source))
         let appState = AppState(
             sessionStore: store,
-            settings: AppSettings(userDefaults: defaults),
+            settings: AppSettings(userDefaults: defaults, diskCache: nil),
+            diskCache: nil,
             ffmpegAvailableProvider: { false }
         )
         defer { appState.shutdownResources() }
@@ -262,5 +263,195 @@ struct AppCoordinatorTests {
             Issue.record("Expected failed job, got \(failed.status)")
             return
         }
+    }
+
+    @Test
+    @MainActor
+    func cutListImportPreservesCABOrderTouchingSplitsOverlapsAndUndo() throws {
+        let suiteName = "FastCutCutListTest-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let source = FileManager.default.temporaryDirectory.appendingPathComponent("\(suiteName).mp4")
+        try Data("video".utf8).write(to: source)
+        defer { try? FileManager.default.removeItem(at: source) }
+
+        let store = SessionPersistenceStore(userDefaults: defaults)
+        var initialSession = EditSession(sourceURL: source, duration: t(12))
+        // Split at 4s and 8s -> A: [0,4), B: [4,8), C: [8,12)
+        let s1 = initialSession.split(at: t(4))
+        let s2 = initialSession.split(at: t(8))
+        let l1 = initialSession.setSegmentLabel("Part A", for: initialSession.segments[0].id)
+        let l2 = initialSession.setSegmentLabel("Part B", for: initialSession.segments[1].id)
+        let l3 = initialSession.setSegmentLabel("Part C, \"Quoted\"", for: initialSession.segments[2].id)
+        #expect(s1 && s2 && l1 && l2 && l3)
+        // Reorder to C - A - B
+        let idA = initialSession.segments[0].id
+        let idB = initialSession.segments[1].id
+        let idC = initialSession.segments[2].id
+        initialSession.reorderSegments(ids: [idC, idA, idB])
+        #expect(initialSession.orderedSegments.map(\.label) == ["Part C, \"Quoted\"", "Part A", "Part B"])
+
+        // 1. JSON round-trip preserves chronological segments AND custom C-A-B assembly order
+        let jsonData = try CutListCodec.exportJSON(session: initialSession)
+        let jsonResult = try CutListCodec.importJSONCutList(jsonData, sourceRange: initialSession.sourceRange)
+        #expect(jsonResult.segments.count == 3) // Touching splits are NOT merged
+        #expect(jsonResult.hasCustomOrder)
+        #expect(jsonResult.segments.map(\.start) == [t(0), t(4), t(8)])
+        #expect(jsonResult.orderedSegments.map(\.label) == ["Part C, \"Quoted\"", "Part A", "Part B"])
+
+        // 2. CSV round-trip preserves C-A-B order and RFC-4180 escaped commas/quotes
+        let csvString = CutListCodec.exportCSV(segments: initialSession.orderedSegments)
+        let csvResult = try CutListCodec.importCSVCutList(csvString, sourceRange: initialSession.sourceRange)
+        #expect(csvResult.segments.count == 3)
+        #expect(csvResult.hasCustomOrder)
+        #expect(csvResult.orderedSegments.map(\.label) == ["Part C, \"Quoted\"", "Part A", "Part B"])
+
+        // 3. Overlapping, out-of-range clamped, and discarded rows produce explicit explanations
+        let messyJSON = """
+        {
+          "version": 1,
+          "sourceName": "demo.mp4",
+          "segments": [
+            { "startSeconds": 8.0, "endSeconds": 15.0, "label": "Tail" },
+            { "startSeconds": 1.0, "endSeconds": 3.5, "label": "First" },
+            { "startSeconds": 2.5, "endSeconds": 5.0, "label": "Second" },
+            { "startSeconds": 20.0, "endSeconds": 25.0, "label": "Outside" }
+          ]
+        }
+        """.data(using: .utf8)!
+        let messyResult = try CutListCodec.importJSONCutList(messyJSON, sourceRange: CMTimeRange(start: t(0), end: t(12)))
+        #expect(messyResult.segments.count == 2)
+        #expect(messyResult.clampedRowCount == 1)
+        #expect(messyResult.discardedRowCount == 1)
+        #expect(messyResult.overlapMerges.count == 1)
+        #expect(messyResult.overlapMerges[0].sourceRowIndices == [2, 3])
+        #expect(messyResult.orderedSegments.map(\.label) == ["Tail", "First"])
+
+        // 4. AppState import applies custom order and Undo restores pre-import session cleanly
+        store.save(session: EditSession(sourceURL: source, duration: t(12)), playheadTime: .zero)
+        let saved = try #require(store.savedSession(for: source))
+        let appState = AppState(
+            sessionStore: store,
+            settings: AppSettings(userDefaults: defaults, diskCache: nil),
+            diskCache: nil,
+            ffmpegAvailableProvider: { false }
+        )
+        defer { appState.shutdownResources() }
+        appState.resumeSavedSession(saved)
+        #expect(appState.session?.segments.count == 1)
+
+        try appState.applyImportedCutListData(Data(csvString.utf8), fileExtension: "csv")
+        #expect(appState.session?.segments.count == 3)
+        #expect(appState.session?.hasCustomOrder == true)
+        #expect(appState.session?.orderedSegments.map(\.label) == ["Part C, \"Quoted\"", "Part A", "Part B"])
+
+        appState.undo()
+        #expect(appState.session?.segments.count == 1)
+        #expect(appState.session?.hasCustomOrder == false)
+    }
+
+    @Test
+    @MainActor
+    func quickExportConfirmationGuardsCollapsedGapAndRunsDirectlyWhenExact() async throws {
+        let suiteName = "FastCutQuickExportTest-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let src = FileManager.default.temporaryDirectory.appendingPathComponent("\(suiteName).mp4")
+        try Data("dummy".utf8).write(to: src)
+        defer { try? FileManager.default.removeItem(at: src) }
+
+        let video = VideoStreamInfo(
+            index: 0, codecName: "h264", width: 1920, height: 1080,
+            timeBase: Rational(numerator: 1, denominator: 1000)
+        )
+        let info = MediaInfo(url: src, formatName: "mp4", duration: t(10), videoStreams: [video], audioStreams: [])
+        let keyframes = KeyframeIndex(
+            points: [0.0, 4.0, 8.0].map { AccessPoint(pts: t($0)) },
+            timeBase: Rational(numerator: 1, denominator: 1000)
+        )
+        let queue = ExportJobQueue(storageURL: nil, diskCache: nil)
+        let coordinator = ExportCoordinator(ffmpegAvailableProvider: { true })
+        let settings = AppSettings(userDefaults: defaults, diskCache: nil)
+
+        // 1. Cut [4.5, 5.5) collapses across GOP [4, 8) -> pauses for confirmation; Cancel creates 0 jobs
+        var gapSession = EditSession(sourceURL: src, duration: t(10))
+        let removedGap = gapSession.removeRange(CMTimeRange(start: t(4.5), end: t(5.5)))
+        #expect(removedGap)
+        var queuedMessages: [String] = []
+        coordinator.quickExport(
+            session: gapSession,
+            mediaInfo: info,
+            keyframeIndex: keyframes,
+            settings: settings,
+            exportQueue: queue,
+            onQueued: { queuedMessages.append($0) },
+            onError: { Issue.record("Unexpected error: \($0)") }
+        )
+        #expect(coordinator.pendingQuickExport != nil)
+        #expect(queue.jobs.isEmpty)
+        #expect(queuedMessages.isEmpty)
+
+        coordinator.cancelPendingQuickExport()
+        #expect(coordinator.pendingQuickExport == nil)
+        #expect(queue.jobs.isEmpty)
+
+        // 2. Plain split at 4.5s (no removed material) -> NO confirmation needed, queues immediately
+        var splitSession = EditSession(sourceURL: src, duration: t(10))
+        let didSplit = splitSession.split(at: t(4.5))
+        #expect(didSplit)
+        coordinator.quickExport(
+            session: splitSession,
+            mediaInfo: info,
+            keyframeIndex: keyframes,
+            settings: settings,
+            exportQueue: queue,
+            onQueued: { queuedMessages.append($0) },
+            onError: { Issue.record("Unexpected error: \($0)") }
+        )
+        #expect(coordinator.pendingQuickExport == nil)
+        #expect(queue.jobs.count == 1)
+        #expect(queuedMessages.count == 1)
+        await queue.cancelAllAndWait()
+    }
+
+    @Test
+    func silenceDetectionArgumentsIncludeExplicitStreamMapAndRejectNoAudio() async throws {
+        let url = URL(fileURLWithPath: "/tmp/dual.mp4")
+        let args = MediaDetector.silenceDetectionArguments(url: url, audioStreamIndex: 2, noiseDB: -40.0, minDuration: 0.6)
+        if let mapIdx = args.firstIndex(of: "-map") {
+            #expect(args[mapIdx + 1] == "0:2")
+        } else {
+            Issue.record("Expected explicit -map argument in silenceDetectionArguments")
+        }
+
+        let detector = MediaDetector()
+        await #expect(throws: MediaDetectionError.noAudioStream) {
+            _ = try await detector.detectSilence(url: url, duration: t(10), audioStreamIndex: nil)
+        }
+    }
+
+    @Test
+    @MainActor
+    func exportCoordinatorOpenSheetPreservesRestoredModeAndContainer() {
+        let coordinator = ExportCoordinator(ffmpegAvailableProvider: { true })
+        let src = URL(fileURLWithPath: "/tmp/preset_preserve.mp4")
+        let video = VideoStreamInfo(
+            index: 0, codecName: "h264", width: 1280, height: 720,
+            timeBase: Rational(numerator: 1, denominator: 1000)
+        )
+        let info = MediaInfo(url: src, formatName: "mp4", duration: t(10), videoStreams: [video], audioStreams: [])
+        let session = EditSession(sourceURL: src, duration: t(10))
+
+        // Simulate project/preset restoring Smart Cut + MKV before opening the export sheet
+        coordinator.operation = .singleFile
+        coordinator.mode = .smartCutExperimental
+        coordinator.selectedOutputContainer = .mkv
+        coordinator.openSheet(session: session, mediaInfo: info, keyframeIndex: nil)
+
+        #expect(coordinator.isShowingSheet)
+        #expect(coordinator.mode == .smartCutExperimental)
+        #expect(coordinator.selectedOutputContainer == .mkv)
     }
 }

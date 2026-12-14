@@ -328,14 +328,14 @@ final class ExporterIntegrationTests {
         }
         struct Probe: Decodable { let packets: [Packet] }
         func audioPackets(_ url: URL) async throws -> [Packet] {
-            let result = try await runner.run(
-                executableURL: ffprobeURL,
-                arguments: ["-v", "error", "-select_streams", "a:0", "-show_packets", "-show_data_hash", "md5",
-                            "-show_entries", "packet=pts_time,data_hash", "-of", "json", url.path]
-            )
-            return try JSONDecoder().decode(Probe.self, from: result.stdout).packets
-        }
-        let expected = try await audioPackets(source).filter { packet in
+        let result = try await runner.run(
+            executableURL: ffprobeURL,
+            arguments: ["-v", "error", "-select_streams", "a:0", "-show_packets", "-show_data_hash", "md5",
+                        "-show_entries", "packet=pts_time,data_hash", "-of", "json", url.path]
+        )
+        return try JSONDecoder().decode(Probe.self, from: result.stdout).packets
+    }
+    let expected = try await audioPackets(source).filter { packet in
             guard let time = Double(packet.pts_time) else { return false }
             return time >= 2.45 && time < 4.35
         }
@@ -1246,7 +1246,13 @@ final class ExporterIntegrationTests {
 
         // 3. MediaDetector (silence, black frames, scene changes)
         let detector = MediaDetector(runner: runner, ffmpegURL: ffmpegURL)
-        let silence = try await detector.detectSilence(url: source, duration: info.duration, noiseDB: -35, minDuration: 0.5)
+        let silence = try await detector.detectSilence(
+            url: source,
+            duration: info.duration,
+            audioStreamIndex: info.primaryAudio?.index,
+            noiseDB: -35,
+            minDuration: 0.5
+        )
         #expect(silence.ranges.count == 2)
         let black = try await detector.detectBlackFrames(url: source, duration: info.duration, minDuration: 0.4, pixelThreshold: 0.1)
         #expect(black.ranges.count == 2)
@@ -1274,5 +1280,215 @@ final class ExporterIntegrationTests {
         defer { try? FileManager.default.removeItem(at: tempMov) }
         let movInfo = try await probe.probe(url: tempMov)
         #expect(movInfo.isAVPlayerNativelyPlayable)
+    }
+
+    @Test
+    func cutListCABOrderExportsMatchingFrameSequence() async throws {
+        let source = tempDir.appendingPathComponent("cab_src.mp4")
+        try await generateFixture(args: [
+            "-f", "lavfi", "-i", "testsrc2=duration=6:size=160x90:rate=25",
+            "-c:v", "libx264", "-bf", "0", "-g", "25", "-keyint_min", "25", "-sc_threshold", "0",
+            source.path
+        ])
+        let info = try await probe.probe(url: source)
+        let index = try await KeyframeIndex.build(for: source, mediaInfo: info, runner: runner, ffprobeURL: ffprobeURL)
+        let sourceHashes = try await videoFrameHashes(in: source)
+        #expect(sourceHashes.count == 150)
+
+        var session = EditSession(sourceURL: source, duration: info.duration)
+        let sp1 = session.split(at: CMTime(seconds: 2, preferredTimescale: 1000))
+        let sp2 = session.split(at: CMTime(seconds: 4, preferredTimescale: 1000))
+        #expect(sp1 && sp2)
+        // Segments: A [0,2), B [2,4), C [4,6) -> reorder to C - A - B
+        let segA = session.segments[0]
+        let segB = session.segments[1]
+        let segC = session.segments[2]
+        let lbA = session.setSegmentLabel("Alpha", for: segA.id)
+        let lbB = session.setSegmentLabel("Beta", for: segB.id)
+        let lbC = session.setSegmentLabel("Gamma", for: segC.id)
+        #expect(lbA && lbB && lbC)
+        session.reorderSegments(ids: [segC.id, segA.id, segB.id])
+
+        let jsonData = try CutListCodec.exportJSON(session: session)
+        let csvText = CutListCodec.exportCSV(segments: session.orderedSegments)
+
+        let expectedHashes = Array(sourceHashes[100..<150]) + Array(sourceHashes[0..<50]) + Array(sourceHashes[50..<100])
+
+        for (tag, result) in [
+            ("json", try CutListCodec.importJSONCutList(jsonData, sourceRange: session.sourceRange)),
+            ("csv", try CutListCodec.importCSVCutList(csvText, sourceRange: session.sourceRange))
+        ] {
+            var importedSession = EditSession(sourceURL: source, duration: info.duration)
+            importedSession.applyImportedCutList(result)
+            #expect(importedSession.orderedSegments.map(\.label) == ["Gamma", "Alpha", "Beta"])
+
+            let out = tempDir.appendingPathComponent("cab_\(tag).mp4")
+            let plan = ExportPlanner.makePlan(
+                session: importedSession,
+                mediaInfo: info,
+                keyframeIndex: index,
+                outputURL: out,
+                ffmpegAvailable: true
+            )
+            #expect(plan.canExport)
+            #expect(plan.usesCustomOrder)
+            _ = try await exporter.export(plan: plan, sourceRange: importedSession.sourceRange, sourceMediaInfo: info) { _ in }
+            try await verifyDecodeClean(url: out)
+            let outHashes = try await videoFrameHashes(in: out)
+            #expect(outHashes == expectedHashes)
+        }
+    }
+
+    @Test
+    @MainActor
+    func dualAudioTrackSilenceDetectionMatchesSelectedStreamAndRejectsStaleScan() async throws {
+        let source = tempDir.appendingPathComponent("dual_silence.mp4")
+        // Track 1 (stream 1): tone [0,1), silence [1,3), tone [3,6)
+        // Track 2 (stream 2): tone [0,4), silence [4,5.8), tone [5.8,6)
+        try await generateFixture(args: [
+            "-f", "lavfi", "-i", "testsrc2=duration=6:size=160x90:rate=25",
+            "-f", "lavfi", "-i", "sine=f=440:r=48000:d=1",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=2",
+            "-f", "lavfi", "-i", "sine=f=440:r=48000:d=3",
+            "-f", "lavfi", "-i", "sine=f=660:r=48000:d=4",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=1.8",
+            "-f", "lavfi", "-i", "sine=f=660:r=48000:d=0.2",
+            "-filter_complex", "[1:a][2:a][3:a]concat=n=3:v=0:a=1[a1];[4:a][5:a][6:a]concat=n=3:v=0:a=1[a2]",
+            "-map", "0:v:0", "-map", "[a1]", "-map", "[a2]",
+            "-c:v", "libx264", "-g", "25", "-c:a", "aac",
+            source.path
+        ])
+
+        let info = try await probe.probe(url: source)
+        #expect(info.audioStreams.count == 2)
+        let stream1 = info.audioStreams[0].index
+        let stream2 = info.audioStreams[1].index
+
+        let detector = MediaDetector(runner: runner, ffmpegURL: ffmpegURL)
+        let res1 = try await detector.detectSilence(
+            url: source, duration: info.duration, audioStreamIndex: stream1, noiseDB: -35, minDuration: 0.5
+        )
+        #expect(res1.audioStreamIndex == stream1)
+        #expect(res1.ranges.count == 1)
+        #expect(abs(res1.ranges[0].start.seconds - 1.0) < 0.15)
+        #expect(abs(res1.ranges[0].end.seconds - 3.0) < 0.15)
+
+        let res2 = try await detector.detectSilence(
+            url: source, duration: info.duration, audioStreamIndex: stream2, noiseDB: -35, minDuration: 0.5
+        )
+        #expect(res2.audioStreamIndex == stream2)
+        #expect(res2.ranges.count == 1)
+        #expect(abs(res2.ranges[0].start.seconds - 4.0) < 0.15)
+        #expect(abs(res2.ranges[0].end.seconds - 5.8) < 0.2)
+
+        // Verify AppState invalidates stale silence detection when switching audio track
+        let suiteName = "FastCutDualAudioCoord-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let appState = AppState(
+            mediaProbe: probe,
+            sessionStore: SessionPersistenceStore(userDefaults: defaults),
+            settings: AppSettings(userDefaults: defaults, diskCache: nil),
+            mediaDetector: detector,
+            diskCache: nil
+        )
+        defer { appState.shutdownResources() }
+        appState.openVideo(url: source)
+        for _ in 0..<80 {
+            if appState.mediaInfo != nil && !appState.isProbing { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(appState.activeAudioStreamIndex == stream1)
+        appState.runDetection(kind: .silence, noiseDB: -35, minDuration: 0.5)
+        for _ in 0..<80 {
+            if !appState.isDetecting && appState.pendingDetectionResult != nil { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(appState.pendingDetectionResult?.audioStreamIndex == stream1)
+
+        // Switch to track 2 -> stale scan from track 1 must be cleared!
+        appState.selectAudioStream(streamIndex: stream2)
+        #expect(appState.activeAudioStreamIndex == stream2)
+        #expect(appState.pendingDetectionResult == nil)
+    }
+
+    @Test
+    func joinFrameExtractorResolvesPacketTimestampsOnCFRAndVFRAndComparesEncodedOutput() async throws {
+        // 1. CFR fixture: 6s @ 25fps, remove [2, 4) -> join at output 2.0s
+        let cfrSrc = tempDir.appendingPathComponent("join_cfr.mp4")
+        try await generateFixture(args: [
+            "-f", "lavfi", "-i", "testsrc2=duration=6:size=320x180:rate=25",
+            "-c:v", "libx264", "-bf", "0", "-g", "25", "-keyint_min", "25", "-sc_threshold", "0",
+            cfrSrc.path
+        ])
+        let cfrInfo = try await probe.probe(url: cfrSrc)
+        let cfrIndex = try await KeyframeIndex.build(for: cfrSrc, mediaInfo: cfrInfo, runner: runner, ffprobeURL: ffprobeURL)
+        var session = EditSession(sourceURL: cfrSrc, duration: cfrInfo.duration)
+        let removedMid = session.removeRange(CMTimeRange(start: CMTime(seconds: 2, preferredTimescale: 1000), end: CMTime(seconds: 4, preferredTimescale: 1000)))
+        #expect(removedMid)
+        let cfrOut = tempDir.appendingPathComponent("join_cfr_out.mp4")
+        let plan = ExportPlanner.makePlan(session: session, mediaInfo: cfrInfo, keyframeIndex: cfrIndex, outputURL: cfrOut, ffmpegAvailable: true)
+        _ = try await exporter.export(plan: plan, sourceRange: session.sourceRange, sourceMediaInfo: cfrInfo) { _ in }
+        try await verifyDecodeClean(url: cfrOut)
+
+        let joins = JoinInspectorPlanner.joins(session: session, plan: plan, keyframeIndex: cfrIndex, mode: .exportPreview)
+        let join = try #require(joins.first)
+        #expect(abs(join.outputJoinTime.seconds - 2.0) < 0.05)
+
+        let joinExtractor = JoinFrameExtractor(runner: runner, ffmpegURL: ffmpegURL, ffprobeURL: ffprobeURL)
+        let planFrames = await joinExtractor.extractJoinPair(
+            url: cfrSrc,
+            mediaStartTime: cfrInfo.startTime,
+            leftEnd: join.actualLeftEnd,
+            rightStart: join.actualRightStart,
+            leftRange: join.leftRange,
+            rightRange: join.rightRange,
+            nominalFrameDuration: CMTime(value: 1, timescale: 25),
+            isAVPlayerPlayable: true
+        )
+        #expect(planFrames.usedPacketTimestamps)
+        #expect(abs(planFrames.beforeCutPTS.seconds - 1.96) < 0.02)
+        #expect(abs(planFrames.afterCutPTS.seconds - 4.0) < 0.02)
+        #expect(planFrames.beforeImage != nil)
+        #expect(planFrames.afterImage != nil)
+
+        let encodedFrames = await joinExtractor.extractJoinPair(
+            url: cfrOut,
+            mediaStartTime: .zero,
+            leftEnd: join.outputJoinTime,
+            rightStart: join.outputJoinTime,
+            leftRange: CMTimeRange(start: .zero, end: join.outputJoinTime),
+            rightRange: CMTimeRange(start: join.outputJoinTime, end: CMTime(seconds: 4, preferredTimescale: 1000)),
+            nominalFrameDuration: CMTime(value: 1, timescale: 25),
+            isAVPlayerPlayable: true
+        )
+        #expect(encodedFrames.usedPacketTimestamps)
+        #expect(abs(encodedFrames.beforeCutPTS.seconds - 1.96) < 0.02)
+        #expect(abs(encodedFrames.afterCutPTS.seconds - 2.0) < 0.02)
+        #expect(encodedFrames.beforeImage != nil)
+        #expect(encodedFrames.afterImage != nil)
+
+        // 2. VFR fixture: 20fps first 2s + 50fps next 2s concatenated into one MP4 -> PTS spacing changes across the cut
+        let vfrSrc = tempDir.appendingPathComponent("join_vfr.mp4")
+        try await generateFixture(args: [
+            "-f", "lavfi", "-i", "testsrc2=duration=2:size=160x90:rate=20",
+            "-f", "lavfi", "-i", "testsrc2=duration=2:size=160x90:rate=50",
+            "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+            "-map", "[v]", "-fps_mode", "vfr", "-c:v", "libx264", "-g", "20",
+            vfrSrc.path
+        ])
+        let vfrResolved = await joinExtractor.resolveBoundaryFrameTimestamps(
+            url: vfrSrc,
+            mediaStartTime: .zero,
+            leftEnd: CMTime(seconds: 2.0, preferredTimescale: 1000),
+            rightStart: CMTime(seconds: 2.0, preferredTimescale: 1000),
+            leftRange: CMTimeRange(start: .zero, end: CMTime(seconds: 2.0, preferredTimescale: 1000)),
+            rightRange: CMTimeRange(start: CMTime(seconds: 2.0, preferredTimescale: 1000), end: CMTime(seconds: 4.0, preferredTimescale: 1000)),
+            nominalFrameDuration: CMTime(value: 1, timescale: 30)
+        )
+        #expect(vfrResolved.usedPackets)
+        // 20fps last frame before 2.0s is at 1.95s (NOT 1.967s from nominal 30fps!)
+        #expect(abs(vfrResolved.beforeCutPTS.seconds - 1.95) < 0.015)
+        #expect(abs(vfrResolved.afterCutPTS.seconds - 2.0) < 0.015)
     }
 }

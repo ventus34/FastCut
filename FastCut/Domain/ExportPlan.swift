@@ -1,7 +1,7 @@
 import CoreMedia
 import Foundation
 
-public enum ExportOperation: String, CaseIterable, Identifiable, Sendable {
+public enum ExportOperation: String, CaseIterable, Identifiable, Codable, Sendable {
     case singleFile
     case separateSegments
     case extractAudio
@@ -19,7 +19,7 @@ public enum ExportOperation: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-public enum ExportMode: String, CaseIterable, Identifiable, Sendable {
+public enum ExportMode: String, CaseIterable, Identifiable, Codable, Sendable {
     case streamCopy
     case smartCutExperimental
 
@@ -128,6 +128,124 @@ public struct ExportWarning: Identifiable, Equatable, Sendable {
     }
 }
 
+public struct RestoredRemovedRange: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let removedRange: CMTimeRange
+    public let causedGapCollapse: Bool
+    public let coveringActualRange: CMTimeRange
+
+    public init(
+        id: UUID = UUID(),
+        removedRange: CMTimeRange,
+        causedGapCollapse: Bool,
+        coveringActualRange: CMTimeRange
+    ) {
+        self.id = id
+        self.removedRange = removedRange
+        self.causedGapCollapse = causedGapCollapse
+        self.coveringActualRange = coveringActualRange
+    }
+
+    public static func == (lhs: RestoredRemovedRange, rhs: RestoredRemovedRange) -> Bool {
+        lhs.id == rhs.id
+            && CMTimeRangeEqual(lhs.removedRange, rhs.removedRange)
+            && lhs.causedGapCollapse == rhs.causedGapCollapse
+            && CMTimeRangeEqual(lhs.coveringActualRange, rhs.coveringActualRange)
+    }
+}
+
+public struct BoundaryShiftDetail: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let segmentIndex: Int
+    public let requestedRange: CMTimeRange
+    public let actualRange: CMTimeRange
+    public let startDelta: CMTime
+    public let endDelta: CMTime
+    public let label: String?
+
+    public init(
+        id: UUID = UUID(),
+        segmentIndex: Int,
+        requestedRange: CMTimeRange,
+        actualRange: CMTimeRange,
+        startDelta: CMTime,
+        endDelta: CMTime,
+        label: String? = nil
+    ) {
+        self.id = id
+        self.segmentIndex = segmentIndex
+        self.requestedRange = requestedRange
+        self.actualRange = actualRange
+        self.startDelta = startDelta
+        self.endDelta = endDelta
+        self.label = label
+    }
+
+    public static func == (lhs: BoundaryShiftDetail, rhs: BoundaryShiftDetail) -> Bool {
+        lhs.id == rhs.id
+            && lhs.segmentIndex == rhs.segmentIndex
+            && CMTimeRangeEqual(lhs.requestedRange, rhs.requestedRange)
+            && CMTimeRangeEqual(lhs.actualRange, rhs.actualRange)
+            && CMTimeCompare(lhs.startDelta, rhs.startDelta) == 0
+            && CMTimeCompare(lhs.endDelta, rhs.endDelta) == 0
+            && lhs.label == rhs.label
+    }
+}
+
+public struct ExportPlanImpact: Equatable, Sendable {
+    public static let empty = ExportPlanImpact(
+        restoredRemovedRanges: [],
+        boundaryShifts: [],
+        collapsedGapCount: 0,
+        totalRestoredDuration: .zero,
+        maxBoundaryShift: .zero
+    )
+
+    public let restoredRemovedRanges: [RestoredRemovedRange]
+    public let boundaryShifts: [BoundaryShiftDetail]
+    public let collapsedGapCount: Int
+    public let totalRestoredDuration: CMTime
+    public let maxBoundaryShift: CMTime
+
+    public init(
+        restoredRemovedRanges: [RestoredRemovedRange],
+        boundaryShifts: [BoundaryShiftDetail],
+        collapsedGapCount: Int,
+        totalRestoredDuration: CMTime,
+        maxBoundaryShift: CMTime
+    ) {
+        self.restoredRemovedRanges = restoredRemovedRanges
+        self.boundaryShifts = boundaryShifts
+        self.collapsedGapCount = collapsedGapCount
+        self.totalRestoredDuration = totalRestoredDuration
+        self.maxBoundaryShift = maxBoundaryShift
+    }
+
+    public var restoresRemovedMaterial: Bool {
+        !restoredRemovedRanges.isEmpty && totalRestoredDuration > .fastCutTolerance
+    }
+
+    public var hasCollapsedGaps: Bool {
+        collapsedGapCount > 0 || restoredRemovedRanges.contains(where: \.causedGapCollapse)
+    }
+
+    public var hasSignificantBoundaryShifts: Bool {
+        maxBoundaryShift > .fastCutTolerance
+    }
+
+    public var requiresQuickExportConfirmation: Bool {
+        restoresRemovedMaterial || hasCollapsedGaps || hasSignificantBoundaryShifts
+    }
+
+    public static func == (lhs: ExportPlanImpact, rhs: ExportPlanImpact) -> Bool {
+        lhs.restoredRemovedRanges == rhs.restoredRemovedRanges
+            && lhs.boundaryShifts == rhs.boundaryShifts
+            && lhs.collapsedGapCount == rhs.collapsedGapCount
+            && CMTimeCompare(lhs.totalRestoredDuration, rhs.totalRestoredDuration) == 0
+            && CMTimeCompare(lhs.maxBoundaryShift, rhs.maxBoundaryShift) == 0
+    }
+}
+
 public enum ExportBlockingIssue: Equatable, Sendable {
     case noKeptSegments
     case missingFFmpeg
@@ -226,6 +344,7 @@ public struct ExportPlan: Equatable, Sendable {
     public let externalSubtitleURL: URL?
     public let segmentLabels: [String?]
     public let usesCustomOrder: Bool
+    public let impact: ExportPlanImpact
 
     public init(
         sourceURL: URL,
@@ -248,7 +367,8 @@ public struct ExportPlan: Equatable, Sendable {
         replaceSourceAudioWithExternal: Bool = false,
         externalSubtitleURL: URL? = nil,
         segmentLabels: [String?] = [],
-        usesCustomOrder: Bool = false
+        usesCustomOrder: Bool = false,
+        impact: ExportPlanImpact = .empty
     ) {
         self.sourceURL = sourceURL
         self.outputURL = outputURL
@@ -271,6 +391,7 @@ public struct ExportPlan: Equatable, Sendable {
         self.externalSubtitleURL = externalSubtitleURL
         self.segmentLabels = segmentLabels
         self.usesCustomOrder = usesCustomOrder
+        self.impact = impact
     }
 
     public var canExport: Bool {
@@ -282,7 +403,7 @@ public struct ExportPlan: Equatable, Sendable {
     }
 
     public var hasBoundaryShifts: Bool {
-        plannedSegments.contains { !$0.isExact }
+        plannedSegments.contains { !$0.isExact } || impact.hasCollapsedGaps || impact.hasSignificantBoundaryShifts
     }
 
     public var includedStreamIndices: [Int] {

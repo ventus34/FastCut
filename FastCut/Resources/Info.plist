@@ -53,6 +53,42 @@
                 <string>public.movie</string>
             </array>
         </dict>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>FastCut Project</string>
+            <key>CFBundleTypeRole</key>
+            <string>Editor</string>
+            <key>LSHandlerRank</key>
+            <string>Owner</string>
+            <key>CFBundleTypeExtensions</key>
+            <array>
+                <string>fastcut</string>
+            </array>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>com.fastcut.project</string>
+            </array>
+        </dict>
+    </array>
+    <key>UTExportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>com.fastcut.project</string>
+            <key>UTTypeDescription</key>
+            <string>FastCut Project</string>
+            <key>UTTypeConformsTo</key>
+            <array>
+                <string>public.json</string>
+            </array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key>
+                <array>
+                    <string>fastcut</string>
+                </array>
+            </dict>
+        </dict>
     </array>
 </dict>
 </plist>

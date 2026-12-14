@@ -11,12 +11,22 @@ struct ExportQueuePopoverView: View {
         return f
     }()
 
+    private var hasRetryableJobs: Bool {
+        appState.exportQueue.jobs.contains { $0.status.canRetry }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
+            HStack(spacing: 8) {
                 Text("Background Export Queue")
                     .font(.system(size: 13, weight: .semibold))
                 Spacer()
+                if hasRetryableJobs {
+                    Button("Retry All") {
+                        appState.exportQueue.retryAllRecoverable()
+                    }
+                    .font(.system(size: 11))
+                }
                 if appState.exportQueue.jobs.contains(where: { !$0.status.isActive }) {
                     Button("Clear Done") {
                         appState.exportQueue.clearFinished()
@@ -38,11 +48,11 @@ struct ExportQueuePopoverView: View {
                         }
                     }
                 }
-                .frame(maxHeight: 280)
+                .frame(maxHeight: 320)
             }
         }
         .padding(14)
-        .frame(width: 360)
+        .frame(width: 400)
         .preferredColorScheme(.dark)
     }
 
@@ -53,6 +63,14 @@ struct ExportQueuePopoverView: View {
                     .font(.system(size: 11, weight: .medium))
                     .lineLimit(1)
                     .truncationMode(.middle)
+                if job.attemptCount > 1 {
+                    Text("#\(job.attemptCount)")
+                        .font(.system(size: 9, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(Color.white.opacity(0.08), in: Capsule())
+                }
                 Spacer()
                 statusControls(job)
             }
@@ -73,6 +91,12 @@ struct ExportQueuePopoverView: View {
                         .font(.system(size: 10).monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
+            case .interrupted(let reason):
+                Text("Interrupted: \(reason)")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help(reason)
             case .completed(_, let size):
                 Text("Completed · \(Self.byteFormatter.string(fromByteCount: size))")
                     .font(.system(size: 10))
@@ -85,7 +109,8 @@ struct ExportQueuePopoverView: View {
                 Text("Failed: \(err)")
                     .font(.system(size: 10))
                     .foregroundStyle(.red)
-                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help(err)
             }
         }
         .padding(8)
@@ -124,14 +149,53 @@ struct ExportQueuePopoverView: View {
                     .help("Open in FastCut")
                 }
             }
-        case .cancelled, .failed:
-            Button {
-                appState.exportQueue.remove(id: job.id)
-            } label: {
-                Image(systemName: "xmark")
+        case .interrupted, .failed:
+            HStack(spacing: 4) {
+                switch job.failureReason {
+                case .sourceModified:
+                    Button("Retry Anyway") {
+                        appState.exportQueue.retry(id: job.id, allowModifiedSource: true)
+                    }
                     .font(.system(size: 10))
+                    .controlSize(.mini)
+                case .destinationExists:
+                    Button("Retry New Name") {
+                        appState.exportQueue.retry(id: job.id, resolveNameConflict: true)
+                    }
+                    .font(.system(size: 10))
+                    .controlSize(.mini)
+                default:
+                    Button("Retry") {
+                        appState.exportQueue.retry(id: job.id)
+                    }
+                    .font(.system(size: 10))
+                    .controlSize(.mini)
+                }
+
+                Button {
+                    appState.exportQueue.remove(id: job.id)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10))
+                }
+                .buttonStyle(.borderless)
             }
-            .buttonStyle(.borderless)
+        case .cancelled:
+            HStack(spacing: 4) {
+                Button("Retry") {
+                    appState.exportQueue.retry(id: job.id)
+                }
+                .font(.system(size: 10))
+                .controlSize(.mini)
+
+                Button {
+                    appState.exportQueue.remove(id: job.id)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10))
+                }
+                .buttonStyle(.borderless)
+            }
         }
     }
 }

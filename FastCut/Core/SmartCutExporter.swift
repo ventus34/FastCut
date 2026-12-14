@@ -79,19 +79,20 @@ public final class SmartCutExporter: Sendable {
                 let segTempDir = tempDir.appendingPathComponent("seg_\(idx)", isDirectory: true)
                 try fm.createDirectory(at: segTempDir, withIntermediateDirectories: true)
                 let videoOutput = segTempDir.appendingPathComponent("video.\(ext)")
+                let audioOutput = (!audioStreams.isEmpty && !plan.replaceSourceAudioWithExternal)
+                    ? segTempDir.appendingPathComponent("audio.\(ext == "m4v" ? "mp4" : ext)")
+                    : nil
 
                 let baseFrac = Double(idx) / Double(total) * 0.90
-                let sliceFrac = (1.0 / Double(total)) * 0.90
+                let sliceFrac = (1.0 / Double(total)) * 0.85
 
-                try await extractAndJoinPieces(
+                try await extractAndJoinVideoPieces(
                     segments: [seg],
                     sourceURL: plan.sourceURL,
                     outputURL: videoOutput,
                     workingDir: segTempDir,
                     ffmpeg: ffmpeg,
                     video: video,
-                    audioStreams: audioStreams,
-                    streamIndices: streamIndices,
                     keyframeIndex: keyframeIndex,
                     sourceRange: sourceRange,
                     containerExtension: ext,
@@ -104,9 +105,29 @@ public final class SmartCutExporter: Sendable {
                     onProgress: onProgress
                 )
 
+                let resolvedAudioURL: URL?
+                if let audioOutput {
+                    try await extractAudioForSegments(
+                        segments: [seg],
+                        sourceURL: plan.sourceURL,
+                        outputURL: audioOutput,
+                        workingDir: segTempDir,
+                        ffmpeg: ffmpeg,
+                        audioStreams: audioStreams,
+                        sourceRange: sourceRange,
+                        containerExtension: ext,
+                        stripMetadata: plan.stripMetadata
+                    )
+                    resolvedAudioURL = audioOutput
+                } else {
+                    resolvedAudioURL = nil
+                }
+
                 let expectedSubtitles = try await completeFile(
                     videoURL: videoOutput,
+                    audioURL: resolvedAudioURL,
                     outputURL: outTemp,
+                    workingDir: segTempDir,
                     mediaInfo: mediaInfo,
                     plan: plan,
                     ranges: [seg.actualRange],
@@ -148,32 +169,56 @@ public final class SmartCutExporter: Sendable {
         // Single-file Smart Cut
         let totalSegs = plan.plannedSegments.count
         let tempVideoURL = tempDir.appendingPathComponent("smart_video.\(ext)")
+        let audioTempExt = (ext == "m4v") ? "mp4" : ext
+        let tempAudioURL: URL? = (!audioStreams.isEmpty && !plan.replaceSourceAudioWithExternal)
+            ? tempDir.appendingPathComponent("smart_audio.\(audioTempExt)")
+            : nil
         let tempFinalURL = tempDir.appendingPathComponent("smart_final.\(ext)")
 
-        try await extractAndJoinPieces(
+        try await extractAndJoinVideoPieces(
             segments: plan.plannedSegments,
             sourceURL: plan.sourceURL,
             outputURL: tempVideoURL,
             workingDir: tempDir,
             ffmpeg: ffmpeg,
             video: video,
-            audioStreams: audioStreams,
-            streamIndices: streamIndices,
             keyframeIndex: keyframeIndex,
             sourceRange: sourceRange,
             containerExtension: ext,
             stripMetadata: plan.stripMetadata,
             tracker: tracker,
             baseFraction: 0.02,
-            sliceFraction: 0.88,
+            sliceFraction: tempAudioURL == nil ? 0.88 : 0.80,
             segmentOffset: 0,
             totalSegments: totalSegs,
             onProgress: onProgress
         )
 
+        if let tempAudioURL {
+            onProgress(ExportProgress(
+                fractionCompleted: 0.84,
+                stageDescription: "Copying audio segments…",
+                currentSegment: totalSegs,
+                totalSegments: totalSegs
+            ))
+            try await extractAudioForSegments(
+                segments: plan.plannedSegments,
+                sourceURL: plan.sourceURL,
+                outputURL: tempAudioURL,
+                workingDir: tempDir,
+                ffmpeg: ffmpeg,
+                audioStreams: audioStreams,
+                sourceRange: sourceRange,
+                containerExtension: ext,
+                stripMetadata: plan.stripMetadata
+            )
+        }
+
         let expectedSubtitles = try await completeFile(
             videoURL: tempVideoURL,
+            audioURL: tempAudioURL,
             outputURL: tempFinalURL,
+            workingDir: tempDir,
             mediaInfo: mediaInfo,
             plan: plan,
             ranges: plan.plannedSegments.map(\.actualRange),
@@ -217,15 +262,13 @@ public final class SmartCutExporter: Sendable {
         )
     }
 
-    private func extractAndJoinPieces(
+    private func extractAndJoinVideoPieces(
         segments: [PlannedSegment],
         sourceURL: URL,
         outputURL: URL,
         workingDir: URL,
         ffmpeg: URL,
         video: VideoStreamInfo,
-        audioStreams: [AudioStreamInfo],
-        streamIndices: [Int],
         keyframeIndex: KeyframeIndex?,
         sourceRange: CMTimeRange,
         containerExtension: String,
@@ -237,11 +280,13 @@ public final class SmartCutExporter: Sendable {
         totalSegments: Int,
         onProgress: @escaping @Sendable (ExportProgress) -> Void
     ) async throws {
-        var pieceJobs: [(segIndex: Int, piece: ExportPlanner.SmartCutPiece)] = []
+        var pieceJobs: [(segIndex: Int, piece: ExportPlanner.SmartCutPiece, followedByCopiedPiece: Bool)] = []
         for (idx, seg) in segments.enumerated() {
             let pieces = ExportPlanner.smartCutPieces(for: seg, sourceRange: sourceRange, keyframeIndex: keyframeIndex)
-            for piece in pieces {
-                pieceJobs.append((idx, piece))
+            for pIdx in pieces.indices {
+                let piece = pieces[pIdx]
+                let followedByCopied = (pIdx + 1 < pieces.count) && piece.reencode && !pieces[pIdx + 1].reencode
+                pieceJobs.append((idx, piece, followedByCopied))
             }
         }
 
@@ -273,14 +318,16 @@ public final class SmartCutExporter: Sendable {
 
             let args: [String]
             if job.piece.reencode {
-                args = reencodePieceArguments(
+                args = reencodeVideoPieceArguments(
                     sourceURL: sourceURL,
                     outputURL: pieceURL,
                     range: job.piece.range,
                     video: video,
-                    audioStreams: audioStreams,
+                    keyframeIndex: keyframeIndex,
+                    sourceRange: sourceRange,
                     containerExtension: containerExtension,
-                    stripMetadata: stripMetadata
+                    stripMetadata: stripMetadata,
+                    followedByCopiedPiece: job.followedByCopiedPiece
                 )
             } else {
                 let planned = PlannedSegment(index: 0, requestedRange: job.piece.range, actualRange: job.piece.range)
@@ -289,7 +336,8 @@ public final class SmartCutExporter: Sendable {
                     segmentOutputURL: pieceURL,
                     segment: planned,
                     sourceRange: sourceRange,
-                    streamIndices: streamIndices,
+                    streamIndices: [video.index],
+                    sourceVideo: video,
                     stripMetadata: stripMetadata
                 )
             }
@@ -314,25 +362,13 @@ public final class SmartCutExporter: Sendable {
 
         if pieceNames.count == 1 {
             let onlyPiece = workingDir.appendingPathComponent(pieceNames[0])
-            if containerExtension == "mp4" || containerExtension == "m4v" {
-                let faststartArgs = [
-                    "-nostdin", "-hide_banner", "-y",
-                    "-i", onlyPiece.path,
-                    "-map", "0", "-c", "copy",
-                    "-map_metadata", stripMetadata ? "-1" : "0",
-                    "-movflags", "+faststart",
-                    outputURL.path
-                ]
-                _ = try await runner.run(executableURL: ffmpeg, arguments: faststartArgs)
-            } else {
-                try FileManager.default.moveItem(at: onlyPiece, to: outputURL)
-            }
+            try FileManager.default.moveItem(at: onlyPiece, to: outputURL)
             return
         }
 
         let joinStart = baseFraction + pieceBudget
         let joinShare = sliceFraction - pieceBudget
-        let joinStage = "Joining Smart Cut pieces…"
+        let joinStage = "Joining Smart Cut video pieces…"
         onProgress(ExportProgress(
             fractionCompleted: joinStart,
             stageDescription: joinStage,
@@ -340,7 +376,7 @@ public final class SmartCutExporter: Sendable {
             totalSegments: totalSegments
         ))
 
-        let concatListURL = workingDir.appendingPathComponent("concat.txt")
+        let concatListURL = workingDir.appendingPathComponent("video_concat.txt")
         let content = pieceNames
             .map { "file '\(FFmpegConcatEscaper.escapePath($0))'" }
             .joined(separator: "\n") + "\n"
@@ -350,6 +386,7 @@ public final class SmartCutExporter: Sendable {
             concatListURL: concatListURL,
             outputURL: outputURL,
             containerExtension: containerExtension,
+            sourceVideo: video,
             stripMetadata: stripMetadata
         )
         _ = try await runner.run(
@@ -372,9 +409,80 @@ public final class SmartCutExporter: Sendable {
         }
     }
 
+    private func extractAudioForSegments(
+        segments: [PlannedSegment],
+        sourceURL: URL,
+        outputURL: URL,
+        workingDir: URL,
+        ffmpeg: URL,
+        audioStreams: [AudioStreamInfo],
+        sourceRange: CMTimeRange,
+        containerExtension: String,
+        stripMetadata: Bool
+    ) async throws {
+        let audioExt = (containerExtension == "m4v") ? "mp4" : containerExtension
+        let audioIndices = audioStreams.map(\.index)
+
+        if segments.count == 1 {
+            let args = StreamCopyExporter.audioExtractArguments(
+                sourceURL: sourceURL,
+                outputURL: outputURL,
+                segment: segments[0],
+                sourceRange: sourceRange,
+                audioStreamIndices: audioIndices,
+                containerExtension: audioExt,
+                stripMetadata: stripMetadata
+            )
+            _ = try await runner.run(executableURL: ffmpeg, arguments: args)
+            return
+        }
+
+        var audioNames: [String] = []
+        for (idx, seg) in segments.enumerated() {
+            try Task.checkCancellation()
+            let audioName = String(format: "audio_seg_%04d.%@", idx, audioExt)
+            let segAudioURL = workingDir.appendingPathComponent(audioName)
+            let args = StreamCopyExporter.audioExtractArguments(
+                sourceURL: sourceURL,
+                outputURL: segAudioURL,
+                segment: seg,
+                sourceRange: sourceRange,
+                audioStreamIndices: audioIndices,
+                containerExtension: audioExt,
+                stripMetadata: stripMetadata
+            )
+            _ = try await runner.run(executableURL: ffmpeg, arguments: args)
+            audioNames.append(audioName)
+        }
+
+        let audioConcatList = workingDir.appendingPathComponent("audio_concat.txt")
+        let listContent = audioNames
+            .map { "file '\(FFmpegConcatEscaper.escapePath($0))'" }
+            .joined(separator: "\n") + "\n"
+        try listContent.write(to: audioConcatList, atomically: true, encoding: .utf8)
+
+        let concatArgs = [
+            "-nostdin", "-hide_banner", "-y",
+            "-f", "concat",
+            "-safe", "0",
+            "-i", audioConcatList.path,
+            "-map", "0:a",
+            "-c:a", "copy",
+            "-map_metadata", stripMetadata ? "-1" : "0",
+            outputURL.path
+        ]
+        _ = try await runner.run(
+            executableURL: ffmpeg,
+            arguments: concatArgs,
+            currentDirectoryURL: workingDir
+        )
+    }
+
     private func completeFile(
         videoURL: URL,
+        audioURL: URL?,
         outputURL: URL,
+        workingDir: URL,
         mediaInfo: MediaInfo,
         plan: ExportPlan,
         ranges: [CMTimeRange],
@@ -391,8 +499,9 @@ public final class SmartCutExporter: Sendable {
         let rotation = plan.rotationDegreesOverride ?? (mediaInfo.primaryVideo?.rotationDegrees ?? 0)
         let restoreRotation = rotation != 0 && ["mp4", "mov", "m4v"].contains(containerExtension)
         let hasExternalTracks = plan.externalAudioURL != nil || plan.externalSubtitleURL != nil
+        let needsFaststartOnly = ["mp4", "m4v"].contains(containerExtension) && audioURL == nil && !restoreRotation && expectedSubtitles.isEmpty && !hasExternalTracks
 
-        guard restoreRotation || !expectedSubtitles.isEmpty || hasExternalTracks else {
+        guard audioURL != nil || restoreRotation || !expectedSubtitles.isEmpty || hasExternalTracks || needsFaststartOnly else {
             try FileManager.default.moveItem(at: videoURL, to: outputURL)
             return expectedSubtitles
         }
@@ -405,21 +514,77 @@ public final class SmartCutExporter: Sendable {
             coreCompletedURL = outputURL
         }
 
-        if restoreRotation || !expectedSubtitles.isEmpty {
+        if audioURL != nil || restoreRotation || !expectedSubtitles.isEmpty || needsFaststartOnly {
+            let isChronological = zip(ranges, ranges.dropFirst()).allSatisfy {
+                CMTimeCompare($0.end, $1.start) <= 0
+            }
+
+            var reorderedSubInputs: [(url: URL, initialOffset: CMTime)] = []
+            if !expectedSubtitles.isEmpty && !isChronological {
+                for subtitle in expectedSubtitles {
+                    if let extracted = try await extractReorderedSubtitleStream(
+                        subtitle: subtitle,
+                        ranges: ranges,
+                        subtitlePackets: subtitlePackets,
+                        mediaInfo: mediaInfo,
+                        workingDir: workingDir,
+                        containerExtension: containerExtension,
+                        ffmpeg: ffmpeg
+                    ) {
+                        reorderedSubInputs.append(extracted)
+                    }
+                }
+            }
+
             var args = ["-nostdin", "-hide_banner", "-y"]
             if restoreRotation {
                 args.append(contentsOf: ["-display_rotation:v:0", "\(rotation)"])
             }
             args.append(contentsOf: ["-i", videoURL.path])
-            if !expectedSubtitles.isEmpty, let lastRange = ranges.last {
-                args.append(contentsOf: ["-to", TimeFormatting.formatFFmpegSeconds(lastRange.end), "-i", mediaInfo.url.path])
+
+            var nextInput = 1
+            var audioInputIdx: Int?
+            if let audioURL {
+                args.append(contentsOf: ["-i", audioURL.path])
+                audioInputIdx = nextInput
+                nextInput += 1
             }
-            args.append(contentsOf: ["-map", "0"])
-            for subtitle in expectedSubtitles {
-                args.append(contentsOf: ["-map", "1:\(subtitle.index)"])
+
+            var subInputIdx: Int?
+            var reorderedSubInputIndices: [Int] = []
+            if !expectedSubtitles.isEmpty && isChronological {
+                if let maxEnd = ranges.map(\.end).max() {
+                    args.append(contentsOf: ["-to", TimeFormatting.formatFFmpegSeconds(maxEnd), "-i", mediaInfo.url.path])
+                    subInputIdx = nextInput
+                    nextInput += 1
+                }
+            } else if !reorderedSubInputs.isEmpty {
+                for item in reorderedSubInputs {
+                    if item.initialOffset > .zero {
+                        args.append(contentsOf: ["-itsoffset", TimeFormatting.formatFFmpegSeconds(item.initialOffset)])
+                    }
+                    args.append(contentsOf: ["-i", item.url.path])
+                    reorderedSubInputIndices.append(nextInput)
+                    nextInput += 1
+                }
             }
+
+            args.append(contentsOf: ["-map", "0:v:0"])
+            if let audioInputIdx {
+                args.append(contentsOf: ["-map", "\(audioInputIdx):a"])
+            }
+            if let subInputIdx {
+                for subtitle in expectedSubtitles {
+                    args.append(contentsOf: ["-map", "\(subInputIdx):\(subtitle.index)"])
+                }
+            } else {
+                for inputIdx in reorderedSubInputIndices {
+                    args.append(contentsOf: ["-map", "\(inputIdx):s:0"])
+                }
+            }
+
             args.append(contentsOf: ["-c", "copy", "-map_metadata", plan.stripMetadata ? "-1" : "0"])
-            if !expectedSubtitles.isEmpty {
+            if subInputIdx != nil {
                 args.append(contentsOf: ["-bsf:s", Self.subtitleCutFilter(ranges)])
             }
             if ["mp4", "m4v"].contains(containerExtension) {
@@ -474,32 +639,165 @@ public final class SmartCutExporter: Sendable {
         return "noise=drop='not(\(overlaps))',setts=ts='\(shiftedPTS)':duration='(\(shiftedEnd))-(\(shiftedPTS))'"
     }
 
-    private func reencodePieceArguments(
+    private func extractReorderedSubtitleStream(
+        subtitle: AuxiliaryStreamInfo,
+        ranges: [CMTimeRange],
+        subtitlePackets: [MediaProbe.SubtitlePacket],
+        mediaInfo: MediaInfo,
+        workingDir: URL,
+        containerExtension: String,
+        ffmpeg: URL
+    ) async throws -> (url: URL, initialOffset: CMTime)? {
+        var activeEntries: [(range: CMTimeRange, outputOffset: CMTime)] = []
+        var offsetCursor = CMTime.zero
+        for range in ranges {
+            let hasOverlap = subtitlePackets.contains {
+                $0.streamIndex == subtitle.index && $0.overlaps(range)
+            }
+            if hasOverlap {
+                activeEntries.append((range: range, outputOffset: offsetCursor))
+            }
+            offsetCursor = CMTimeAdd(offsetCursor, range.duration)
+        }
+        guard !activeEntries.isEmpty else { return nil }
+
+        let subExt = (containerExtension == "m4v") ? "mp4" : containerExtension
+        if activeEntries.count == 1 {
+            let entry = activeEntries[0]
+            let outURL = workingDir.appendingPathComponent("sub_s\(subtitle.index)_single.\(subExt)")
+            let args = [
+                "-nostdin", "-hide_banner", "-y",
+                "-to", TimeFormatting.formatFFmpegSeconds(entry.range.end),
+                "-i", mediaInfo.url.path,
+                "-map", "0:\(subtitle.index)",
+                "-vn", "-an",
+                "-c:s", "copy",
+                "-bsf:s", Self.subtitleCutFilter([entry.range]),
+                outURL.path
+            ]
+            _ = try await runner.run(executableURL: ffmpeg, arguments: args)
+            return (outURL, entry.outputOffset)
+        }
+
+        var concatLines: [String] = []
+        for idx in activeEntries.indices {
+            let entry = activeEntries[idx]
+            let pieceName = "sub_s\(subtitle.index)_p\(idx).\(subExt)"
+            let pieceURL = workingDir.appendingPathComponent(pieceName)
+            let args = [
+                "-nostdin", "-hide_banner", "-y",
+                "-to", TimeFormatting.formatFFmpegSeconds(entry.range.end),
+                "-i", mediaInfo.url.path,
+                "-map", "0:\(subtitle.index)",
+                "-vn", "-an",
+                "-c:s", "copy",
+                "-bsf:s", Self.subtitleCutFilter([entry.range]),
+                pieceURL.path
+            ]
+            _ = try await runner.run(executableURL: ffmpeg, arguments: args)
+
+            let spanToNext: CMTime = (idx + 1 < activeEntries.count)
+                ? CMTimeSubtract(activeEntries[idx + 1].outputOffset, entry.outputOffset)
+                : entry.range.duration
+            concatLines.append("file '\(FFmpegConcatEscaper.escapePath(pieceName))'")
+            concatLines.append("duration \(TimeFormatting.formatFFmpegSeconds(max(CMTime(value: 1, timescale: 1000), spanToNext)))")
+        }
+
+        let concatListURL = workingDir.appendingPathComponent("sub_s\(subtitle.index)_concat.txt")
+        try (concatLines.joined(separator: "\n") + "\n")
+            .write(to: concatListURL, atomically: true, encoding: .utf8)
+
+        let joinedURL = workingDir.appendingPathComponent("sub_s\(subtitle.index)_joined.\(subExt)")
+        let concatArgs = [
+            "-nostdin", "-hide_banner", "-y",
+            "-f", "concat",
+            "-safe", "0",
+            "-i", concatListURL.path,
+            "-map", "0:s:0",
+            "-c:s", "copy",
+            joinedURL.path
+        ]
+        _ = try await runner.run(
+            executableURL: ffmpeg,
+            arguments: concatArgs,
+            currentDirectoryURL: workingDir
+        )
+        return (joinedURL, activeEntries[0].outputOffset)
+    }
+
+    private func reencodeVideoPieceArguments(
         sourceURL: URL,
         outputURL: URL,
         range: CMTimeRange,
         video: VideoStreamInfo,
-        audioStreams: [AudioStreamInfo],
+        keyframeIndex: KeyframeIndex?,
+        sourceRange: CMTimeRange,
         containerExtension: String,
-        stripMetadata: Bool
+        stripMetadata: Bool,
+        followedByCopiedPiece: Bool
     ) -> [String] {
-        var args = [
-            "-nostdin", "-hide_banner", "-y",
-            "-ss", TimeFormatting.formatFFmpegSeconds(range.start),
-            "-noautorotate",
-            "-i", sourceURL.path,
-            "-t", TimeFormatting.formatFFmpegSeconds(range.duration)
-        ]
-
-        args.append(contentsOf: ["-map", "0:\(video.index)"])
-        for a in audioStreams {
-            args.append(contentsOf: ["-map", "0:\(a.index)"])
+        let nominalFPS = max(1.0, min(240.0, video.nominalFPS ?? 30.0))
+        let frameDurSec = 1.0 / nominalFPS
+        let rawDurSec = max(0.001, range.duration.seconds)
+        let effectiveDurSec: Double
+        if followedByCopiedPiece && rawDurSec > frameDurSec * 0.5 {
+            let epsilon = min(0.015, max(0.002, frameDurSec * 0.25))
+            effectiveDurSec = max(0.001, rawDurSec - epsilon)
+        } else {
+            effectiveDurSec = rawDurSec
         }
+
+        var args = [
+            "-nostdin", "-hide_banner", "-y"
+        ]
+        if keyframeIndex?.hasOpenGOP == true && range.start.seconds > 0.05 {
+            let priorKF = keyframeIndex?.previous(before: range.start)?.pts.seconds
+            let twoBackKF = priorKF.flatMap {
+                keyframeIndex?.previous(before: CMTime(seconds: $0, preferredTimescale: 60_000))?.pts.seconds
+            }
+            let inputSeekSec = max(
+                0.0,
+                max(
+                    sourceRange.start.seconds,
+                    min(twoBackKF ?? max(0.0, (priorKF ?? range.start.seconds) - 1.0), range.start.seconds - 1.5)
+                )
+            )
+            let outputSeekSec = max(0.0, range.start.seconds - inputSeekSec)
+            if inputSeekSec > 0.0005 {
+                args.append(contentsOf: ["-ss", String(format: "%.6f", inputSeekSec)])
+            }
+            args.append(contentsOf: ["-noautorotate", "-i", sourceURL.path])
+            if outputSeekSec > 0.0005 {
+                args.append(contentsOf: ["-ss", String(format: "%.6f", outputSeekSec)])
+            }
+        } else {
+            args.append(contentsOf: [
+                "-ss", TimeFormatting.formatFFmpegSeconds(range.start),
+                "-noautorotate",
+                "-i", sourceURL.path
+            ])
+        }
+        args.append(contentsOf: [
+            "-t", String(format: "%.6f", effectiveDurSec),
+            "-map", "0:\(video.index)",
+            "-an", "-sn", "-dn",
+            "-fps_mode", "passthrough",
+            "-enc_time_base", "-1"
+        ])
 
         let isAppleContainer = ["mp4", "mov", "m4v"].contains(containerExtension.lowercased())
         let codec = video.codecName.lowercased()
-        if codec == "hevc" || codec == "h265" {
-            var x265Params = "open-gop=0"
+        if codec == "vp9" {
+            args.append(contentsOf: [
+                "-c:v", "libvpx-vp9",
+                "-crf", "24",
+                "-b:v", "0",
+                "-deadline", "good",
+                "-cpu-used", "4",
+                "-row-mt", "1"
+            ])
+        } else if codec == "hevc" || codec == "h265" {
+            var x265Params = isAppleContainer ? "open-gop=0" : "open-gop=0:repeat-headers=1"
             if let level = video.level, level > 0 {
                 let major = level / 30
                 let minor = (level % 30) / 3
@@ -517,8 +815,11 @@ public final class SmartCutExporter: Sendable {
                 let tag = (video.codecTag == "hev1") ? "hev1" : "hvc1"
                 args.append(contentsOf: ["-tag:v", tag])
             }
-            if let profile = video.profile?.lowercased(), profile.contains("main") {
+            if let profile = video.profile?.lowercased(), profile == "main" {
                 args.append(contentsOf: ["-profile:v", "main"])
+            }
+            if !video.hasBFrames {
+                args.append(contentsOf: ["-bf", "0"])
             }
         } else {
             args.append(contentsOf: [
@@ -540,10 +841,9 @@ public final class SmartCutExporter: Sendable {
                 let formattedLevel = String(format: "%d.%d", level / 10, level % 10)
                 args.append(contentsOf: ["-level:v", formattedLevel])
             }
-        }
-
-        if !video.hasBFrames {
-            args.append(contentsOf: ["-bf", "0"])
+            if !video.hasBFrames {
+                args.append(contentsOf: ["-bf", "0"])
+            }
         }
 
         if let pixFmt = video.pixelFormat, !pixFmt.isEmpty {
@@ -572,27 +872,6 @@ public final class SmartCutExporter: Sendable {
 
         if isAppleContainer && video.timeBase.denominator > 0 {
             args.append(contentsOf: ["-video_track_timescale", "\(video.timeBase.denominator)"])
-        }
-
-        for (outIdx, audio) in audioStreams.enumerated() {
-            let audioCodec = audio.codecName.lowercased()
-            if audioCodec == "aac" {
-                let kbps: Int64
-                if let bps = audio.bitRate, bps > 0 {
-                    kbps = min(320, max(64, bps / 1000))
-                } else {
-                    kbps = 192
-                }
-                args.append(contentsOf: ["-c:a:\(outIdx)", "aac", "-b:a:\(outIdx)", "\(kbps)k"])
-                if let sr = audio.sampleRate, sr > 0 {
-                    args.append(contentsOf: ["-ar:a:\(outIdx)", "\(sr)"])
-                }
-                if let ch = audio.channels, ch > 0 {
-                    args.append(contentsOf: ["-ac:a:\(outIdx)", "\(ch)"])
-                }
-            } else {
-                args.append(contentsOf: ["-c:a:\(outIdx)", "copy"])
-            }
         }
 
         args.append(contentsOf: [

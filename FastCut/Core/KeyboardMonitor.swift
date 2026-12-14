@@ -29,6 +29,9 @@ public final class KeyboardMonitor {
         public let redo: () -> Void
         public let openExport: () -> Void
         public let quickExport: () -> Void
+        public let openProject: () -> Void
+        public let saveProject: () -> Void
+        public let saveProjectAs: () -> Void
         public let exportSnapshot: () -> Void
         public let openFile: () -> Void
         public let openMerge: () -> Void
@@ -44,9 +47,14 @@ public final class KeyboardMonitor {
         public let increasePlaybackRate: () -> Void
         public let rotateClockwise: () -> Void
         public let rotateCounterClockwise: () -> Void
+        public let toggleStoryboard: () -> Void
+        public let moveSelectedSegmentEarlier: () -> Void
+        public let moveSelectedSegmentLater: () -> Void
+        public let openBatch: () -> Void
         public let toggleShortcuts: () -> Void
         public let toggleFullScreen: () -> Void
         public let shouldIgnoreEvents: () -> Bool
+        public let shouldPassThroughStoryboardKeys: () -> Bool
 
         public init(
             togglePlayPause: @escaping () -> Void,
@@ -75,6 +83,9 @@ public final class KeyboardMonitor {
             redo: @escaping () -> Void,
             openExport: @escaping () -> Void,
             quickExport: @escaping () -> Void = {},
+            openProject: @escaping () -> Void = {},
+            saveProject: @escaping () -> Void = {},
+            saveProjectAs: @escaping () -> Void = {},
             exportSnapshot: @escaping () -> Void = {},
             openFile: @escaping () -> Void,
             openMerge: @escaping () -> Void = {},
@@ -90,9 +101,14 @@ public final class KeyboardMonitor {
             increasePlaybackRate: @escaping () -> Void = {},
             rotateClockwise: @escaping () -> Void = {},
             rotateCounterClockwise: @escaping () -> Void = {},
+            toggleStoryboard: @escaping () -> Void = {},
+            moveSelectedSegmentEarlier: @escaping () -> Void = {},
+            moveSelectedSegmentLater: @escaping () -> Void = {},
+            openBatch: @escaping () -> Void = {},
             toggleShortcuts: @escaping () -> Void = {},
             toggleFullScreen: @escaping () -> Void,
-            shouldIgnoreEvents: @escaping () -> Bool = { false }
+            shouldIgnoreEvents: @escaping () -> Bool = { false },
+            shouldPassThroughStoryboardKeys: @escaping () -> Bool = { false }
         ) {
             self.togglePlayPause = togglePlayPause
             self.toggleSkipRemoved = toggleSkipRemoved
@@ -120,6 +136,9 @@ public final class KeyboardMonitor {
             self.redo = redo
             self.openExport = openExport
             self.quickExport = quickExport
+            self.openProject = openProject
+            self.saveProject = saveProject
+            self.saveProjectAs = saveProjectAs
             self.exportSnapshot = exportSnapshot
             self.openFile = openFile
             self.openMerge = openMerge
@@ -135,9 +154,14 @@ public final class KeyboardMonitor {
             self.increasePlaybackRate = increasePlaybackRate
             self.rotateClockwise = rotateClockwise
             self.rotateCounterClockwise = rotateCounterClockwise
+            self.toggleStoryboard = toggleStoryboard
+            self.moveSelectedSegmentEarlier = moveSelectedSegmentEarlier
+            self.moveSelectedSegmentLater = moveSelectedSegmentLater
+            self.openBatch = openBatch
             self.toggleShortcuts = toggleShortcuts
             self.toggleFullScreen = toggleFullScreen
             self.shouldIgnoreEvents = shouldIgnoreEvents
+            self.shouldPassThroughStoryboardKeys = shouldPassThroughStoryboardKeys
         }
     }
 
@@ -210,6 +234,15 @@ public final class KeyboardMonitor {
             case "0":
                 if !event.isARepeat { actions.resetZoom() }
                 return nil
+            case "b":
+                if !event.isARepeat { actions.toggleStoryboard() }
+                return nil
+            case "[":
+                if !event.isARepeat { actions.moveSelectedSegmentEarlier() }
+                return nil
+            case "]":
+                if !event.isARepeat { actions.moveSelectedSegmentLater() }
+                return nil
             case "/":
                 if !event.isARepeat { actions.toggleShortcuts() }
                 return nil
@@ -232,6 +265,34 @@ public final class KeyboardMonitor {
                 return nil
             case "e":
                 if !event.isARepeat { actions.exportSnapshot() }
+                return nil
+            case "b":
+                if !event.isARepeat { actions.openBatch() }
+                return nil
+            default:
+                return event
+            }
+        }
+
+        if relevantModifiers == [.command, .option] {
+            let key = event.charactersIgnoringModifiers?.lowercased()
+            switch key {
+            case "o":
+                if !event.isARepeat { actions.openProject() }
+                return nil
+            case "s":
+                if !event.isARepeat { actions.saveProject() }
+                return nil
+            default:
+                return event
+            }
+        }
+
+        if relevantModifiers == [.command, .option, .shift] {
+            let key = event.charactersIgnoringModifiers?.lowercased()
+            switch key {
+            case "s":
+                if !event.isARepeat { actions.saveProjectAs() }
                 return nil
             default:
                 return event
@@ -286,6 +347,11 @@ public final class KeyboardMonitor {
         }
 
         guard relevantModifiers.isEmpty else {
+            return event
+        }
+
+        if actions.shouldPassThroughStoryboardKeys(),
+           [49, 123, 124, 51, 117].contains(event.keyCode) {
             return event
         }
 

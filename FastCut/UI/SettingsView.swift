@@ -1,9 +1,22 @@
 import AppKit
 import SwiftUI
 
+@MainActor
+private final class SettingsCacheModel: ObservableObject {
+    @Published var cacheStats = DiskCacheStats(totalBytes: 0, entryCount: 0)
+}
+
 struct SettingsView: View {
     @Bindable var settings: AppSettings
     let onToolsChanged: () -> Void
+    @StateObject private var cacheModel = SettingsCacheModel()
+
+    private static let cacheSizeFormatter: ByteCountFormatter = {
+        let f = ByteCountFormatter()
+        f.allowedUnits = [.useKB, .useMB, .useGB]
+        f.countStyle = .file
+        return f
+    }()
 
     var body: some View {
         TabView {
@@ -17,14 +30,22 @@ struct SettingsView: View {
                     Label("Playback & Timeline", systemImage: "play.rectangle")
                 }
 
+            cacheTab
+                .tabItem {
+                    Label("Cache", systemImage: "internaldrive")
+                }
+
             toolsTab
                 .tabItem {
                     Label("FFmpeg Tools", systemImage: "terminal")
                 }
         }
         .padding(16)
-        .frame(width: 500, height: 320)
+        .frame(width: 520, height: 340)
         .preferredColorScheme(.dark)
+        .task {
+            cacheModel.cacheStats = await MediaDiskCache.shared.usageStats()
+        }
     }
 
     private var generalTab: some View {
@@ -64,7 +85,54 @@ struct SettingsView: View {
 
             Toggle("Snap markers & dragged cut edges to keyframes (S)", isOn: $settings.snapToKeyframes)
             Toggle("Show audio waveform on timeline", isOn: $settings.showWaveform)
-            Toggle("Auto-remux MKV/TS into temporary native preview", isOn: $settings.autoRemuxPreviewForMKV)
+            Picker("MKV / WebM / TS playback", selection: $settings.nonNativePlaybackPreference) {
+                ForEach(NonNativePlaybackPreference.allCases) { pref in
+                    Text(pref.displayName).tag(pref)
+                }
+            }
+        }
+        .padding(8)
+    }
+
+    private var cacheTab: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Form {
+                Picker("Disk cache size limit", selection: $settings.diskCacheLimitMB) {
+                    Text("128 MB").tag(128)
+                    Text("256 MB").tag(256)
+                    Text("512 MB").tag(512)
+                    Text("1 GB").tag(1024)
+                    Text("2 GB").tag(2048)
+                }
+            }
+
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Cached keyframe indices, waveforms & thumbnails")
+                        .font(.system(size: 11, weight: .medium))
+                    Text("\(Self.cacheSizeFormatter.string(fromByteCount: cacheModel.cacheStats.totalBytes)) across \(cacheModel.cacheStats.entryCount) cached file(s)")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Refresh") {
+                    Task {
+                        cacheModel.cacheStats = await MediaDiskCache.shared.usageStats()
+                    }
+                }
+                Button("Clear Disk Cache", role: .destructive) {
+                    Task {
+                        await MediaDiskCache.shared.clearAll()
+                        cacheModel.cacheStats = await MediaDiskCache.shared.usageStats()
+                    }
+                }
+            }
+            .padding(10)
+            .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
+
+            Text("Cache entries are verified by file identity and checksum; modified or corrupted entries are automatically re-analyzed.")
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
         }
         .padding(8)
     }

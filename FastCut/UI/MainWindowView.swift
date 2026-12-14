@@ -74,6 +74,14 @@ struct MainWindowView: View {
             ExportSheetView(appState: appState)
         }
         .sheet(
+            item: Binding(
+                get: { appState.export.pendingQuickExport },
+                set: { if $0 == nil { appState.cancelPendingQuickExport() } }
+            )
+        ) { pending in
+            QuickExportConfirmationSheetView(appState: appState, pending: pending)
+        }
+        .sheet(
             isPresented: Binding(
                 get: { appState.merge.isShowingSheet },
                 set: { if !$0 { appState.merge.dismissSheet() } }
@@ -105,6 +113,40 @@ struct MainWindowView: View {
         ) {
             ShortcutsSheetView()
         }
+        .sheet(
+            isPresented: Binding(
+                get: { appState.isShowingJoinInspector },
+                set: { appState.isShowingJoinInspector = $0 }
+            )
+        ) {
+            JoinInspectorSheetView(appState: appState)
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { appState.isShowingPresetsSheet },
+                set: { appState.isShowingPresetsSheet = $0 }
+            )
+        ) {
+            PresetsManagerSheetView(appState: appState)
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { appState.batch.isShowingSheet },
+                set: { if !$0 { appState.batch.dismissSheet() } }
+            )
+        ) {
+            BatchOperationsSheetView(appState: appState)
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { appState.pendingMultiFileURLs != nil },
+                set: { if !$0 { appState.pendingMultiFileURLs = nil } }
+            )
+        ) {
+            if let urls = appState.pendingMultiFileURLs {
+                MultiFileActionSheetView(appState: appState, urls: urls)
+            }
+        }
     }
 
     @ViewBuilder
@@ -113,6 +155,26 @@ struct MainWindowView: View {
             emptyState
         } else {
             VStack(spacing: 0) {
+                if let banner = appState.projectWarningBanner {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.orange)
+                        Text(banner)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.white.opacity(0.9))
+                            .lineLimit(2)
+                        Spacer()
+                        Button("Dismiss") {
+                            appState.projectWarningBanner = nil
+                        }
+                        .controlSize(.small)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color.orange.opacity(0.16))
+                }
+
                 VideoCanvasView(
                     player: appState.playbackController.player,
                     playbackStatus: appState.playbackController.status,
@@ -121,8 +183,16 @@ struct MainWindowView: View {
                     previewFrameImage: appState.timeline.previewFrameImage,
                     isLoadingPreviewFrame: appState.timeline.isLoadingPreviewFrame,
                     containerName: appState.mediaInfo?.containerExtension ?? "",
-                    rotationDeltaDegrees: appState.session?.rotationDeltaDegrees ?? 0
+                    rotationDeltaDegrees: appState.session?.rotationDeltaDegrees ?? 0,
+                    previewProgram: appState.activePreviewProgram,
+                    backendKind: appState.playbackController.backendKind,
+                    continuousDisplayLayer: appState.playbackController.continuousEngine.displayLayer,
+                    activeSubtitleText: appState.playbackController.activeSubtitleText
                 )
+
+                if appState.isShowingStoryboard {
+                    StoryboardView(appState: appState)
+                }
 
                 Rectangle()
                     .fill(Color.white.opacity(0.08))
@@ -158,8 +228,16 @@ struct MainWindowView: View {
                 }
                 .keyboardShortcut(.defaultAction)
 
+                Button("Open Project…") {
+                    appState.openProjectPicker()
+                }
+
                 Button("Merge Videos…") {
                     appState.openMergeSheet()
+                }
+
+                Button("Batch Process…") {
+                    appState.openBatchSheet()
                 }
             }
             .padding(.top, 4)
@@ -415,6 +493,16 @@ struct MainWindowView: View {
             }
             Button("Split by Chapters / Duration / Size…") {
                 appState.isShowingSplitSheet = true
+            }
+            Divider()
+            Button("Manage Presets…") {
+                appState.isShowingPresetsSheet = true
+            }
+            Button("Batch Process Videos… (⇧⌘B)") {
+                appState.openBatchSheet()
+            }
+            Button(appState.isShowingStoryboard ? "Hide Storyboard (⌘B)" : "Show Storyboard (⌘B)") {
+                appState.toggleStoryboard()
             }
             Divider()
             Button("Rotate 90° Clockwise (R)") {

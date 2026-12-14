@@ -1,7 +1,14 @@
 import SwiftUI
 
+@MainActor
+private final class ExportSheetPresetModel: ObservableObject {
+    @Published var newPresetName: String = ""
+    @Published var isPromptingPresetName: Bool = false
+}
+
 struct ExportSheetView: View {
     let appState: AppState
+    @StateObject private var presetModel = ExportSheetPresetModel()
 
     private static let byteFormatter: ByteCountFormatter = {
         let f = ByteCountFormatter()
@@ -19,6 +26,8 @@ struct ExportSheetView: View {
             header
 
             Divider()
+
+            presetBar
 
             operationPicker
 
@@ -82,6 +91,53 @@ struct ExportSheetView: View {
                s.rotationDeltaDegrees != 0 || s.stripMetadata || s.externalAudioURL != nil || s.externalSubtitleURL != nil {
                 appState.export.showAdvancedOptions = true
             }
+        }
+        .alert("Save Export Preset", isPresented: $presetModel.isPromptingPresetName) {
+            TextField("Preset name", text: $presetModel.newPresetName)
+            Button("Save") {
+                let name = presetModel.newPresetName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !name.isEmpty {
+                    _ = appState.saveCurrentExportAsPreset(name: name)
+                }
+                presetModel.newPresetName = ""
+            }
+            Button("Cancel", role: .cancel) {
+                presetModel.newPresetName = ""
+            }
+        }
+    }
+
+    private var presetBar: some View {
+        HStack(spacing: 8) {
+            Menu {
+                if appState.presetStore.presets.isEmpty {
+                    Text("No presets saved")
+                } else {
+                    ForEach(appState.presetStore.presets) { preset in
+                        Button(preset.name) {
+                            _ = appState.applyPreset(preset)
+                        }
+                    }
+                }
+            } label: {
+                Label("Apply Preset", systemImage: "slider.horizontal.3")
+                    .font(.system(size: 11, weight: .medium))
+            }
+            .controlSize(.small)
+
+            Button("Save as Preset…") {
+                presetModel.newPresetName = "\(appState.export.operation.displayName) (\(appState.export.selectedOutputContainer.displayName))"
+                presetModel.isPromptingPresetName = true
+            }
+            .controlSize(.small)
+
+            Spacer()
+
+            Button("Manage Presets…") {
+                appState.export.dismissSheet()
+                appState.isShowingPresetsSheet = true
+            }
+            .controlSize(.small)
         }
     }
 
@@ -602,6 +658,12 @@ struct ExportSheetView: View {
             Spacer()
 
             if !appState.export.isExporting {
+                if !appState.currentJoinPoints.isEmpty {
+                    Button("Inspect Joins…") {
+                        appState.export.dismissSheet()
+                        appState.openJoinInspector()
+                    }
+                }
                 Button("Queue in Background") {
                     appState.chooseDestinationAndExport(runInBackground: true)
                 }

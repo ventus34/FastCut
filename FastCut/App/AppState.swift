@@ -37,13 +37,22 @@ public final class AppState {
     public let timeline: TimelineCoordinator
     public let export: ExportCoordinator
     public let merge: MergeCoordinator
+    public let batch: BatchCoordinator
+    public let detection: DetectionCoordinator
+    public let split: SplitCoordinator
+    public let project: ProjectCoordinator
     public let settings: AppSettings
     public let exportQueue: ExportJobQueue
+    public let presetStore: PresetStore
 
     public private(set) var sourceURL: URL?
     public private(set) var session: EditSession? {
         didSet {
+            reconcileSelectedSegmentID()
             recomputePreviewExportPlan()
+            if isShowingStoryboard {
+                scheduleStoryboardThumbnailsIfNeeded()
+            }
         }
     }
     public private(set) var history = EditHistory(maxDepth: 100)
@@ -68,16 +77,69 @@ public final class AppState {
     public var isDropTargeted: Bool = false
     public private(set) var toast: ToastMessage?
     public var isShowingShortcutsSheet: Bool = false
-    public var isShowingDetectionSheet: Bool = false
-    public var isShowingSplitSheet: Bool = false
+    public var isShowingDetectionSheet: Bool {
+        get { detection.isShowingSheet }
+        set { detection.isShowingSheet = newValue }
+    }
+    public var isShowingSplitSheet: Bool {
+        get { split.isShowingSheet }
+        set { split.isShowingSheet = newValue }
+    }
+    public var isShowingJoinInspector: Bool = false
+    public var isShowingPresetsSheet: Bool = false
+    public var isShowingStoryboard: Bool = false
+    public var isStoryboardFocused: Bool = false
     public var isShowingSegmentsPopover: Bool = false
     public var isShowingQueuePopover: Bool = false
     public var isTimecodeJumpFocused: Bool = false
     public var timecodeJumpText: String = ""
+    public var pendingMultiFileURLs: [URL]?
+    public var selectedSegmentID: UUID?
+    public var auditioningSegmentID: UUID?
 
-    public private(set) var isDetecting: Bool = false
-    public private(set) var pendingDetectionResult: DetectionResult?
-    public private(set) var detectionError: String?
+    public var previewMode: PlaybackPreviewMode = .original {
+        didSet {
+            let shouldSkip = previewMode != .original
+            if skipRemovedDuringPlayback != shouldSkip {
+                skipRemovedDuringPlayback = shouldSkip
+            }
+            if playbackController.isPlaying && previewMode != oldValue {
+                playbackController.pause()
+            }
+        }
+    }
+    public var selectedPreviewFileIndex: Int = 0
+    public let joinFrameExtractor: JoinFrameExtractor
+
+    public var isDetecting: Bool { detection.isDetecting }
+    public var pendingDetectionResult: DetectionResult? { detection.pendingDetectionResult }
+    public var detectionError: String? { detection.detectionError }
+    public var silenceParameters: SilenceRemovalParameters {
+        get { detection.silenceParameters }
+        set { detection.silenceParameters = newValue }
+    }
+    public var silenceHits: [SilenceHit] { detection.silenceHits }
+    public var silenceSavings: SilenceSavingsEvaluation? { detection.silenceSavings }
+    public var auditioningHitID: UUID? {
+        get { detection.auditioningHitID }
+        set { detection.auditioningHitID = newValue }
+    }
+    public var exactSplitPlan: ExactSizeSplitPlan? { split.exactSplitPlan }
+    public var exactSplitAtoms: [GOPByteBin] { split.exactSplitAtoms }
+    public var isAnalyzingExactSplit: Bool { split.isAnalyzingExactSplit }
+    public var isExportingExactSplit: Bool { split.isExportingExactSplit }
+    public var exactSplitExportProgress: ExportProgress? { split.exactSplitExportProgress }
+    public var exactSplitError: String? {
+        get { split.exactSplitError }
+        set { split.exactSplitError = newValue }
+    }
+    public private(set) var activeAudioStreamIndex: Int?
+    public var lastCutListImportNotice: String? { project.lastCutListImportNotice }
+    public var currentProjectURL: URL? { project.currentProjectURL }
+    public var projectWarningBanner: String? {
+        get { project.warningBanner }
+        set { project.warningBanner = newValue }
+    }
 
     public var snapToKeyframes: Bool {
         get { settings.snapToKeyframes }
@@ -93,14 +155,14 @@ public final class AppState {
     public weak var attachedWindow: NSWindow? {
         didSet {
             keyboardMonitor?.targetWindow = attachedWindow
+            updateWindowCloseObserver(for: attachedWindow)
         }
     }
 
     private let mediaProbe: MediaProbe
     private let sessionStore: SessionPersistenceStore
-    private let mediaDetector: MediaDetector
-    private let snapshotExporter: SnapshotExporter
     private let previewRemuxer: PreviewRemuxer
+    private let diskCache: MediaDiskCache?
     private let ffmpegAvailableProvider: @Sendable () -> Bool
     private let onSessionSaved: (@MainActor () -> Void)?
 
@@ -108,10 +170,10 @@ public final class AppState {
     private var probeTask: Task<Void, Never>?
     private var keyframeTask: Task<Void, Never>?
     private var remuxTask: Task<Void, Never>?
-    private var detectionTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
     private var tempPreviewURL: URL?
     private var keyboardMonitor: KeyboardMonitor?
+    @ObservationIgnored private nonisolated(unsafe) var windowCloseObserver: NSObjectProtocol?
 
     public init(
         mediaProbe: MediaProbe = MediaProbe(),
@@ -119,12 +181,16 @@ public final class AppState {
         smartCutExporter: SmartCutExporter = SmartCutExporter(),
         merger: StreamCopyMerger = StreamCopyMerger(),
         framePreviewExtractor: FramePreviewExtractor = FramePreviewExtractor(),
+        joinFrameExtractor: JoinFrameExtractor = JoinFrameExtractor(),
         sessionStore: SessionPersistenceStore = SessionPersistenceStore(),
         settings: AppSettings? = nil,
         exportQueue: ExportJobQueue? = nil,
+        presetStore: PresetStore? = nil,
+        batchCoordinator: BatchCoordinator? = nil,
         mediaDetector: MediaDetector = MediaDetector(),
         snapshotExporter: SnapshotExporter = SnapshotExporter(),
         previewRemuxer: PreviewRemuxer = PreviewRemuxer(),
+        diskCache: MediaDiskCache? = .shared,
         ffmpegAvailableProvider: @escaping @Sendable () -> Bool = { ToolLocator.locate("ffmpeg") != nil },
         onSessionSaved: (@MainActor () -> Void)? = nil
     ) {
@@ -134,17 +200,22 @@ public final class AppState {
             smartCutExporter: smartCutExporter,
             merger: merger
         )
+        let resolvedPresets = presetStore ?? PresetStore(storageURL: nil, seedDefaultsIfEmpty: true)
         self.mediaProbe = mediaProbe
+        self.joinFrameExtractor = joinFrameExtractor
         self.sessionStore = sessionStore
         self.settings = resolvedSettings
         self.exportQueue = resolvedQueue
-        self.mediaDetector = mediaDetector
-        self.snapshotExporter = snapshotExporter
+        self.presetStore = resolvedPresets
+        self.detection = DetectionCoordinator(mediaDetector: mediaDetector)
+        self.split = SplitCoordinator()
+        self.project = ProjectCoordinator(snapshotExporter: snapshotExporter)
         self.previewRemuxer = previewRemuxer
+        self.diskCache = diskCache
         self.ffmpegAvailableProvider = ffmpegAvailableProvider
         self.onSessionSaved = onSessionSaved
         self.ffmpegAvailable = ffmpegAvailableProvider()
-        self.timeline = TimelineCoordinator(framePreviewExtractor: framePreviewExtractor)
+        self.timeline = TimelineCoordinator(framePreviewExtractor: framePreviewExtractor, diskCache: diskCache)
         self.export = ExportCoordinator(
             exporter: exporter,
             smartCutExporter: smartCutExporter,
@@ -155,10 +226,19 @@ public final class AppState {
             merger: merger,
             ffmpegAvailableProvider: ffmpegAvailableProvider
         )
+        self.batch = batchCoordinator ?? BatchCoordinator(
+            mediaProbe: mediaProbe,
+            mediaDetector: mediaDetector,
+            diskCache: diskCache,
+            ffmpegAvailableProvider: ffmpegAvailableProvider
+        )
 
         self.resumeAvailability = sessionStore.loadAvailability()
         self.playbackController.keptSegmentsProvider = { [weak self] in
             self?.session?.segments ?? []
+        }
+        self.playbackController.previewProgramProvider = { [weak self] in
+            self?.activePreviewProgram
         }
         self.playbackController.onPreviewTimeChanged = { [weak self] time in
             guard let self else { return }
@@ -168,9 +248,22 @@ public final class AppState {
                 isPreviewOnly: self.playbackController.isPreviewOnly
             )
         }
+        self.playbackController.onAuditionEnded = { [weak self] in
+            self?.detection.auditioningHitID = nil
+            self?.auditioningSegmentID = nil
+        }
+    }
+
+    deinit {
+        if let windowCloseObserver {
+            NotificationCenter.default.removeObserver(windowCloseObserver)
+        }
     }
 
     public var windowTitle: String {
+        if let projectURL = currentProjectURL {
+            return "FastCut — \(projectURL.deletingPathExtension().lastPathComponent)"
+        }
         if let sourceURL {
             return "FastCut — \(sourceURL.lastPathComponent)"
         }
@@ -189,10 +282,33 @@ public final class AppState {
     public var canRemoveOrKeep: Bool { session?.selection != nil }
 
     public var isModalOrBusy: Bool {
-        export.isShowingSheet || export.isExporting
+        export.isShowingSheet || export.isExporting || export.pendingQuickExport != nil
             || merge.isShowingSheet || merge.isMerging
+            || batch.isShowingSheet || pendingMultiFileURLs != nil || isShowingPresetsSheet
             || isShowingShortcutsSheet || isShowingDetectionSheet
-            || isShowingSplitSheet || isTimecodeJumpFocused
+            || isShowingSplitSheet || split.isExportingExactSplit
+            || isShowingJoinInspector || isTimecodeJumpFocused
+    }
+
+    public var activePreviewProgram: PreviewPlaybackProgram? {
+        guard let session else { return nil }
+        return PreviewPlaybackProgram.build(
+            mode: previewMode,
+            session: session,
+            plan: previewExportPlan,
+            selectedFileIndex: selectedPreviewFileIndex
+        )
+    }
+
+    public var currentJoinPoints: [JoinPoint] {
+        guard let session else { return [] }
+        let joinMode: PlaybackPreviewMode = previewMode == .edited ? .edited : .exportPreview
+        return JoinInspectorPlanner.joins(
+            session: session,
+            plan: previewExportPlan,
+            keyframeIndex: keyframeIndex,
+            mode: joinMode
+        )
     }
 
     public func attachWindow(_ window: NSWindow?) {
@@ -215,22 +331,30 @@ public final class AppState {
             previewExportPlan = nil
             return
         }
-        // Use a synthetic non-colliding placeholder URL so rendering never hits disk I/O.
-        let ext = mediaInfo.defaultOutputContainer.fileExtension
+        // Use a synthetic non-colliding placeholder file URL so rendering never hits disk I/O.
+        let container = export.selectedOutputContainer
+        let ext = export.operation == .extractAudio
+            ? (AudioExtractContainer.preferred(for: mediaInfo.audioStreams.filter { session.isAudioStreamSelected($0.index) })?.fileExtension ?? "m4a")
+            : container.fileExtension
         let placeholder = session.sourceURL
             .deletingPathExtension()
             .appendingPathExtension("fastcut_preview.\(ext)")
-        previewExportPlan = ExportPlanner.makePlan(
+        let plan = ExportPlanner.makePlan(
             session: session,
             mediaInfo: mediaInfo,
             keyframeIndex: keyframeIndex,
             outputURL: placeholder,
             ffmpegAvailable: ffmpegAvailable,
-            operation: .singleFile,
-            mode: .streamCopy,
-            outputContainer: mediaInfo.defaultOutputContainer,
+            operation: export.operation,
+            mode: export.mode,
+            outputContainer: container,
+            segmentFilenameTemplate: export.segmentFilenameTemplateOverride ?? settings.segmentFileTemplate,
             externalAudioInfo: export.externalAudioInfo
         )
+        previewExportPlan = plan
+        if selectedPreviewFileIndex >= plan.plannedSegments.count {
+            selectedPreviewFileIndex = max(0, plan.plannedSegments.count - 1)
+        }
     }
 
     // MARK: - Keyboard Monitoring
@@ -271,6 +395,9 @@ public final class AppState {
                 redo: { [weak self] in self?.redo() },
                 openExport: { [weak self] in self?.openExportSheet() },
                 quickExport: { [weak self] in self?.quickExport() },
+                openProject: { [weak self] in self?.openProjectPicker() },
+                saveProject: { [weak self] in self?.saveProject() },
+                saveProjectAs: { [weak self] in self?.saveProjectAs() },
                 exportSnapshot: { [weak self] in self?.exportSnapshot() },
                 openFile: { [weak self] in self?.openVideoPicker() },
                 openMerge: { [weak self] in self?.openMergeSheet() },
@@ -286,10 +413,17 @@ public final class AppState {
                 increasePlaybackRate: { [weak self] in self?.increasePlaybackRate() },
                 rotateClockwise: { [weak self] in self?.rotateClockwise() },
                 rotateCounterClockwise: { [weak self] in self?.rotateCounterClockwise() },
+                toggleStoryboard: { [weak self] in self?.toggleStoryboard() },
+                moveSelectedSegmentEarlier: { [weak self] in self?.moveSelectedSegmentOrder(by: -1) },
+                moveSelectedSegmentLater: { [weak self] in self?.moveSelectedSegmentOrder(by: 1) },
+                openBatch: { [weak self] in self?.openBatchSheet() },
                 toggleShortcuts: { [weak self] in self?.isShowingShortcutsSheet.toggle() },
                 toggleFullScreen: { [weak self] in self?.toggleFullScreen() },
                 shouldIgnoreEvents: { [weak self] in
                     self?.isModalOrBusy == true
+                },
+                shouldPassThroughStoryboardKeys: { [weak self] in
+                    self?.isStoryboardFocused == true
                 }
             )
         )
@@ -306,7 +440,7 @@ public final class AppState {
     // MARK: - File Opening, Resume & Drop
 
     public func openVideoPicker() {
-        guard !export.isExporting && !merge.isMerging else {
+        guard !export.isExporting && !merge.isMerging && !split.isExportingExactSplit else {
             showToast("Finish or cancel active export before opening another file", isError: true)
             return
         }
@@ -338,9 +472,13 @@ public final class AppState {
             return
         }
         if existingFiles.count >= 2 {
-            openMergeSheet(with: existingFiles)
+            pendingMultiFileURLs = existingFiles
         } else if let first = existingFiles.first {
-            openVideo(url: first)
+            if first.pathExtension.lowercased() == "fastcut" {
+                _ = openProject(url: first)
+            } else {
+                openVideo(url: first)
+            }
         }
     }
 
@@ -369,7 +507,31 @@ public final class AppState {
     }
 
     public func openVideo(url: URL, restoring savedSession: SavedSession? = nil) {
-        guard !export.isExporting && !merge.isMerging else {
+        openVideo(
+            url: url,
+            restoredEditSession: savedSession?.toEditSession(),
+            restoredPlayheadTime: savedSession?.playheadTime.cmTime,
+            restoredActiveAudioStreamIndex: nil,
+            preserveExportSettings: false,
+            projectURL: nil,
+            projectCreatedAt: nil,
+            warningBanner: nil,
+            toastOnLoad: savedSession != nil ? "Resumed session for \(url.lastPathComponent)" : nil
+        )
+    }
+
+    private func openVideo(
+        url: URL,
+        restoredEditSession: EditSession?,
+        restoredPlayheadTime: CMTime?,
+        restoredActiveAudioStreamIndex: Int?,
+        preserveExportSettings: Bool,
+        projectURL: URL?,
+        projectCreatedAt: Date?,
+        warningBanner: String?,
+        toastOnLoad: String?
+    ) {
+        guard !export.isExporting && !merge.isMerging && !split.isExportingExactSplit else {
             showToast("Finish or cancel active operation before switching videos", isError: true)
             return
         }
@@ -381,18 +543,28 @@ public final class AppState {
         probeTask?.cancel()
         keyframeTask?.cancel()
         remuxTask?.cancel()
-        detectionTask?.cancel()
+        detection.reset()
+        split.reset()
         cleanupTempPreview()
         timeline.reset()
         export.resetLastExportedURL()
 
-        pendingDetectionResult = nil
-        detectionError = nil
-        isDetecting = false
+        auditioningSegmentID = nil
+        activeAudioStreamIndex = restoredActiveAudioStreamIndex
         isRemuxingPreview = false
+        previewMode = .original
+        selectedPreviewFileIndex = 0
+        isShowingJoinInspector = false
+        playbackController.stopJoinLoop()
+        playbackController.stopAudition()
+        project.reset(
+            projectURL: projectURL,
+            createdAt: projectCreatedAt,
+            warningBanner: warningBanner
+        )
 
         sourceURL = standardized
-        session = savedSession?.toEditSession()
+        session = restoredEditSession
         history.clear()
         mediaInfo = nil
         keyframeIndex = nil
@@ -400,10 +572,19 @@ public final class AppState {
         isProbing = true
         isIndexingKeyframes = false
 
-        let restoredTime = savedSession.flatMap { saved in
-            session.map { saved.playheadTime.cmTime.clamped(to: $0.sourceRange) }
+        let restoredTime = restoredPlayheadTime.flatMap { time in
+            session.map { time.clamped(to: $0.sourceRange) } ?? time
         }
         playbackController.load(url: standardized, initialTime: restoredTime)
+
+        if let extAudioURL = restoredEditSession?.externalAudioURL {
+            export.probeExternalAudio(url: extAudioURL, mediaProbe: mediaProbe) { [weak self] in
+                self?.recomputePreviewExportPlan()
+                self?.refreshActiveExportPlan()
+            }
+        } else {
+            export.probeExternalAudio(url: nil, mediaProbe: mediaProbe) {}
+        }
 
         probeTask = Task { [weak self] in
             guard let self else { return }
@@ -413,29 +594,71 @@ public final class AppState {
 
                 self.mediaInfo = info
                 self.isProbing = false
-                self.export.selectedOutputContainer = info.defaultOutputContainer
+                if !preserveExportSettings {
+                    self.export.resetSettings(for: info)
+                }
+                if info.audioStreams.isEmpty {
+                    self.activeAudioStreamIndex = nil
+                } else if let desiredIdx = restoredActiveAudioStreamIndex,
+                          let relativeIdx = info.audioStreams.firstIndex(where: { $0.index == desiredIdx }) {
+                    self.activeAudioStreamIndex = desiredIdx
+                    self.playbackController.selectPreviewAudioTrack(at: relativeIdx)
+                } else {
+                    let trackIdx = min(max(0, self.playbackController.selectedPreviewAudioIndex), info.audioStreams.count - 1)
+                    self.activeAudioStreamIndex = info.audioStreams[trackIdx].index
+                }
 
                 let effectiveDuration = info.duration > .zero ? info.duration : self.playbackController.duration
                 if effectiveDuration > .zero {
                     self.session = self.session?.withSourceDuration(effectiveDuration)
                         ?? EditSession(sourceURL: standardized, duration: effectiveDuration)
-                    if savedSession != nil {
-                        self.showToast("Resumed session for \(standardized.lastPathComponent)")
-                    }
+                }
+                if let toastOnLoad {
+                    self.showToast(toastOnLoad)
                 }
 
                 let playhead = self.currentTime
                 let clampedPlayhead = self.session.map { playhead.clamped(to: $0.sourceRange) } ?? playhead
+                self.playbackController.updateSubtitleOptions(
+                    mediaInfo: info,
+                    externalSubtitleURL: self.session?.externalSubtitleURL
+                )
 
                 if !info.isAVPlayerNativelyPlayable {
-                    self.playbackController.configurePreviewOnly(
-                        duration: effectiveDuration,
-                        nominalFPS: info.primaryVideo?.nominalFPS,
-                        initialTime: clampedPlayhead
-                    )
                     self.timeline.scheduleThumbnails(for: standardized, duration: effectiveDuration)
-                    if self.settings.autoRemuxPreviewForMKV, PreviewRemuxer.canRemuxForNativePreview(info) {
-                        self.startPreviewRemux(for: info, generation: generation)
+                    switch self.settings.nonNativePlaybackPreference {
+                    case .continuousEngine:
+                        let ok = await self.playbackController.loadContinuousFFmpeg(
+                            mediaInfo: info,
+                            initialTime: clampedPlayhead,
+                            audioStreamIndex: self.activeAudioStreamIndex
+                        )
+                        guard !Task.isCancelled, self.sessionGeneration == generation else { return }
+                        if !ok {
+                            self.playbackController.configurePreviewOnly(
+                                duration: effectiveDuration,
+                                nominalFPS: info.primaryVideo?.nominalFPS,
+                                initialTime: clampedPlayhead
+                            )
+                            if PreviewRemuxer.canRemuxForNativePreview(info) {
+                                self.startPreviewRemux(for: info, generation: generation)
+                            }
+                        }
+                    case .temporaryMOVRemux:
+                        self.playbackController.configurePreviewOnly(
+                            duration: effectiveDuration,
+                            nominalFPS: info.primaryVideo?.nominalFPS,
+                            initialTime: clampedPlayhead
+                        )
+                        if PreviewRemuxer.canRemuxForNativePreview(info) {
+                            self.startPreviewRemux(for: info, generation: generation)
+                        }
+                    case .framePreviewOnly:
+                        self.playbackController.configurePreviewOnly(
+                            duration: effectiveDuration,
+                            nominalFPS: info.primaryVideo?.nominalFPS,
+                            initialTime: clampedPlayhead
+                        )
                     }
                 } else {
                     self.timeline.scheduleThumbnails(for: standardized, duration: effectiveDuration)
@@ -445,6 +668,7 @@ public final class AppState {
                 }
 
                 self.scheduleWaveformIfNeeded()
+                self.recomputePreviewExportPlan()
                 self.persistCurrentSession()
                 self.startKeyframeIndexing(url: standardized, mediaInfo: info, generation: generation)
             } catch is CancellationError {
@@ -456,6 +680,108 @@ public final class AppState {
                 self.showToast("Probe failed: \(error.localizedDescription)", isError: true)
             }
         }
+    }
+
+    // MARK: - .fastcut Projects
+
+    public func saveProject() {
+        guard session != nil else {
+            showToast("Open a video first", isError: true)
+            return
+        }
+        if let url = currentProjectURL {
+            do {
+                try saveProject(to: url)
+            } catch {
+                showToast("Failed to save project: \(error.localizedDescription)", isError: true)
+            }
+        } else {
+            saveProjectAs()
+        }
+    }
+
+    public func saveProjectAs() {
+        guard let session else {
+            showToast("Open a video first", isError: true)
+            return
+        }
+        guard let targetURL = project.pickSaveProjectURL(session: session) else { return }
+        do {
+            try saveProject(to: targetURL)
+        } catch {
+            showToast("Failed to save project: \(error.localizedDescription)", isError: true)
+        }
+    }
+
+    public func saveProject(to url: URL) throws {
+        ensureSessionReadyFromPlaybackIfNeeded()
+        guard let session else {
+            throw FastCutProjectError.invalidData("No active session to save.")
+        }
+        let savedURL = try project.saveProject(
+            session: session,
+            playheadTime: currentTime,
+            activeAudioStreamIndex: activeAudioStreamIndex,
+            exportOperation: export.operation,
+            exportMode: export.mode,
+            outputContainer: export.selectedOutputContainer,
+            segmentFilenameTemplateOverride: export.segmentFilenameTemplateOverride,
+            to: url
+        )
+        showToast("Saved project: \(savedURL.lastPathComponent)")
+    }
+
+    public func openProjectPicker() {
+        guard !export.isExporting && !merge.isMerging && !split.isExportingExactSplit else {
+            showToast("Finish or cancel active export before opening a project", isError: true)
+            return
+        }
+        guard let url = project.pickOpenProjectURL() else { return }
+        _ = openProject(url: url)
+    }
+
+    @discardableResult
+    public func openProject(
+        url: URL,
+        relinkSource: ((String) -> URL?)? = nil,
+        relinkExternalAudio: ((String) -> URL?)? = nil,
+        relinkExternalSubtitle: ((String) -> URL?)? = nil
+    ) -> Bool {
+        guard !export.isExporting && !merge.isMerging && !split.isExportingExactSplit else {
+            showToast("Finish or cancel active operation before opening a project", isError: true)
+            return false
+        }
+
+        guard let outcome = project.loadProject(
+            url: url,
+            supportedVideoExtensions: Array(Self.supportedVideoExtensions),
+            relinkSource: relinkSource,
+            relinkExternalAudio: relinkExternalAudio,
+            relinkExternalSubtitle: relinkExternalSubtitle,
+            onErrorToast: { [weak self] msg in self?.showToast(msg, isError: true) }
+        ) else {
+            return false
+        }
+
+        export.operation = outcome.operation
+        export.mode = outcome.mode
+        if let container = outcome.outputContainer {
+            export.selectedOutputContainer = container
+        }
+        export.segmentFilenameTemplateOverride = outcome.segmentFilenameTemplateOverride
+
+        openVideo(
+            url: outcome.sourceURL,
+            restoredEditSession: outcome.restoredSession,
+            restoredPlayheadTime: outcome.playheadTime,
+            restoredActiveAudioStreamIndex: outcome.activeAudioStreamIndex,
+            preserveExportSettings: true,
+            projectURL: outcome.projectURL,
+            projectCreatedAt: outcome.createdAt,
+            warningBanner: outcome.warningBanner,
+            toastOnLoad: outcome.toastMessage
+        )
+        return true
     }
 
     private func startPreviewRemux(for info: MediaInfo, generation: Int) {
@@ -487,8 +813,22 @@ public final class AppState {
         keyframeTask = Task { [weak self] in
             guard let self else { return }
             do {
+                if let diskCache = self.diskCache,
+                   let cached = await diskCache.loadKeyframeIndex(for: url, mediaInfo: mediaInfo) {
+                    guard !Task.isCancelled, self.sessionGeneration == generation else { return }
+                    self.keyframeIndex = cached
+                    self.isIndexingKeyframes = false
+                    if self.export.isShowingSheet {
+                        self.refreshActiveExportPlan()
+                    }
+                    return
+                }
+
                 let index = try await KeyframeIndex.build(for: url, mediaInfo: mediaInfo)
                 guard !Task.isCancelled, self.sessionGeneration == generation else { return }
+                if let diskCache = self.diskCache {
+                    await diskCache.storeKeyframeIndex(index, for: url, mediaInfo: mediaInfo)
+                }
                 self.keyframeIndex = index
                 self.isIndexingKeyframes = false
                 if self.export.isShowingSheet {
@@ -508,14 +848,22 @@ public final class AppState {
         guard settings.showWaveform,
               let url = sourceURL,
               let info = mediaInfo,
-              !info.audioStreams.isEmpty else {
+              let streamIndex = resolvedActiveAudioStreamIndex(in: info) else {
             timeline.clearWaveform()
             return
         }
-        let trackIdx = min(playbackController.selectedPreviewAudioIndex, info.audioStreams.count - 1)
-        let streamIndex = info.audioStreams[max(0, trackIdx)].index
         let dur = duration > .zero ? duration : info.duration
         timeline.scheduleWaveform(for: url, audioStreamIndex: streamIndex, duration: dur)
+    }
+
+    private func resolvedActiveAudioStreamIndex(in info: MediaInfo) -> Int? {
+        guard !info.audioStreams.isEmpty else { return nil }
+        if let activeAudioStreamIndex,
+           info.audioStreams.contains(where: { $0.index == activeAudioStreamIndex }) {
+            return activeAudioStreamIndex
+        }
+        let trackIdx = min(max(0, playbackController.selectedPreviewAudioIndex), info.audioStreams.count - 1)
+        return info.audioStreams[trackIdx].index
     }
 
     public func toggleShowWaveform() {
@@ -528,6 +876,43 @@ public final class AppState {
     public func scrub(to time: CMTime) {
         playbackController.pause()
         playbackController.seek(to: time, exact: true)
+        if let matched = session?.segmentContaining(time) {
+            selectedSegmentID = matched.id
+        }
+    }
+
+    public func setPreviewMode(_ mode: PlaybackPreviewMode) {
+        if mode != .original && playbackController.isPreviewOnly {
+            showToast("Continuous \(mode.displayName) playback requires native playback; use Join Inspector for frame checks", isError: false)
+        }
+        previewMode = mode
+        if mode != .original, let firstStart = activePreviewProgram?.items.first?.sourceRange.start {
+            if activePreviewProgram?.itemIndex(containingSourceTime: currentTime, preferredIndex: nil) == nil {
+                playbackController.seek(to: firstStart, exact: true)
+            }
+        }
+    }
+
+    public func selectPreviewFile(at index: Int) {
+        guard let count = previewExportPlan?.plannedSegments.count, count > 0 else {
+            selectedPreviewFileIndex = 0
+            return
+        }
+        let clamped = min(max(0, index), count - 1)
+        selectedPreviewFileIndex = clamped
+        if previewMode == .exportPreview,
+           let item = activePreviewProgram?.items.first {
+            playbackController.pause()
+            playbackController.seek(to: item.sourceRange.start, exact: true)
+        }
+    }
+
+    public func openJoinInspector() {
+        ensureSessionReadyFromPlaybackIfNeeded()
+        guard session != nil else { return }
+        playbackController.pause()
+        playbackController.stopJoinLoop()
+        isShowingJoinInspector = true
     }
 
     public func toggleSkipRemovedDuringPlayback() {
@@ -535,8 +920,9 @@ public final class AppState {
             showToast("Skip Cuts requires native playback (MP4/MOV)", isError: true)
             return
         }
-        skipRemovedDuringPlayback.toggle()
-        showToast(skipRemovedDuringPlayback ? "Skip Removed Sections: On" : "Skip Removed Sections: Off")
+        let nextMode: PlaybackPreviewMode = (previewMode == .edited) ? .original : .edited
+        setPreviewMode(nextMode)
+        showToast(nextMode == .edited ? "Preview: Edited" : "Preview: Original")
     }
 
     public func toggleMute() {
@@ -565,8 +951,33 @@ public final class AppState {
     }
 
     public func selectPreviewAudioTrack(at index: Int) {
+        if let streams = mediaInfo?.audioStreams, !streams.isEmpty {
+            let clamped = min(max(0, index), streams.count - 1)
+            selectAudioStream(streamIndex: streams[clamped].index)
+            return
+        }
         playbackController.selectPreviewAudioTrack(at: index)
         scheduleWaveformIfNeeded()
+    }
+
+    public func selectAudioStream(streamIndex: Int) {
+        guard let streams = mediaInfo?.audioStreams,
+              let relativeIndex = streams.firstIndex(where: { $0.index == streamIndex }) else {
+            return
+        }
+        let changed = activeAudioStreamIndex != streamIndex
+        activeAudioStreamIndex = streamIndex
+        if !playbackController.isPreviewOnly {
+            playbackController.selectPreviewAudioTrack(at: relativeIndex, streamIndex: streamIndex)
+        }
+        if changed {
+            invalidateStaleSilenceDetection(forNewStreamIndex: streamIndex)
+            scheduleWaveformIfNeeded()
+        }
+    }
+
+    private func invalidateStaleSilenceDetection(forNewStreamIndex streamIndex: Int?) {
+        detection.invalidateStaleSilenceDetection(forNewStreamIndex: streamIndex)
     }
 
     public func focusTimecodeJump() {
@@ -640,6 +1051,7 @@ public final class AppState {
         timeline.zoomIn(
             url: sourceURL,
             duration: duration,
+            audioStreamIndex: mediaInfo.flatMap { resolvedActiveAudioStreamIndex(in: $0) },
             isNativelyPlayable: mediaInfo?.isAVPlayerNativelyPlayable != false
         )
     }
@@ -648,6 +1060,7 @@ public final class AppState {
         timeline.zoomOut(
             url: sourceURL,
             duration: duration,
+            audioStreamIndex: mediaInfo.flatMap { resolvedActiveAudioStreamIndex(in: $0) },
             isNativelyPlayable: mediaInfo?.isAVPlayerNativelyPlayable != false
         )
     }
@@ -656,6 +1069,7 @@ public final class AppState {
         timeline.resetZoom(
             url: sourceURL,
             duration: duration,
+            audioStreamIndex: mediaInfo.flatMap { resolvedActiveAudioStreamIndex(in: $0) },
             isNativelyPlayable: mediaInfo?.isAVPlayerNativelyPlayable != false
         )
     }
@@ -665,7 +1079,25 @@ public final class AppState {
             newZoom,
             url: sourceURL,
             duration: duration,
+            audioStreamIndex: mediaInfo.flatMap { resolvedActiveAudioStreamIndex(in: $0) },
             isNativelyPlayable: mediaInfo?.isAVPlayerNativelyPlayable != false
+        )
+    }
+
+    public func updateTimelineViewport(scrollOffsetX: CGFloat, viewportWidth: CGFloat, trackWidth: CGFloat) {
+        let totalDur = duration
+        guard totalDur.isValidNumeric, totalDur.seconds > 0, trackWidth > 0 else { return }
+        let startFrac = max(0.0, min(1.0, Double(scrollOffsetX / trackWidth)))
+        let visFrac = max(0.001, min(1.0 - startFrac, Double(viewportWidth / trackWidth)))
+        let startOffset = session?.sourceRange.start ?? .zero
+        let visStart = CMTimeAdd(startOffset, CMTime(seconds: startFrac * totalDur.seconds, preferredTimescale: 60_000))
+        let visDur = CMTime(seconds: visFrac * totalDur.seconds, preferredTimescale: 60_000)
+        timeline.updateViewport(
+            visibleRange: CMTimeRange(start: visStart, duration: visDur),
+            viewportWidth: viewportWidth,
+            url: sourceURL,
+            duration: totalDur,
+            audioStreamIndex: mediaInfo.flatMap { resolvedActiveAudioStreamIndex(in: $0) }
         )
     }
 
@@ -846,8 +1278,7 @@ public final class AppState {
     public func setStripMetadata(_ strip: Bool) {
         guard var currentSession = session, currentSession.stripMetadata != strip else { return }
         currentSession.stripMetadata = strip
-        session = currentSession
-        persistCurrentSession()
+        commitEdit(currentSession, action: strip ? "Strip metadata" : "Keep metadata")
         refreshActiveExportPlan()
     }
 
@@ -869,23 +1300,23 @@ public final class AppState {
 
     public func setExternalAudio(url: URL?) {
         guard var currentSession = session else { return }
-        currentSession.externalAudioURL = url?.standardizedFileURL
-        if url == nil {
+        let standardized = url?.standardizedFileURL
+        guard currentSession.externalAudioURL != standardized else { return }
+        currentSession.externalAudioURL = standardized
+        if standardized == nil {
             currentSession.replaceSourceAudioWithExternal = false
         }
-        session = currentSession
-        persistCurrentSession()
-        export.probeExternalAudio(url: url, mediaProbe: mediaProbe) { [weak self] in
+        commitEdit(currentSession, action: standardized == nil ? "Remove external audio" : "Attach external audio")
+        export.probeExternalAudio(url: standardized, mediaProbe: mediaProbe) { [weak self] in
             self?.recomputePreviewExportPlan()
             self?.refreshActiveExportPlan()
         }
     }
 
     public func setReplaceSourceAudioWithExternal(_ replace: Bool) {
-        guard var currentSession = session else { return }
+        guard var currentSession = session, currentSession.replaceSourceAudioWithExternal != replace else { return }
         currentSession.replaceSourceAudioWithExternal = replace
-        session = currentSession
-        persistCurrentSession()
+        commitEdit(currentSession, action: replace ? "Replace source audio" : "Mix external audio")
         refreshActiveExportPlan()
     }
 
@@ -907,9 +1338,11 @@ public final class AppState {
 
     public func setExternalSubtitle(url: URL?) {
         guard var currentSession = session else { return }
-        currentSession.externalSubtitleURL = url?.standardizedFileURL
-        session = currentSession
-        persistCurrentSession()
+        let standardized = url?.standardizedFileURL
+        guard currentSession.externalSubtitleURL != standardized else { return }
+        currentSession.externalSubtitleURL = standardized
+        playbackController.updateSubtitleOptions(mediaInfo: mediaInfo, externalSubtitleURL: currentSession.externalSubtitleURL)
+        commitEdit(currentSession, action: standardized == nil ? "Remove external subtitles" : "Attach external subtitles")
         refreshActiveExportPlan()
     }
 
@@ -996,16 +1429,14 @@ public final class AppState {
             selected.insert(streamIndex)
         }
         currentSession.selectedAudioStreamIndices = selected
-        session = currentSession
-        persistCurrentSession()
+        commitEdit(currentSession, action: "Toggle audio track")
         refreshActiveExportPlan()
     }
 
     public func setIncludeCompatibleSubtitles(_ include: Bool) {
-        guard var currentSession = session else { return }
+        guard var currentSession = session, currentSession.includeCompatibleSubtitles != include else { return }
         currentSession.includeCompatibleSubtitles = include
-        session = currentSession
-        persistCurrentSession()
+        commitEdit(currentSession, action: include ? "Include subtitles" : "Omit subtitles")
         refreshActiveExportPlan()
     }
 
@@ -1031,70 +1462,129 @@ public final class AppState {
         guard let url = sourceURL else { return }
         let mediaDuration = duration
         let generation = sessionGeneration
-        detectionTask?.cancel()
-        isDetecting = true
-        detectionError = nil
+        let targetAudioStreamIndex: Int? = (kind == .silence)
+            ? (mediaInfo.flatMap { resolvedActiveAudioStreamIndex(in: $0) } ?? activeAudioStreamIndex)
+            : nil
 
-        detectionTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            do {
-                let result: DetectionResult
-                switch kind {
-                case .silence:
-                    result = try await self.mediaDetector.detectSilence(
-                        url: url,
-                        duration: mediaDuration,
-                        noiseDB: noiseDB,
-                        minDuration: minDuration
-                    )
-                case .blackFrames:
-                    result = try await self.mediaDetector.detectBlackFrames(
-                        url: url,
-                        duration: mediaDuration,
-                        minDuration: minDuration,
-                        pixelThreshold: pixelThreshold
-                    )
-                case .sceneChanges:
-                    result = try await self.mediaDetector.detectSceneChanges(
-                        url: url,
-                        duration: mediaDuration,
-                        threshold: sceneThreshold
-                    )
-                }
-                guard !Task.isCancelled, self.sessionGeneration == generation else { return }
-                self.pendingDetectionResult = result
-                self.isDetecting = false
-            } catch is CancellationError {
-                self.isDetecting = false
-            } catch let procErr as ProcessError where {
-                if case .cancelled = procErr { return true }
-                return false
-            }() {
-                self.isDetecting = false
-            } catch {
-                guard !Task.isCancelled, self.sessionGeneration == generation else { return }
-                self.isDetecting = false
-                self.detectionError = error.localizedDescription
-            }
-        }
+        detection.runDetection(
+            url: url,
+            duration: mediaDuration,
+            kind: kind,
+            audioStreamIndex: targetAudioStreamIndex,
+            noiseDB: noiseDB,
+            minDuration: minDuration,
+            pixelThreshold: pixelThreshold,
+            sceneThreshold: sceneThreshold,
+            isSameContext: { [weak self] in self?.sessionGeneration == generation },
+            currentActiveAudioStreamIndex: { [weak self] in self?.activeAudioStreamIndex },
+            onSilenceBuilt: { [weak self] in self?.rebuildSilenceHitsAndSavings() }
+        )
     }
 
     public func cancelDetection() {
-        detectionTask?.cancel()
-        isDetecting = false
+        detection.cancelTaskOnly()
     }
 
     public func clearDetection() {
-        detectionTask?.cancel()
-        isDetecting = false
-        pendingDetectionResult = nil
-        detectionError = nil
+        playbackController.stopAudition()
+        detection.clearDetection()
+    }
+
+    public func updateSilenceParameters(_ params: SilenceRemovalParameters) {
+        detection.silenceParameters = params
+        rebuildSilenceHitsAndSavings()
+    }
+
+    public func setSilenceHitSelected(id: UUID, selected: Bool) {
+        detection.setHitSelected(id: id, selected: selected)
+        recomputeSilenceSavings()
+    }
+
+    public func setAllSilenceHitsSelected(_ selected: Bool) {
+        detection.setAllHitsSelected(selected)
+        recomputeSilenceSavings()
+    }
+
+    public func auditionSilenceHit(id: UUID) {
+        guard let sourceRange = session?.sourceRange else { return }
+        if detection.auditioningHitID == id && playbackController.isPlaying {
+            playbackController.stopAudition()
+            detection.auditioningHitID = nil
+            return
+        }
+        guard let range = detection.auditionRange(forHitID: id, in: sourceRange) else { return }
+        auditioningSegmentID = nil
+        detection.auditioningHitID = id
+        playbackController.startAudition(range: range)
+    }
+
+    public func applySelectedSilenceRemoval() {
+        guard var currentSession = session,
+              let result = detection.pendingDetectionResult,
+              result.kind == .silence else { return }
+        if let detectedIdx = result.audioStreamIndex, detectedIdx != activeAudioStreamIndex {
+            detection.clearPendingResult()
+            showToast("Audio track changed — please re-run silence detection", isError: true)
+            return
+        }
+        let selected = detection.silenceHits.filter(\.isSelected)
+        guard !selected.isEmpty else {
+            showToast("Select at least one silence interval to remove", isError: true)
+            return
+        }
+        playbackController.stopAudition()
+        detection.auditioningHitID = nil
+        let previous = currentSession
+        var anyChanged = false
+        for hit in selected {
+            if currentSession.removeRange(hit.cutRange) {
+                anyChanged = true
+            }
+        }
+        guard anyChanged else {
+            showToast("Selected silence intervals are already removed", isError: true)
+            return
+        }
+        history.record(previousSession: previous, actionDescription: "Remove \(selected.count) silence(s)")
+        session = currentSession
+        detection.markAppliedAndDismiss()
+        persistCurrentSession()
+        showToast("Removed \(selected.count) silence section(s)")
+    }
+
+    private func rebuildSilenceHitsAndSavings() {
+        detection.rebuildSilenceHitsAndSavings(
+            session: session,
+            mediaInfo: mediaInfo,
+            keyframeIndex: keyframeIndex,
+            operation: export.operation,
+            mode: export.mode,
+            outputContainer: export.selectedOutputContainer,
+            ffmpegAvailable: ffmpegAvailable
+        )
+    }
+
+    private func recomputeSilenceSavings() {
+        detection.recomputeSilenceSavings(
+            session: session,
+            mediaInfo: mediaInfo,
+            keyframeIndex: keyframeIndex,
+            operation: export.operation,
+            mode: export.mode,
+            outputContainer: export.selectedOutputContainer,
+            ffmpegAvailable: ffmpegAvailable
+        )
     }
 
     public func applyDetectionAsRemove() {
         guard var currentSession = session,
-              let result = pendingDetectionResult,
+              let result = detection.pendingDetectionResult,
               !result.ranges.isEmpty else { return }
+        if result.kind == .silence, let detectedIdx = result.audioStreamIndex, detectedIdx != activeAudioStreamIndex {
+            detection.clearPendingResult()
+            showToast("Audio track changed — please re-run silence detection", isError: true)
+            return
+        }
         let previous = currentSession
         var anyChanged = false
         for range in result.ranges {
@@ -1108,14 +1598,18 @@ public final class AppState {
         }
         history.record(previousSession: previous, actionDescription: "Remove \(result.kind.displayName.lowercased())")
         session = currentSession
-        pendingDetectionResult = nil
-        isShowingDetectionSheet = false
+        detection.markAppliedAndDismiss()
         persistCurrentSession()
         showToast("Removed \(result.ranges.count) detected section(s)")
     }
 
     public func applyDetectionAsSplits() {
-        guard var currentSession = session, let result = pendingDetectionResult else { return }
+        guard var currentSession = session, let result = detection.pendingDetectionResult else { return }
+        if result.kind == .silence, let detectedIdx = result.audioStreamIndex, detectedIdx != activeAudioStreamIndex {
+            detection.clearPendingResult()
+            showToast("Audio track changed — please re-run silence detection", isError: true)
+            return
+        }
         let boundaries: [(time: CMTime, label: String?)]
         if !result.splitPoints.isEmpty {
             boundaries = result.splitPoints.map { ($0, nil) }
@@ -1130,8 +1624,7 @@ public final class AppState {
         }
         history.record(previousSession: previous, actionDescription: "Split by \(result.kind.displayName.lowercased())")
         session = currentSession
-        pendingDetectionResult = nil
-        isShowingDetectionSheet = false
+        detection.markAppliedAndDismiss()
         persistCurrentSession()
         showToast("Created \(currentSession.segments.count) segments")
     }
@@ -1147,7 +1640,7 @@ public final class AppState {
         guard currentSession.applySplits(at: boundaries) else { return }
         history.record(previousSession: previous, actionDescription: "Split by chapters")
         session = currentSession
-        isShowingSplitSheet = false
+        split.isShowingSheet = false
         persistCurrentSession()
         showToast("Split into \(currentSession.segments.count) chapter segments")
     }
@@ -1167,7 +1660,7 @@ public final class AppState {
         guard currentSession.applySplits(at: points.map { ($0, nil) }) else { return }
         history.record(previousSession: previous, actionDescription: "Split by duration")
         session = currentSession
-        isShowingSplitSheet = false
+        split.isShowingSheet = false
         persistCurrentSession()
         showToast("Split into \(currentSession.segments.count) segments")
     }
@@ -1191,9 +1684,379 @@ public final class AppState {
         guard currentSession.applySplits(at: points.map { ($0, nil) }) else { return }
         history.record(previousSession: previous, actionDescription: "Split by target size")
         session = currentSession
-        isShowingSplitSheet = false
+        split.isShowingSheet = false
         persistCurrentSession()
         showToast("Split into \(currentSession.segments.count) segments")
+    }
+
+    public func clearExactSizeSplitState() {
+        split.clearExactSizeSplitState()
+    }
+
+    public func cancelExactSizeSplit() {
+        _ = split.cancelExactSizeSplit()
+    }
+
+    public func analyzeExactSizeSplit(targetBytes: Int64) {
+        guard let session, let mediaInfo else { return }
+        split.analyzeExactSizeSplit(
+            session: session,
+            mediaInfo: mediaInfo,
+            keyframeIndex: keyframeIndex,
+            targetBytes: targetBytes,
+            container: export.selectedOutputContainer
+        )
+    }
+
+    public func applyExactSizeSplitPlan(_ plan: ExactSizeSplitPlan) {
+        guard var currentSession = session else { return }
+        let points = plan.splitBoundaries
+        guard !points.isEmpty else {
+            showToast("Media fits within a single part under this size limit", isError: true)
+            return
+        }
+        let previous = currentSession
+        guard currentSession.applySplits(at: points.map { ($0, nil) }) else { return }
+        history.record(previousSession: previous, actionDescription: "Split by exact size")
+        session = currentSession
+        split.isShowingSheet = false
+        persistCurrentSession()
+        showToast("Split into \(currentSession.segments.count) size-verified segments")
+    }
+
+    public func chooseDirectoryAndExportExactSizeSplit(runInBackground: Bool = false) {
+        guard let session, let mediaInfo else { return }
+        let template = export.segmentFilenameTemplateOverride ?? settings.segmentFileTemplate
+        split.chooseDirectoryAndExportExactSizeSplit(
+            session: session,
+            mediaInfo: mediaInfo,
+            keyframeIndex: keyframeIndex,
+            container: export.selectedOutputContainer,
+            filenameTemplate: template,
+            defaultOutputDirectoryURL: settings.defaultOutputDirectoryURL,
+            exportQueue: exportQueue,
+            runInBackground: runInBackground
+        ) { [weak self] message, firstURL in
+            if let firstURL {
+                self?.export.recordLastExportedURL(firstURL)
+            }
+            self?.showToast(message)
+        }
+    }
+
+    // MARK: - Presets, Batch & Storyboard
+
+    @discardableResult
+    public func applyPreset(_ preset: OperationPreset) -> PresetApplicationOutcome {
+        guard var currentSession = session, let info = mediaInfo else {
+            return PresetApplicationOutcome(
+                preset: preset,
+                audioResolution: AudioTrackResolution(
+                    selectedIndices: [],
+                    matchedLanguages: [],
+                    missingLanguages: [],
+                    warningMessage: "No media is currently open.",
+                    isBlocking: true
+                ),
+                warnings: [],
+                blockingReason: "Open a video first before applying a preset."
+            )
+        }
+
+        let audioResolution = preset.audioRule.resolve(in: info, missingPolicy: preset.missingLanguagePolicy)
+        var warnings: [String] = []
+        if let msg = audioResolution.warningMessage, !audioResolution.isBlocking {
+            warnings.append(msg)
+        }
+
+        var trimError: String? = nil
+        if preset.operation != .remuxOnly && (preset.trimStartSeconds > 0 || preset.trimEndSeconds > 0) {
+            let totalSec = info.duration.seconds
+            let trimTotal = preset.trimStartSeconds + preset.trimEndSeconds
+            if trimTotal >= totalSec - 0.05 {
+                trimError = String(
+                    format: "Video duration (%.2fs) is shorter than preset trim (%.2fs).",
+                    totalSec,
+                    trimTotal
+                )
+            }
+        }
+
+        if let blockingReason = audioResolution.isBlocking
+            ? (audioResolution.warningMessage ?? "Requested audio track missing.")
+            : trimError {
+            showToast(blockingReason, isError: true)
+            return PresetApplicationOutcome(
+                preset: preset,
+                audioResolution: audioResolution,
+                warnings: warnings,
+                blockingReason: blockingReason
+            )
+        }
+
+        let previous = currentSession
+        currentSession.selectedAudioStreamIndices = audioResolution.selectedIndices
+        currentSession.includeCompatibleSubtitles = (preset.subtitleRule == .copyCompatible)
+        currentSession.stripMetadata = preset.stripMetadata
+        currentSession.rotationDeltaDegrees = preset.rotationDeltaDegrees
+
+        if preset.operation != .remuxOnly && (preset.trimStartSeconds > 0 || preset.trimEndSeconds > 0) {
+            let totalSec = info.duration.seconds
+            if preset.trimStartSeconds > 0 {
+                _ = currentSession.trimStart(to: CMTime(seconds: preset.trimStartSeconds, preferredTimescale: 60_000))
+            }
+            if preset.trimEndSeconds > 0 {
+                _ = currentSession.trimEnd(to: CMTime(seconds: totalSec - preset.trimEndSeconds, preferredTimescale: 60_000))
+            }
+        }
+
+        if let chunkSec = preset.splitChunkSeconds, chunkSec >= 0.5 {
+            let points = SplitCalculator.splitByDuration(
+                sourceRange: currentSession.sourceRange,
+                chunkSeconds: chunkSec,
+                keyframeIndex: keyframeIndex
+            )
+            if !points.isEmpty {
+                _ = currentSession.applySplits(at: points.map { ($0, nil) })
+            }
+        }
+
+        if currentSession != previous {
+            history.record(previousSession: previous, actionDescription: "Apply preset \(preset.name)")
+        }
+        session = currentSession
+
+        export.operation = preset.splitChunkSeconds != nil ? .separateSegments : preset.operation
+        export.mode = (export.operation == .remuxOnly || export.operation == .extractAudio) ? .streamCopy : preset.mode
+        if let container = preset.outputContainer {
+            export.selectedOutputContainer = container
+        } else {
+            export.selectedOutputContainer = info.defaultOutputContainer
+        }
+        if !preset.filenameTemplate.isEmpty {
+            export.segmentFilenameTemplateOverride = preset.filenameTemplate
+        }
+
+        persistCurrentSession()
+        refreshActiveExportPlan()
+
+        if let firstWarn = warnings.first {
+            showToast(firstWarn, isError: false)
+        } else {
+            showToast("Applied preset: \(preset.name)")
+        }
+
+        return PresetApplicationOutcome(
+            preset: preset,
+            audioResolution: audioResolution,
+            warnings: warnings,
+            blockingReason: nil
+        )
+    }
+
+    public func runPreset(_ preset: OperationPreset) {
+        let outcome = applyPreset(preset)
+        guard outcome.canRun else { return }
+        guard let session, let mediaInfo else { return }
+
+        let targetDir = preset.outputDirectoryURL
+            ?? settings.defaultOutputDirectoryURL
+            ?? session.sourceURL.deletingLastPathComponent()
+        let stem = session.sourceURL.deletingPathExtension().lastPathComponent
+        let targetContainer = preset.outputContainer ?? mediaInfo.defaultOutputContainer
+        let effectiveOp: ExportOperation = preset.splitChunkSeconds != nil ? .separateSegments : preset.operation
+
+        let outputURL: URL
+        if effectiveOp == .separateSegments {
+            outputURL = URL(fileURLWithPath: targetDir.path, isDirectory: true)
+        } else {
+            let ext: String
+            if effectiveOp == .extractAudio {
+                let selectedAudio = mediaInfo.audioStreams.filter { session.isAudioStreamSelected($0.index) }
+                ext = AudioExtractContainer.preferred(for: selectedAudio)?.fileExtension ?? "m4a"
+            } else {
+                ext = targetContainer.fileExtension
+            }
+            let rendered = AppSettings.renderFilename(
+                template: preset.filenameTemplate,
+                sourceStem: stem,
+                index: nil,
+                label: session.orderedSegments.first?.label,
+                start: session.orderedSegments.first?.start,
+                end: session.orderedSegments.last?.end,
+                ext: ext
+            )
+            outputURL = ExportCoordinator.uniqueURL(targetDir.appendingPathComponent(rendered))
+        }
+
+        let plan = ExportPlanner.makePlan(
+            session: session,
+            mediaInfo: mediaInfo,
+            keyframeIndex: keyframeIndex,
+            outputURL: outputURL,
+            ffmpegAvailable: ffmpegAvailable,
+            operation: effectiveOp,
+            mode: (effectiveOp == .remuxOnly || effectiveOp == .extractAudio) ? .streamCopy : preset.mode,
+            outputContainer: targetContainer,
+            segmentFilenameTemplate: preset.filenameTemplate,
+            externalAudioInfo: export.externalAudioInfo
+        )
+        guard plan.canExport else {
+            showToast(plan.blockingIssues.first?.message ?? "Preset export blocked.", isError: true)
+            return
+        }
+
+        exportQueue.enqueueExport(
+            plan: plan,
+            mediaInfo: mediaInfo,
+            keyframeIndex: keyframeIndex,
+            sourceRange: session.sourceRange,
+            session: session,
+            segmentFilenameTemplate: preset.filenameTemplate,
+            protectExistingDestination: true
+        )
+        showToast("Queued preset “\(preset.name)”")
+    }
+
+    @discardableResult
+    public func saveCurrentExportAsPreset(name: String) -> OperationPreset {
+        let audioRule: AudioTrackSelectionRule
+        if let mediaInfo, let selected = session?.selectedAudioStreamIndices {
+            let allIndices = Set(mediaInfo.audioStreams.map(\.index))
+            if selected.isEmpty {
+                audioRule = .none
+            } else if selected == allIndices {
+                audioRule = .all
+            } else {
+                let langs = mediaInfo.audioStreams
+                    .filter { selected.contains($0.index) }
+                    .compactMap { $0.language }
+                    .filter { !$0.isEmpty && $0 != "und" }
+                audioRule = langs.isEmpty ? .first : .languages(langs)
+            }
+        } else {
+            audioRule = .all
+        }
+
+        let preset = OperationPreset(
+            name: name,
+            operation: export.operation,
+            mode: export.mode,
+            outputContainer: export.selectedOutputContainer,
+            audioRule: audioRule,
+            missingLanguagePolicy: .blockExport,
+            subtitleRule: (session?.includeCompatibleSubtitles ?? true) ? .copyCompatible : .omitAll,
+            stripMetadata: session?.stripMetadata ?? false,
+            rotationDeltaDegrees: session?.rotationDeltaDegrees ?? 0,
+            outputDirectoryPath: settings.defaultOutputDirectoryPath,
+            filenameTemplate: export.segmentFilenameTemplateOverride ?? settings.singleFileTemplate
+        )
+        let saved = presetStore.create(preset)
+        showToast("Saved preset: \(saved.name)")
+        return saved
+    }
+
+    public func openBatchSheet(with urls: [URL] = []) {
+        guard !export.isExporting && !merge.isMerging && !split.isExportingExactSplit else { return }
+        batch.openSheet(with: urls, defaultOutputDirectory: settings.defaultOutputDirectoryURL)
+    }
+
+    public func toggleStoryboard() {
+        guard session != nil else { return }
+        isShowingStoryboard.toggle()
+        if isShowingStoryboard {
+            scheduleStoryboardThumbnailsIfNeeded()
+        }
+    }
+
+    public func scheduleStoryboardThumbnailsIfNeeded() {
+        guard let url = sourceURL, let session else { return }
+        let dur = duration > .zero ? duration : session.duration
+        timeline.scheduleSegmentThumbnails(for: url, segments: session.orderedSegments, duration: dur)
+    }
+
+    public func selectSegment(id: UUID, scrubToStart: Bool = true) {
+        guard let seg = session?.segments.first(where: { $0.id == id }) else { return }
+        selectedSegmentID = id
+        if scrubToStart {
+            scrub(to: seg.start)
+        }
+    }
+
+    public func selectAdjacentSegment(delta: Int) {
+        guard let ordered = session?.orderedSegments, !ordered.isEmpty else { return }
+        let currentIdx = selectedSegmentID.flatMap { id in ordered.firstIndex(where: { $0.id == id }) } ?? 0
+        let targetIdx = min(max(0, currentIdx + delta), ordered.count - 1)
+        selectSegment(id: ordered[targetIdx].id, scrubToStart: true)
+    }
+
+    public func moveSelectedSegmentOrder(by delta: Int) {
+        guard let selectedID = selectedSegmentID ?? session?.orderedSegments.first?.id else { return }
+        moveSegmentOrder(id: selectedID, by: delta)
+    }
+
+    public func reorderSegment(id: UUID, toIndex targetIndex: Int) {
+        guard var currentSession = session else { return }
+        var order = currentSession.orderedSegments.map(\.id)
+        guard let fromIndex = order.firstIndex(of: id),
+              targetIndex >= 0, targetIndex < order.count,
+              fromIndex != targetIndex else { return }
+        let moved = order.remove(at: fromIndex)
+        order.insert(moved, at: targetIndex)
+        currentSession.reorderSegments(ids: order)
+        commitEdit(currentSession, action: "Reorder segments")
+        selectedSegmentID = id
+        refreshActiveExportPlan()
+    }
+
+    public func reorderSegmentInteractive(id: UUID, toIndex targetIndex: Int) {
+        guard var currentSession = session else { return }
+        var order = currentSession.orderedSegments.map(\.id)
+        guard let fromIndex = order.firstIndex(of: id),
+              targetIndex >= 0, targetIndex < order.count,
+              fromIndex != targetIndex else { return }
+        let moved = order.remove(at: fromIndex)
+        order.insert(moved, at: targetIndex)
+        currentSession.reorderSegments(ids: order)
+        session = currentSession
+        selectedSegmentID = id
+    }
+
+    public func resetSegmentOrder() {
+        guard var currentSession = session, currentSession.hasCustomOrder else { return }
+        currentSession.segmentOrder = nil
+        commitEdit(currentSession, action: "Reset segment order")
+        refreshActiveExportPlan()
+        showToast("Restored chronological segment order")
+    }
+
+    public func auditionSegment(id: UUID) {
+        guard let seg = session?.segments.first(where: { $0.id == id }) else { return }
+        if auditioningSegmentID == id && playbackController.isPlaying {
+            playbackController.stopAudition()
+            auditioningSegmentID = nil
+            return
+        }
+        selectedSegmentID = id
+        auditioningHitID = nil
+        auditioningSegmentID = id
+        playbackController.startAudition(range: seg.sourceRange)
+    }
+
+    public func removeSelectedSegment() {
+        guard let selectedID = selectedSegmentID else { return }
+        removeSegment(id: selectedID)
+    }
+
+    private func reconcileSelectedSegmentID() {
+        guard let ordered = session?.orderedSegments, !ordered.isEmpty else {
+            selectedSegmentID = nil
+            return
+        }
+        if let selectedSegmentID, ordered.contains(where: { $0.id == selectedSegmentID }) {
+            return
+        }
+        selectedSegmentID = ordered.first?.id
     }
 
     public func exportSnapshot(format: SnapshotFormat = .png) {
@@ -1202,37 +2065,17 @@ public final class AppState {
             return
         }
         playbackController.pause()
-        let time = currentTime
-        let stem = url.deletingPathExtension().lastPathComponent
-        let defaultName = "\(stem)_frame.\(format.fileExtension)"
-
-        let panel = NSSavePanel()
-        panel.directoryURL = settings.defaultOutputDirectoryURL ?? url.deletingLastPathComponent()
-        panel.nameFieldStringValue = defaultName
-        panel.allowedContentTypes = [format.utType]
-        panel.canCreateDirectories = true
-        panel.prompt = "Save Snapshot"
-        panel.message = "Save current frame as \(format.displayName)"
-
-        guard panel.runModal() == .OK, let destURL = panel.url else { return }
         let isPlayable = mediaInfo?.isAVPlayerNativelyPlayable ?? !playbackController.isPreviewOnly
         let rotDelta = session?.rotationDeltaDegrees ?? 0
-
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            do {
-                try await self.snapshotExporter.exportSnapshot(
-                    from: url,
-                    at: time,
-                    to: destURL,
-                    format: format,
-                    isAVPlayerPlayable: isPlayable,
-                    rotationDeltaDegrees: rotDelta
-                )
-                self.showToast("Saved snapshot: \(destURL.lastPathComponent)")
-            } catch {
-                self.showToast("Snapshot failed: \(error.localizedDescription)", isError: true)
-            }
+        project.exportSnapshot(
+            sourceURL: url,
+            at: currentTime,
+            format: format,
+            defaultOutputDirectoryURL: settings.defaultOutputDirectoryURL,
+            isAVPlayerPlayable: isPlayable,
+            rotationDeltaDegrees: rotDelta
+        ) { [weak self] msg, isError in
+            self?.showToast(msg, isError: isError)
         }
     }
 
@@ -1241,79 +2084,48 @@ public final class AppState {
             showToast("No segments to copy as chapters", isError: true)
             return
         }
-        let text = CutListCodec.exportYouTubeChapters(segments: session.orderedSegments)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        showToast("Copied YouTube chapters (\(session.orderedSegments.count) entries)")
+        showToast(project.copyYouTubeChapters(session: session))
     }
 
     public func exportCutList(format: CutListExportFormat) {
         guard let session else { return }
-        let stem = session.sourceURL.deletingPathExtension().lastPathComponent
-        let panel = NSSavePanel()
-        panel.directoryURL = session.sourceURL.deletingLastPathComponent()
-        panel.nameFieldStringValue = "\(stem)_cuts.\(format.fileExtension)"
-        if let ut = UTType(filenameExtension: format.fileExtension) {
-            panel.allowedContentTypes = [ut]
-        }
-        panel.prompt = "Export Cut List"
-        guard panel.runModal() == .OK, let destURL = panel.url else { return }
-
-        do {
-            let data: Data
-            switch format {
-            case .json:
-                data = try CutListCodec.exportJSON(session: session)
-            case .csv:
-                data = Data(CutListCodec.exportCSV(segments: session.orderedSegments).utf8)
-            case .edl:
-                let fps = mediaInfo?.primaryVideo?.nominalFPS ?? 30.0
-                data = Data(CutListCodec.exportEDL(segments: session.orderedSegments, title: stem, fps: fps).utf8)
-            }
-            try data.write(to: destURL, options: .atomic)
-            showToast("Exported \(destURL.lastPathComponent)")
-        } catch {
-            showToast("Export failed: \(error.localizedDescription)", isError: true)
+        let fps = mediaInfo?.primaryVideo?.nominalFPS ?? 30.0
+        if let outcome = project.exportCutList(session: session, format: format, fps: fps) {
+            showToast(outcome.toast, isError: outcome.isError)
         }
     }
 
-    public func importCutList() {
-        guard var currentSession = session else { return }
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        var types: [UTType] = [.json, .commaSeparatedText, .plainText]
-        if let csv = UTType(filenameExtension: "csv") { types.append(csv) }
-        panel.allowedContentTypes = types
-        panel.prompt = "Import Cut List"
-        guard panel.runModal() == .OK, let fileURL = panel.url else { return }
+    @discardableResult
+    public func applyImportedCutListData(_ data: Data, fileExtension: String) throws -> CutListImportResult {
+        guard var currentSession = session else {
+            throw CutListCodecError.invalidFormat("No video is currently open.")
+        }
+        let result = try project.parseCutListData(data, fileExtension: fileExtension, sourceRange: currentSession.sourceRange)
+        let previous = currentSession
+        currentSession.applyImportedCutList(result)
+        history.record(previousSession: previous, actionDescription: "Import cut list")
+        session = currentSession
+        persistCurrentSession()
+        refreshActiveExportPlan()
 
-        do {
-            let data = try Data(contentsOf: fileURL)
-            let imported: [VideoSegment]
-            if fileURL.pathExtension.lowercased() == "json" {
-                imported = try CutListCodec.importJSON(data, sourceRange: currentSession.sourceRange)
-            } else {
-                let text = String(decoding: data, as: UTF8.self)
-                imported = try CutListCodec.importCSV(text, sourceRange: currentSession.sourceRange)
-            }
-            let previous = currentSession
-            currentSession.segments = imported
-            currentSession.segmentOrder = nil
-            currentSession.clearSelection()
-            history.record(previousSession: previous, actionDescription: "Import cut list")
-            session = currentSession
-            persistCurrentSession()
-            showToast("Imported \(imported.count) segment(s)")
-        } catch {
-            showToast(error.localizedDescription, isError: true)
+        let orderNote = result.hasCustomOrder ? " (custom assembly order preserved)" : ""
+        let summaryNote = result.summaryDescription.isEmpty ? "" : " · \(result.summaryDescription)"
+        showToast("Imported \(result.segments.count) segment(s)\(orderNote)\(summaryNote)")
+        return result
+    }
+
+    public func importCutList() {
+        guard session != nil else { return }
+        if let outcome = project.pickAndImportCutList(applyResult: { data, ext in
+            try applyImportedCutListData(data, fileExtension: ext)
+        }) {
+            showToast(outcome.toast, isError: outcome.isError)
         }
     }
 
     // MARK: - Export & Merge Delegation
 
-    public func openExportSheet(initialOperation: ExportOperation = .singleFile) {
+    public func openExportSheet(initialOperation: ExportOperation? = nil) {
         ensureSessionReadyFromPlaybackIfNeeded()
         guard let session else {
             showToast("Open a video first", isError: true)
@@ -1340,6 +2152,7 @@ public final class AppState {
             keyframeIndex: keyframeIndex,
             settings: settings
         )
+        recomputePreviewExportPlan()
     }
 
     public func chooseDestinationAndExport(runInBackground: Bool = false) {
@@ -1373,13 +2186,26 @@ public final class AppState {
         )
     }
 
+    public func confirmPendingQuickExport() {
+        export.confirmPendingQuickExport(exportQueue: exportQueue)
+    }
+
+    public func cancelPendingQuickExport() {
+        export.cancelPendingQuickExport()
+    }
+
+    public func reviewPendingQuickExportInSheet() {
+        export.cancelPendingQuickExport()
+        openExportSheet(initialOperation: export.operation)
+    }
+
     public func openMergeSheet() {
-        guard !export.isExporting && !merge.isMerging else { return }
+        guard !export.isExporting && !merge.isMerging && !split.isExportingExactSplit else { return }
         merge.openSheet(initialURL: sourceURL, initialMediaInfo: mediaInfo)
     }
 
     public func openMergeSheet(with urls: [URL]) {
-        guard !export.isExporting && !merge.isMerging else { return }
+        guard !export.isExporting && !merge.isMerging && !split.isExportingExactSplit else { return }
         merge.openSheet(with: urls)
     }
 
@@ -1403,43 +2229,38 @@ public final class AppState {
         (attachedWindow ?? NSApp.keyWindow)?.toggleFullScreen(nil)
     }
 
+    private func updateWindowCloseObserver(for window: NSWindow?) {
+        if let windowCloseObserver {
+            NotificationCenter.default.removeObserver(windowCloseObserver)
+            self.windowCloseObserver = nil
+        }
+        guard let window else { return }
+        windowCloseObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: window,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.persistCurrentSession()
+                self.shutdownResources()
+            }
+        }
+    }
+
     public func shutdownResources() {
+        if let windowCloseObserver {
+            NotificationCenter.default.removeObserver(windowCloseObserver)
+            self.windowCloseObserver = nil
+        }
         probeTask?.cancel()
         keyframeTask?.cancel()
         remuxTask?.cancel()
-        detectionTask?.cancel()
+        detection.reset()
+        split.reset()
         stopKeyboardMonitoring()
         playbackController.shutdown()
         cleanupTempPreview()
-    }
-
-    public func prepareToTerminate(completion: @escaping @MainActor () -> Void) -> NSApplication.TerminateReply {
-        persistCurrentSession()
-
-        guard export.isExporting || merge.isMerging || exportQueue.hasActiveJobs else {
-            shutdownResources()
-            return .terminateNow
-        }
-
-        let alert = NSAlert()
-        alert.messageText = merge.isMerging ? "Merge in Progress" : "Export in Progress"
-        alert.informativeText = "FastCut is currently running a lossless FFmpeg operation. Quitting now will cancel it and clean up temporary files."
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "Cancel & Quit")
-        alert.addButton(withTitle: "Continue")
-
-        guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
-
-        let exportTask = export.cancelExport()
-        let mergeTask = merge.cancelMerge()
-        Task { @MainActor in
-            await exportTask?.value
-            await mergeTask?.value
-            await exportQueue.cancelAllAndWait()
-            shutdownResources()
-            completion()
-        }
-        return .terminateLater
     }
 
     public func persistCurrentSession() {

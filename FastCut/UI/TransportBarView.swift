@@ -156,15 +156,15 @@ struct TransportBarView: View {
                     .buttonStyle(.plain)
                     .help("Toggle Mute (M)")
 
-                    if appState.playbackController.availableAudioOptions.count > 1 {
+                    if let streams = appState.mediaInfo?.audioStreams, streams.count > 1 {
                         Menu {
-                            ForEach(appState.playbackController.availableAudioOptions) { option in
+                            ForEach(streams, id: \.index) { stream in
                                 Button {
-                                    appState.selectPreviewAudioTrack(at: option.id)
+                                    appState.selectAudioStream(streamIndex: stream.index)
                                 } label: {
                                     HStack {
-                                        Text(option.displayName)
-                                        if appState.playbackController.selectedPreviewAudioIndex == option.id {
+                                        Text("#\(stream.index) \(stream.detailDescription)")
+                                        if appState.activeAudioStreamIndex == stream.index {
                                             Image(systemName: "checkmark")
                                         }
                                     }
@@ -179,34 +179,92 @@ struct TransportBarView: View {
                         }
                         .menuStyle(.borderlessButton)
                         .fixedSize()
-                        .help("Select preview audio track")
+                        .help("Select preview & analysis audio track")
                     }
+
+                    if appState.playbackController.availableSubtitleTracks.count > 1 {
+                        Menu {
+                            ForEach(appState.playbackController.availableSubtitleTracks) { option in
+                                Button {
+                                    appState.playbackController.selectSubtitleTrack(id: option.id)
+                                } label: {
+                                    HStack {
+                                        Text(option.displayName)
+                                        if appState.playbackController.selectedSubtitleTrackID == option.id {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "captions.bubble")
+                                .font(.system(size: 10))
+                                .foregroundStyle(
+                                    appState.playbackController.selectedSubtitleTrackID != SubtitleTrackOption.offID
+                                        ? Color.cyan
+                                        : .white.opacity(0.75)
+                                )
+                                .frame(width: 22, height: 20)
+                                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                        .help("Select preview subtitle track")
+                    }
+                } else if let streams = appState.mediaInfo?.audioStreams, streams.count > 1 {
+                    Menu {
+                        ForEach(streams, id: \.index) { stream in
+                            Button {
+                                appState.selectAudioStream(streamIndex: stream.index)
+                            } label: {
+                                HStack {
+                                    Text("#\(stream.index) \(stream.detailDescription)")
+                                    if appState.activeAudioStreamIndex == stream.index {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "waveform.and.mic")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.white.opacity(0.75))
+                            .frame(width: 22, height: 20)
+                            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help("Select audio track for waveform & silence detection")
                 }
 
-                if appState.session?.hasEdits == true && !isPreviewOnly {
+                if appState.session != nil {
+                    previewModeSwitcher
+                }
+
+                if let program = appState.activePreviewProgram,
+                   program.mode == .exportPreview,
+                   program.isSeparateFiles,
+                   program.totalFileCount > 0 {
+                    separateFileSelector(program)
+                }
+
+                if !appState.currentJoinPoints.isEmpty || (appState.previewExportPlan?.operation == .separateSegments && appState.session?.hasEdits == true) {
                     Button {
-                        appState.toggleSkipRemovedDuringPlayback()
+                        appState.openJoinInspector()
                     } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "forward.frame")
+                        HStack(spacing: 3) {
+                            Image(systemName: "rectangle.split.2x1")
                                 .font(.system(size: 9, weight: .semibold))
-                            Text("Skip Cuts")
+                            Text("Joins")
                                 .font(.system(size: 10, weight: .medium))
                         }
-                        .foregroundStyle(appState.skipRemovedDuringPlayback ? .black : .white.opacity(0.8))
-                        .padding(.horizontal, 7)
+                        .foregroundStyle(.white.opacity(0.82))
+                        .padding(.horizontal, 6)
                         .frame(height: 20)
-                        .background(
-                            appState.skipRemovedDuringPlayback
-                                ? Color(red: 114.0 / 255.0, green: 201.0 / 255.0, blue: 156.0 / 255.0)
-                                : Color.white.opacity(0.08),
-                            in: RoundedRectangle(cornerRadius: 4)
-                        )
+                        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
                     }
                     .buttonStyle(.plain)
-                    .help("Skip removed sections during playback (P)")
-                    .accessibilityLabel("Skip removed sections during playback")
-                    .accessibilityValue(appState.skipRemovedDuringPlayback ? "On" : "Off")
+                    .help("Inspect cut boundaries & joins side-by-side")
                 }
             }
 
@@ -245,6 +303,71 @@ struct TransportBarView: View {
         .padding(.horizontal, 16)
         .padding(.top, 10)
         .padding(.bottom, 6)
+    }
+
+    private var previewModeSwitcher: some View {
+        HStack(spacing: 2) {
+            ForEach(PlaybackPreviewMode.allCases) { mode in
+                let selected = appState.previewMode == mode
+                Button {
+                    appState.setPreviewMode(mode)
+                } label: {
+                    Text(mode.shortLabel)
+                        .font(.system(size: 10, weight: selected ? .semibold : .medium))
+                        .foregroundStyle(selected ? .black : .white.opacity(0.75))
+                        .padding(.horizontal, 6)
+                        .frame(height: 18)
+                        .background(
+                            selected
+                                ? (mode == .exportPreview ? Color.cyan : Color(red: 114.0 / 255.0, green: 201.0 / 255.0, blue: 156.0 / 255.0))
+                                : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 3)
+                        )
+                }
+                .buttonStyle(.plain)
+                .help(mode == .original
+                      ? "Play original source"
+                      : (mode == .edited ? "Play requested segments in assembly order (P)" : "Simulate current export plan (\(appState.export.operation.displayName) · \(appState.export.mode.displayName))"))
+            }
+        }
+        .padding(2)
+        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 5))
+        .accessibilityLabel("Playback Preview Mode")
+        .accessibilityValue(appState.previewMode.displayName)
+    }
+
+    private func separateFileSelector(_ program: PreviewPlaybackProgram) -> some View {
+        let name = program.items.first?.outputFileName ?? "Part \(program.selectedFileIndex + 1)"
+        return HStack(spacing: 4) {
+            Button {
+                appState.selectPreviewFile(at: program.selectedFileIndex - 1)
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 9, weight: .semibold))
+            }
+            .buttonStyle(.plain)
+            .disabled(program.selectedFileIndex <= 0)
+
+            Text("File \(program.selectedFileIndex + 1)/\(program.totalFileCount): \(name)")
+                .font(.system(size: 10, weight: .medium).monospacedDigit())
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: 150)
+
+            Button {
+                appState.selectPreviewFile(at: program.selectedFileIndex + 1)
+            } label: {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+            }
+            .buttonStyle(.plain)
+            .disabled(program.selectedFileIndex >= program.totalFileCount - 1)
+        }
+        .foregroundStyle(.cyan)
+        .padding(.horizontal, 6)
+        .frame(height: 20)
+        .background(Color.cyan.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
+        .help("Separate files export — inspect each output file individually (not joined)")
     }
 
     private func markBadge(label: String, time: CMTime) -> some View {

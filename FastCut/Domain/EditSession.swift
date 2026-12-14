@@ -194,6 +194,7 @@ public struct EditSession: Equatable, Sendable {
 
         var updated: [VideoSegment] = []
         var changed = false
+        var idReplacements: [UUID: [UUID]] = [:]
 
         for segment in segments {
             let intersection = CMTimeRangeGetIntersection(segment.sourceRange, otherRange: clampedCut)
@@ -203,22 +204,33 @@ public struct EditSession: Equatable, Sendable {
             }
 
             changed = true
-            if CMTimeCompare(segment.start, intersection.start) < 0 {
-                let leftRange = CMTimeRange(start: segment.start, end: intersection.start)
-                if leftRange.duration > .zero {
-                    updated.append(VideoSegment(sourceRange: leftRange, label: segment.label))
-                }
-            }
-            if CMTimeCompare(intersection.end, segment.end) < 0 {
-                let rightRange = CMTimeRange(start: intersection.end, end: segment.end)
-                if rightRange.duration > .zero {
-                    updated.append(VideoSegment(sourceRange: rightRange, label: segment.label))
-                }
+            let hasLeft = CMTimeCompare(segment.start, intersection.start) < 0
+            let hasRight = CMTimeCompare(intersection.end, segment.end) < 0
+            let leftRange = hasLeft ? CMTimeRange(start: segment.start, end: intersection.start) : .zero
+            let rightRange = hasRight ? CMTimeRange(start: intersection.end, end: segment.end) : .zero
+            let validLeft = hasLeft && leftRange.duration > .zero
+            let validRight = hasRight && rightRange.duration > .zero
+
+            if validLeft && !validRight {
+                updated.append(VideoSegment(id: segment.id, sourceRange: leftRange, label: segment.label))
+            } else if !validLeft && validRight {
+                updated.append(VideoSegment(id: segment.id, sourceRange: rightRange, label: segment.label))
+            } else if validLeft && validRight {
+                let left = VideoSegment(sourceRange: leftRange, label: segment.label)
+                let right = VideoSegment(sourceRange: rightRange, label: segment.label)
+                updated.append(left)
+                updated.append(right)
+                idReplacements[segment.id] = [left.id, right.id]
+            } else {
+                idReplacements[segment.id] = []
             }
         }
 
         guard changed else { return false }
         segments = Self.normalize(updated, within: sourceRange, mergeAdjacent: false)
+        if let order = segmentOrder, !idReplacements.isEmpty {
+            segmentOrder = order.flatMap { idReplacements[$0] ?? [$0] }
+        }
         reconcileSegmentOrder()
         clearSelection()
         return true
@@ -241,7 +253,7 @@ public struct EditSession: Equatable, Sendable {
         for segment in segments {
             let intersection = CMTimeRangeGetIntersection(segment.sourceRange, otherRange: clampedKeep)
             if intersection.isValid, intersection.duration > .zero {
-                updated.append(VideoSegment(sourceRange: intersection, label: segment.label))
+                updated.append(VideoSegment(id: segment.id, sourceRange: intersection, label: segment.label))
             }
         }
 
@@ -413,6 +425,13 @@ public struct EditSession: Equatable, Sendable {
             filtered.append(seg.id)
         }
         segmentOrder = filtered
+    }
+
+    public mutating func applyImportedCutList(_ result: CutListImportResult) {
+        segments = result.segments
+        segmentOrder = result.segmentOrder
+        reconcileSegmentOrder()
+        clearSelection()
     }
 
     @discardableResult

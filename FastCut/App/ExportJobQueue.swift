@@ -8,6 +8,7 @@ public final class ExportJobQueue {
     public enum JobStatus: Equatable, Sendable {
         case queued
         case running(ExportProgress)
+        case interrupted(String)
         case completed(outputURLs: [URL], fileSize: Int64)
         case cancelled
         case failed(String)
@@ -16,7 +17,16 @@ public final class ExportJobQueue {
             switch self {
             case .queued, .running:
                 return true
-            case .completed, .cancelled, .failed:
+            case .interrupted, .completed, .cancelled, .failed:
+                return false
+            }
+        }
+
+        public var canRetry: Bool {
+            switch self {
+            case .interrupted, .failed, .cancelled:
+                return true
+            case .queued, .running, .completed:
                 return false
             }
         }
@@ -29,28 +39,69 @@ public final class ExportJobQueue {
             keyframeIndex: KeyframeIndex?,
             sourceRange: CMTimeRange
         )
+        case exactSizeSplit(
+            sourceURL: URL,
+            mediaInfo: MediaInfo,
+            sourceRange: CMTimeRange,
+            atoms: [GOPByteBin],
+            targetBytes: Int64,
+            outputDirectory: URL,
+            containerExtension: String,
+            includedStreamIndices: [Int],
+            stripMetadata: Bool,
+            filenameTemplate: String
+        )
         case merge(plan: MergePlan)
     }
 
     public struct Job: Identifiable {
         public let id: UUID
-        public let title: String
+        public var title: String
         public let createdAt: Date
+        public var attemptCount: Int
         public var status: JobStatus
-        fileprivate let payload: JobPayload
+        public var failureReason: PersistedJobFailureReason?
+        public var descriptor: PersistedJobDescriptor
+        fileprivate var payload: JobPayload?
+        fileprivate var allowModifiedSource: Bool = false
+        fileprivate var resolveNameConflict: Bool = false
 
         public init(
             id: UUID = UUID(),
             title: String,
             createdAt: Date = Date(),
+            attemptCount: Int = 1,
             status: JobStatus = .queued,
-            payload: JobPayload
+            failureReason: PersistedJobFailureReason? = nil,
+            descriptor: PersistedJobDescriptor,
+            payload: JobPayload? = nil
         ) {
             self.id = id
             self.title = title
             self.createdAt = createdAt
+            self.attemptCount = attemptCount
             self.status = status
+            self.failureReason = failureReason
+            self.descriptor = descriptor
             self.payload = payload
+        }
+    }
+
+    private enum PreflightError: Error, LocalizedError {
+        case validationFailed(String, reason: PersistedJobFailureReason = .other)
+
+        var errorDescription: String? {
+            switch self {
+            case .validationFailed(let message, _):
+                return message
+            }
+        }
+
+        var failureReason: PersistedJobFailureReason {
+            switch self {
+            case .validationFailed(_, let reason):
+                return reason
+            }
         }
     }
 
@@ -59,16 +110,38 @@ public final class ExportJobQueue {
 
     private let videoExporter: VideoExporter
     private let merger: StreamCopyMerger
+    private let mediaProbe: MediaProbe
+    private let diskCache: MediaDiskCache?
+    private let store: PersistentQueueStore
+    private let freeSpaceProvider: @Sendable (URL) -> Int64?
+    private let ffmpegAvailableProvider: @Sendable () -> Bool
+
     private var workerTask: Task<Void, Never>?
     private var activeTask: Task<ExportResult, Error>?
+    private var isPausingForTermination = false
 
     public init(
         exporter: StreamCopyExporter = StreamCopyExporter(),
         smartCutExporter: SmartCutExporter = SmartCutExporter(),
-        merger: StreamCopyMerger = StreamCopyMerger()
+        merger: StreamCopyMerger = StreamCopyMerger(),
+        storageURL: URL? = nil,
+        autoStartRecoveredQueued: Bool = true,
+        mediaProbe: MediaProbe = MediaProbe(),
+        diskCache: MediaDiskCache? = .shared,
+        freeSpaceProvider: (@Sendable (URL) -> Int64?)? = nil,
+        ffmpegAvailableProvider: @escaping @Sendable () -> Bool = { ToolLocator.locate("ffmpeg") != nil }
     ) {
         self.videoExporter = VideoExporter(streamCopy: exporter, smartCut: smartCutExporter)
         self.merger = merger
+        self.mediaProbe = mediaProbe
+        self.diskCache = diskCache
+        self.store = PersistentQueueStore(storageURL: storageURL)
+        self.freeSpaceProvider = freeSpaceProvider ?? { url in
+            Self.defaultAvailableDiskBytes(at: url)
+        }
+        self.ffmpegAvailableProvider = ffmpegAvailableProvider
+
+        restorePersistedJobs(autoStartQueued: autoStartRecoveredQueued)
     }
 
     public var hasActiveJobs: Bool {
@@ -77,6 +150,20 @@ public final class ExportJobQueue {
 
     public var activeCount: Int {
         jobs.filter { $0.status.isActive }.count
+    }
+
+    public var interruptedCount: Int {
+        jobs.filter {
+            if case .interrupted = $0.status { return true }
+            return false
+        }.count
+    }
+
+    public var failedCount: Int {
+        jobs.filter {
+            if case .failed = $0.status { return true }
+            return false
+        }.count
     }
 
     public var runningJob: Job? {
@@ -91,29 +178,166 @@ public final class ExportJobQueue {
         plan: ExportPlan,
         mediaInfo: MediaInfo,
         keyframeIndex: KeyframeIndex?,
-        sourceRange: CMTimeRange
+        sourceRange: CMTimeRange,
+        session: EditSession? = nil,
+        segmentFilenameTemplate: String? = nil,
+        protectExistingDestination: Bool = false
     ) -> UUID {
         let title = plan.operation == .separateSegments
             ? "\(plan.sourceURL.deletingPathExtension().lastPathComponent) (\(plan.plannedSegments.count) parts)"
             : plan.outputURL.lastPathComponent
+        let descriptor = PersistedExportJobDescriptor.make(
+            plan: plan,
+            mediaInfo: mediaInfo,
+            sourceRange: sourceRange,
+            session: session,
+            protectExistingDestination: protectExistingDestination,
+            segmentFilenameTemplate: segmentFilenameTemplate
+        )
         let job = Job(
             title: title,
+            descriptor: .export(descriptor),
             payload: .export(plan: plan, mediaInfo: mediaInfo, keyframeIndex: keyframeIndex, sourceRange: sourceRange)
         )
         jobs.append(job)
+        persistSnapshot()
         startWorkerIfNeeded()
         return job.id
     }
 
     @discardableResult
-    public func enqueueMerge(plan: MergePlan) -> UUID {
+    public func enqueueExactSizeSplit(
+        sourceURL: URL,
+        mediaInfo: MediaInfo,
+        keyframeIndex: KeyframeIndex?,
+        sourceRange: CMTimeRange,
+        session: EditSession,
+        atoms: [GOPByteBin],
+        targetBytes: Int64,
+        outputDirectory: URL,
+        containerExtension: String,
+        includedStreamIndices: [Int],
+        filenameTemplate: String,
+        protectExistingDestination: Bool = true
+    ) -> UUID {
+        let dirURL = URL(fileURLWithPath: outputDirectory.path, isDirectory: true)
+        let syntheticPlan = ExportPlanner.makePlan(
+            session: session,
+            mediaInfo: mediaInfo,
+            keyframeIndex: keyframeIndex,
+            outputURL: dirURL,
+            ffmpegAvailable: true,
+            operation: .separateSegments,
+            mode: .streamCopy,
+            outputContainer: OutputContainer(rawValue: containerExtension),
+            segmentFilenameTemplate: filenameTemplate
+        )
+        let descriptor = PersistedExportJobDescriptor.make(
+            plan: syntheticPlan,
+            mediaInfo: mediaInfo,
+            sourceRange: sourceRange,
+            session: session,
+            protectExistingDestination: protectExistingDestination,
+            segmentFilenameTemplate: filenameTemplate,
+            maxPartBytes: targetBytes
+        )
+        let title = "\(sourceURL.deletingPathExtension().lastPathComponent) (Exact Split)"
+        let job = Job(
+            title: title,
+            descriptor: .export(descriptor),
+            payload: .exactSizeSplit(
+                sourceURL: sourceURL,
+                mediaInfo: mediaInfo,
+                sourceRange: sourceRange,
+                atoms: atoms,
+                targetBytes: targetBytes,
+                outputDirectory: dirURL,
+                containerExtension: containerExtension,
+                includedStreamIndices: includedStreamIndices,
+                stripMetadata: session.stripMetadata,
+                filenameTemplate: filenameTemplate
+            )
+        )
+        jobs.append(job)
+        persistSnapshot()
+        startWorkerIfNeeded()
+        return job.id
+    }
+
+    @discardableResult
+    public func enqueueMerge(
+        plan: MergePlan,
+        protectExistingDestination: Bool = false
+    ) -> UUID {
+        let descriptor = PersistedMergeJobDescriptor.make(
+            plan: plan,
+            protectExistingDestination: protectExistingDestination
+        )
         let job = Job(
             title: plan.outputURL.lastPathComponent,
+            descriptor: .merge(descriptor),
             payload: .merge(plan: plan)
         )
         jobs.append(job)
+        persistSnapshot()
         startWorkerIfNeeded()
         return job.id
+    }
+
+    public func startPending() {
+        startWorkerIfNeeded()
+    }
+
+    public func retry(
+        id: UUID,
+        allowModifiedSource: Bool = false,
+        resolveNameConflict: Bool = false
+    ) {
+        guard let idx = jobs.firstIndex(where: { $0.id == id }),
+              jobs[idx].status.canRetry else {
+            return
+        }
+        jobs[idx].attemptCount += 1
+        jobs[idx].status = .queued
+        jobs[idx].failureReason = nil
+        jobs[idx].payload = nil
+        jobs[idx].allowModifiedSource = allowModifiedSource
+        jobs[idx].resolveNameConflict = resolveNameConflict
+        switch jobs[idx].descriptor {
+        case .export(var exp):
+            exp.protectExistingDestination = true
+            jobs[idx].descriptor = .export(exp)
+        case .merge(var mrg):
+            mrg.protectExistingDestination = true
+            jobs[idx].descriptor = .merge(mrg)
+        }
+        persistSnapshot()
+        startWorkerIfNeeded()
+    }
+
+    public func retryAllRecoverable() {
+        var anyQueued = false
+        for idx in jobs.indices where jobs[idx].status.canRetry {
+            jobs[idx].attemptCount += 1
+            jobs[idx].status = .queued
+            jobs[idx].failureReason = nil
+            jobs[idx].payload = nil
+            jobs[idx].allowModifiedSource = false
+            jobs[idx].resolveNameConflict = false
+            switch jobs[idx].descriptor {
+            case .export(var exp):
+                exp.protectExistingDestination = true
+                jobs[idx].descriptor = .export(exp)
+            case .merge(var mrg):
+                mrg.protectExistingDestination = true
+                jobs[idx].descriptor = .merge(mrg)
+            }
+            anyQueued = true
+        }
+        if anyQueued {
+            persistSnapshot()
+            startWorkerIfNeeded()
+        }
     }
 
     public func cancel(id: UUID) {
@@ -121,9 +345,10 @@ public final class ExportJobQueue {
         switch jobs[idx].status {
         case .queued:
             jobs[idx].status = .cancelled
+            persistSnapshot()
         case .running:
             activeTask?.cancel()
-        case .completed, .cancelled, .failed:
+        case .interrupted, .completed, .cancelled, .failed:
             break
         }
     }
@@ -131,67 +356,245 @@ public final class ExportJobQueue {
     public func remove(id: UUID) {
         cancel(id: id)
         jobs.removeAll { $0.id == id && !$0.status.isActive }
+        persistSnapshot()
     }
 
     public func clearFinished() {
         jobs.removeAll { !$0.status.isActive }
+        persistSnapshot()
     }
 
     public func cancelAllAndWait() async {
         for idx in jobs.indices where jobs[idx].status == .queued {
             jobs[idx].status = .cancelled
         }
+        persistSnapshot()
         activeTask?.cancel()
         await workerTask?.value
     }
 
+    public func pauseActiveForTermination() async {
+        isPausingForTermination = true
+        for idx in jobs.indices {
+            if case .running = jobs[idx].status {
+                jobs[idx].status = .interrupted("Paused before completion when FastCut quit. Retry to run from the beginning.")
+            }
+        }
+        persistSnapshot()
+        activeTask?.cancel()
+        await workerTask?.value
+        isPausingForTermination = false
+        persistSnapshot()
+    }
+
+    // MARK: - Persistence & Recovery
+
+    private func restorePersistedJobs(autoStartQueued: Bool) {
+        guard let snapshot = store.load() else { return }
+        var restored: [Job] = []
+        var mutated = false
+
+        for item in snapshot.jobs {
+            var status: JobStatus
+            switch item.state {
+            case .queued:
+                status = .queued
+            case .running:
+                status = .interrupted("Interrupted when FastCut closed unexpectedly. Retry to run from the beginning.")
+                mutated = true
+            case .interrupted(let message):
+                status = .interrupted(message)
+            case .completed(let outputPaths, let fileSize):
+                status = .completed(outputURLs: outputPaths.map { URL(fileURLWithPath: $0) }, fileSize: fileSize)
+            case .cancelled:
+                status = .cancelled
+            case .failed(let message):
+                status = .failed(message)
+            }
+
+            var descriptor = item.descriptor
+            switch descriptor {
+            case .export(var exp):
+                if !exp.protectExistingDestination {
+                    exp.protectExistingDestination = true
+                    mutated = true
+                }
+                descriptor = .export(exp)
+            case .merge(var mrg):
+                if !mrg.protectExistingDestination {
+                    mrg.protectExistingDestination = true
+                    mutated = true
+                }
+                descriptor = .merge(mrg)
+            }
+
+            restored.append(
+                Job(
+                    id: item.id,
+                    title: item.title,
+                    createdAt: item.createdAt,
+                    attemptCount: max(1, item.attemptCount),
+                    status: status,
+                    failureReason: item.failureReason,
+                    descriptor: descriptor,
+                    payload: nil
+                )
+            )
+        }
+
+        jobs = restored
+        if mutated {
+            persistSnapshot()
+        }
+        if autoStartQueued && jobs.contains(where: { $0.status == .queued }) {
+            startWorkerIfNeeded()
+        }
+    }
+
+    private func persistSnapshot() {
+        guard store.storageURL != nil else { return }
+        let persistedJobs = jobs.map { job in
+            let state: PersistedJobState
+            switch job.status {
+            case .queued:
+                state = .queued
+            case .running:
+                state = .running
+            case .interrupted(let message):
+                state = .interrupted(message)
+            case .completed(let urls, let fileSize):
+                state = .completed(outputPaths: urls.map(\.path), fileSize: fileSize)
+            case .cancelled:
+                state = .cancelled
+            case .failed(let message):
+                state = .failed(message)
+            }
+            return PersistedQueueJob(
+                id: job.id,
+                title: job.title,
+                createdAt: job.createdAt,
+                attemptCount: job.attemptCount,
+                state: state,
+                failureReason: job.failureReason,
+                descriptor: job.descriptor
+            )
+        }
+        store.save(PersistedQueueSnapshot(jobs: persistedJobs))
+    }
+
+    // MARK: - Worker Execution
+
     private func startWorkerIfNeeded() {
-        guard workerTask == nil else { return }
+        guard workerTask == nil, !isPausingForTermination else { return }
         workerTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            while let nextIndex = self.jobs.firstIndex(where: { $0.status == .queued }) {
+            while !self.isPausingForTermination,
+                  let nextIndex = self.jobs.firstIndex(where: { $0.status == .queued }) {
                 let job = self.jobs[nextIndex]
                 let initialProgress = ExportProgress(
                     fractionCompleted: 0,
-                    stageDescription: "Starting…",
+                    stageDescription: job.payload == nil ? "Validating sources & destination…" : "Starting…",
                     currentSegment: 1,
                     totalSegments: 1
                 )
                 self.jobs[nextIndex].status = .running(initialProgress)
+                self.persistSnapshot()
 
                 let onProgress: @Sendable (ExportProgress) -> Void = { [weak self, jobID = job.id] update in
                     Task { @MainActor [weak self] in
                         self?.updateProgress(jobID: jobID, progress: update)
                     }
                 }
-                let task = Task { [videoExporter = self.videoExporter, merger = self.merger] in
-                    switch job.payload {
+
+                let task = Task { [self] () async throws -> ExportResult in
+                    let resolvedPayload: JobPayload
+                    if let existing = job.payload {
+                        try self.validateLivePayloadDestinationIfNeeded(existing, descriptor: job.descriptor, resolveConflict: job.resolveNameConflict)
+                        resolvedPayload = existing
+                    } else {
+                        resolvedPayload = try await self.preflightValidate(
+                            descriptor: job.descriptor,
+                            allowModifiedSource: job.allowModifiedSource,
+                            resolveNameConflict: job.resolveNameConflict
+                        )
+                    }
+
+                    switch resolvedPayload {
                     case .export(let plan, let mediaInfo, let keyframeIndex, let sourceRange):
-                        return try await videoExporter.export(
+                        return try await self.videoExporter.export(
                             plan: plan,
                             mediaInfo: mediaInfo,
                             keyframeIndex: keyframeIndex,
                             sourceRange: sourceRange,
                             onProgress: onProgress
                         )
+                    case .exactSizeSplit(
+                        let sourceURL,
+                        let mediaInfo,
+                        let sourceRange,
+                        let atoms,
+                        let targetBytes,
+                        let outputDirectory,
+                        let containerExtension,
+                        let includedStreamIndices,
+                        let stripMetadata,
+                        let filenameTemplate
+                    ):
+                        let exporter = ExactSizeSplitExporter()
+                        let result = try await exporter.export(
+                            sourceURL: sourceURL,
+                            mediaInfo: mediaInfo,
+                            sourceRange: sourceRange,
+                            atoms: atoms,
+                            targetBytes: targetBytes,
+                            outputDirectory: outputDirectory,
+                            containerExtension: containerExtension,
+                            includedStreamIndices: includedStreamIndices,
+                            stripMetadata: stripMetadata,
+                            filenameTemplate: filenameTemplate,
+                            onProgress: onProgress
+                        )
+                        return ExportResult(
+                            outputURL: result.outputURLs[0],
+                            outputURLs: result.outputURLs,
+                            verifiedMediaInfo: mediaInfo,
+                            fileSize: result.partSizes.reduce(0, +)
+                        )
                     case .merge(let plan):
-                        return try await merger.merge(plan: plan, onProgress: onProgress)
+                        return try await self.merger.merge(plan: plan, onProgress: onProgress)
                     }
                 }
                 self.activeTask = task
 
                 let status: JobStatus
+                var failureReason: PersistedJobFailureReason? = nil
                 do {
                     let result = try await task.value
                     status = .completed(outputURLs: result.outputURLs, fileSize: result.fileSize)
                 } catch is CancellationError, ProcessError.cancelled {
-                    status = .cancelled
+                    if self.isPausingForTermination {
+                        status = .interrupted("Paused before completion when FastCut quit. Retry to run from the beginning.")
+                    } else {
+                        status = .cancelled
+                    }
+                } catch let preflight as PreflightError {
+                    failureReason = preflight.failureReason
+                    status = .failed(preflight.localizedDescription)
                 } catch {
-                    status = .failed(error.localizedDescription)
+                    let msg = error.localizedDescription
+                    if msg.localizedCaseInsensitiveContains("already exists") {
+                        failureReason = .destinationExists
+                    } else {
+                        failureReason = .other
+                    }
+                    status = .failed(msg)
                 }
+
                 if let idx = self.jobs.firstIndex(where: { $0.id == job.id }) {
                     self.jobs[idx].status = status
-                    if status != .cancelled {
+                    self.jobs[idx].failureReason = failureReason
+                    self.persistSnapshot()
+                    if status != .cancelled, !self.isPausingForTermination {
                         self.onJobCompleted?(self.jobs[idx])
                     }
                 }
@@ -207,5 +610,444 @@ public final class ExportJobQueue {
             return
         }
         jobs[idx].status = .running(progress)
+    }
+
+    // MARK: - Pre-flight Validation
+
+    private func validateLivePayloadDestinationIfNeeded(
+        _ payload: JobPayload,
+        descriptor: PersistedJobDescriptor,
+        resolveConflict: Bool
+    ) throws {
+        switch (payload, descriptor) {
+        case (.export(let plan, _, _, _), .export(let desc)):
+            if desc.protectExistingDestination && !resolveConflict,
+               let existing = OutputFiles.firstExisting(plan.outputFileURLs) {
+                throw PreflightError.validationFailed(
+                    "Destination file “\(existing.lastPathComponent)” already exists.",
+                    reason: .destinationExists
+                )
+            }
+            if let estimated = plan.estimatedOutputBytes, estimated > 0 {
+                let multiplier = (plan.requiresConcatenation || plan.mode == .smartCutExperimental) ? 2.15 : 1.15
+                let required = Int64(Double(estimated) * multiplier) + 16 * 1024 * 1024
+                try checkDiskSpace(for: plan.outputURL, requiredBytes: required)
+            }
+        case (.exactSizeSplit(let sourceURL, let mediaInfo, _, _, let targetBytes, let outputDir, let ext, _, _, let template), .export(let desc)):
+            if desc.protectExistingDestination && !resolveConflict {
+                let stem = sourceURL.deletingPathExtension().lastPathComponent
+                let probeName = AppSettings.renderFilename(
+                    template: template,
+                    sourceStem: stem,
+                    index: 1,
+                    label: nil,
+                    start: nil,
+                    end: nil,
+                    ext: ext
+                )
+                let probeURL = outputDir.appendingPathComponent(probeName)
+                if FileManager.default.fileExists(atPath: probeURL.path) {
+                    throw PreflightError.validationFailed(
+                        "Destination file “\(probeURL.lastPathComponent)” already exists.",
+                        reason: .destinationExists
+                    )
+                }
+            }
+            if let fileSize = mediaInfo.fileSize, fileSize > 0 {
+                try checkDiskSpace(for: outputDir, requiredBytes: fileSize + targetBytes + 16 * 1024 * 1024)
+            }
+        case (.merge(let plan), .merge(let desc)):
+            if desc.protectExistingDestination && !resolveConflict,
+               let existing = OutputFiles.firstExisting([plan.outputURL]) {
+                throw PreflightError.validationFailed(
+                    "Destination file “\(existing.lastPathComponent)” already exists.",
+                    reason: .destinationExists
+                )
+            }
+            if let estimated = plan.estimatedOutputBytes, estimated > 0 {
+                let required = Int64(Double(estimated) * 1.25) + 16 * 1024 * 1024
+                try checkDiskSpace(for: plan.outputURL, requiredBytes: required)
+            }
+        default:
+            break
+        }
+    }
+
+    private func preflightValidate(
+        descriptor: PersistedJobDescriptor,
+        allowModifiedSource: Bool,
+        resolveNameConflict: Bool
+    ) async throws -> JobPayload {
+        guard ffmpegAvailableProvider() else {
+            throw PreflightError.validationFailed("FFmpeg executable was not found.")
+        }
+
+        switch descriptor {
+        case .export(let desc):
+            return try await preflightExport(
+                descriptor: desc,
+                allowModifiedSource: allowModifiedSource,
+                resolveNameConflict: resolveNameConflict
+            )
+        case .merge(let desc):
+            return try await preflightMerge(
+                descriptor: desc,
+                allowModifiedSource: allowModifiedSource,
+                resolveNameConflict: resolveNameConflict
+            )
+        }
+    }
+
+    private func preflightExport(
+        descriptor: PersistedExportJobDescriptor,
+        allowModifiedSource: Bool,
+        resolveNameConflict: Bool
+    ) async throws -> JobPayload {
+        let sourceURL = URL(fileURLWithPath: descriptor.sourcePath).standardizedFileURL
+        try checkFileAvailable(url: sourceURL, role: "Source video")
+        if !allowModifiedSource, let expectedIdentity = descriptor.sourceIdentity {
+            let currentIdentity = CacheFileIdentity.compute(for: sourceURL)
+            if currentIdentity != expectedIdentity {
+                throw PreflightError.validationFailed(
+                    "Source file “\(sourceURL.lastPathComponent)” changed since this job was queued. Use “Retry Anyway” to re-run with the updated file.",
+                    reason: .sourceModified
+                )
+            }
+        }
+
+        let mediaInfo = try await mediaProbe.probe(url: sourceURL)
+        var session = descriptor.toEditSession()
+        let effectiveDuration = mediaInfo.duration > .zero ? mediaInfo.duration : session.duration
+        if effectiveDuration > .zero {
+            session = session.withSourceDuration(effectiveDuration)
+        }
+
+        if let extAudioPath = descriptor.externalAudioPath {
+            let extAudioURL = URL(fileURLWithPath: extAudioPath).standardizedFileURL
+            try checkFileAvailable(url: extAudioURL, role: "External audio")
+            if !allowModifiedSource, let expected = descriptor.externalAudioIdentity {
+                if CacheFileIdentity.compute(for: extAudioURL) != expected {
+                    throw PreflightError.validationFailed(
+                        "External audio “\(extAudioURL.lastPathComponent)” changed since this job was queued.",
+                        reason: .sourceModified
+                    )
+                }
+            }
+        }
+
+        if let extSubPath = descriptor.externalSubtitlePath {
+            let extSubURL = URL(fileURLWithPath: extSubPath).standardizedFileURL
+            try checkFileAvailable(url: extSubURL, role: "External subtitle")
+            if !allowModifiedSource, let expected = descriptor.externalSubtitleIdentity {
+                if CacheFileIdentity.compute(for: extSubURL) != expected {
+                    throw PreflightError.validationFailed(
+                        "External subtitle “\(extSubURL.lastPathComponent)” changed since this job was queued.",
+                        reason: .sourceModified
+                    )
+                }
+            }
+        }
+
+        let externalAudioInfo: MediaInfo?
+        if let extAudioURL = session.externalAudioURL {
+            externalAudioInfo = try await mediaProbe.probe(url: extAudioURL)
+        } else {
+            externalAudioInfo = nil
+        }
+
+        let operation = ExportOperation(rawValue: descriptor.operation) ?? .singleFile
+        let mode = ExportMode(rawValue: descriptor.mode) ?? .streamCopy
+        let outputContainer = OutputContainer(rawValue: descriptor.outputContainer)
+
+        let needsKeyframes = (descriptor.maxPartBytes ?? 0) > 0 || (operation != .remuxOnly && session.orderedSegments.contains { seg in
+            !seg.start.isApproximatelyEqual(to: session.sourceRange.start)
+                || !seg.end.isApproximatelyEqual(to: session.sourceRange.end)
+        })
+        var keyframeIndex: KeyframeIndex? = nil
+        if needsKeyframes || mode == .smartCutExperimental {
+            if let diskCache, let cached = await diskCache.loadKeyframeIndex(for: sourceURL, mediaInfo: mediaInfo) {
+                keyframeIndex = cached
+            } else {
+                let built = try await KeyframeIndex.build(for: sourceURL, mediaInfo: mediaInfo)
+                if let diskCache {
+                    await diskCache.storeKeyframeIndex(built, for: sourceURL, mediaInfo: mediaInfo)
+                }
+                keyframeIndex = built
+            }
+        }
+
+        var outputURL = URL(fileURLWithPath: descriptor.outputPath)
+        if operation == .separateSegments {
+            outputURL = URL(fileURLWithPath: outputURL.path, isDirectory: true)
+        }
+        try checkDestinationParentAvailable(for: outputURL)
+
+        var effectiveTemplate = descriptor.segmentFilenameTemplate
+        var plan = ExportPlanner.makePlan(
+            session: session,
+            mediaInfo: mediaInfo,
+            keyframeIndex: keyframeIndex,
+            outputURL: outputURL,
+            ffmpegAvailable: true,
+            operation: operation,
+            mode: mode,
+            outputContainer: outputContainer,
+            segmentFilenameTemplate: effectiveTemplate,
+            externalAudioInfo: externalAudioInfo
+        )
+
+        if let maxPartBytes = descriptor.maxPartBytes, maxPartBytes > 0 {
+            guard let kf = keyframeIndex, !kf.isEmpty else {
+                throw PreflightError.validationFailed(ExactSizeSplitError.missingKeyframeIndex.localizedDescription)
+            }
+            let template = effectiveTemplate ?? "{name}_part{index}"
+            let included = plan.includedStreamIndices.filter { $0 < 10_000 }
+            let atoms = try await PacketSizeAnalyzer().buildGOPBins(
+                for: sourceURL,
+                mediaInfo: mediaInfo,
+                sourceRange: session.sourceRange,
+                includedStreamIndices: Set(included),
+                keyframeIndex: kf
+            )
+            if case .success(let previewPlan) = SplitCalculator.planExactSizeSplit(
+                atoms: atoms,
+                targetBytes: maxPartBytes,
+                containerExtension: plan.containerExtension
+            ) {
+                let stem = sourceURL.deletingPathExtension().lastPathComponent
+                let candidateURLs = previewPlan.parts.enumerated().map { idx, part in
+                    let filename = AppSettings.renderFilename(
+                        template: template,
+                        sourceStem: stem,
+                        index: idx + 1,
+                        label: nil,
+                        start: part.range.start,
+                        end: part.range.end,
+                        ext: plan.containerExtension
+                    )
+                    return outputURL.appendingPathComponent(filename)
+                }
+                if let collision = OutputFiles.firstExisting(candidateURLs) {
+                    if resolveNameConflict {
+                        let stamp = Int(Date().timeIntervalSince1970)
+                        effectiveTemplate = "\(template)_retry\(stamp)"
+                    } else if descriptor.protectExistingDestination {
+                        throw PreflightError.validationFailed(
+                            "Segment destination “\(collision.lastPathComponent)” already exists.",
+                            reason: .destinationExists
+                        )
+                    }
+                }
+            }
+            if let estimated = plan.estimatedOutputBytes, estimated > 0 {
+                try checkDiskSpace(for: outputURL, requiredBytes: estimated + maxPartBytes + 16 * 1024 * 1024)
+            }
+            return .exactSizeSplit(
+                sourceURL: sourceURL,
+                mediaInfo: mediaInfo,
+                sourceRange: session.sourceRange,
+                atoms: atoms,
+                targetBytes: maxPartBytes,
+                outputDirectory: outputURL,
+                containerExtension: plan.containerExtension,
+                includedStreamIndices: included,
+                stripMetadata: session.stripMetadata,
+                filenameTemplate: effectiveTemplate ?? "{name}_part{index}"
+            )
+        }
+
+        if operation != .separateSegments {
+            let candidateOut = plan.outputURL
+            if FileManager.default.fileExists(atPath: candidateOut.path) {
+                if resolveNameConflict {
+                    outputURL = ExportCoordinator.uniqueURL(candidateOut)
+                    plan = ExportPlanner.makePlan(
+                        session: session,
+                        mediaInfo: mediaInfo,
+                        keyframeIndex: keyframeIndex,
+                        outputURL: outputURL,
+                        ffmpegAvailable: true,
+                        operation: operation,
+                        mode: mode,
+                        outputContainer: outputContainer,
+                        segmentFilenameTemplate: effectiveTemplate,
+                        externalAudioInfo: externalAudioInfo
+                    )
+                } else if descriptor.protectExistingDestination {
+                    throw PreflightError.validationFailed(
+                        "Destination file “\(candidateOut.lastPathComponent)” already exists. Use “Retry New Name” to save alongside it.",
+                        reason: .destinationExists
+                    )
+                }
+            }
+        } else if let collision = OutputFiles.firstExisting(plan.outputFileURLs) {
+            if resolveNameConflict {
+                let baseTemplate = effectiveTemplate ?? "{name}_part{index}"
+                let stamp = Int(Date().timeIntervalSince1970)
+                effectiveTemplate = "\(baseTemplate)_retry\(stamp)"
+                plan = ExportPlanner.makePlan(
+                    session: session,
+                    mediaInfo: mediaInfo,
+                    keyframeIndex: keyframeIndex,
+                    outputURL: outputURL,
+                    ffmpegAvailable: true,
+                    operation: operation,
+                    mode: mode,
+                    outputContainer: outputContainer,
+                    segmentFilenameTemplate: effectiveTemplate,
+                    externalAudioInfo: externalAudioInfo
+                )
+            } else {
+                throw PreflightError.validationFailed(
+                    "Segment destination “\(collision.lastPathComponent)” already exists.",
+                    reason: .destinationExists
+                )
+            }
+        }
+
+        if !plan.canExport {
+            let reason = plan.blockingIssues.first?.message ?? "Export plan is no longer valid."
+            throw PreflightError.validationFailed(reason)
+        }
+
+        if let estimated = plan.estimatedOutputBytes, estimated > 0 {
+            let multiplier = (plan.requiresConcatenation || plan.mode == .smartCutExperimental) ? 2.15 : 1.15
+            let required = Int64(Double(estimated) * multiplier) + 16 * 1024 * 1024
+            try checkDiskSpace(for: outputURL, requiredBytes: required)
+        }
+
+        return .export(plan: plan, mediaInfo: mediaInfo, keyframeIndex: keyframeIndex, sourceRange: session.sourceRange)
+    }
+
+    private func preflightMerge(
+        descriptor: PersistedMergeJobDescriptor,
+        allowModifiedSource: Bool,
+        resolveNameConflict: Bool
+    ) async throws -> JobPayload {
+        var clips: [MergeClip] = []
+        for (idx, path) in descriptor.clipPaths.enumerated() {
+            let url = URL(fileURLWithPath: path).standardizedFileURL
+            try checkFileAvailable(url: url, role: "Merge clip #\(idx + 1)")
+            if !allowModifiedSource, idx < descriptor.clipIdentities.count, let expected = descriptor.clipIdentities[idx] {
+                if CacheFileIdentity.compute(for: url) != expected {
+                    throw PreflightError.validationFailed(
+                        "Merge clip “\(url.lastPathComponent)” changed since this job was queued.",
+                        reason: .sourceModified
+                    )
+                }
+            }
+            let info = try await mediaProbe.probe(url: url)
+            clips.append(MergeClip(url: url, mediaInfo: info))
+        }
+
+        var outputURL = URL(fileURLWithPath: descriptor.outputPath)
+        try checkDestinationParentAvailable(for: outputURL)
+
+        if FileManager.default.fileExists(atPath: outputURL.path) {
+            if resolveNameConflict {
+                outputURL = ExportCoordinator.uniqueURL(outputURL)
+            } else if descriptor.protectExistingDestination {
+                throw PreflightError.validationFailed(
+                    "Destination file “\(outputURL.lastPathComponent)” already exists. Use “Retry New Name” to save alongside it.",
+                    reason: .destinationExists
+                )
+            }
+        }
+
+        let plan = MergePlanner.makePlan(
+            clips: clips,
+            outputURL: outputURL,
+            ffmpegAvailable: true
+        )
+        if !plan.canMerge {
+            let reason = plan.blockingIssues.first?.message ?? "Merge plan is no longer compatible."
+            throw PreflightError.validationFailed(reason)
+        }
+
+        if let estimated = plan.estimatedOutputBytes, estimated > 0 {
+            let required = Int64(Double(estimated) * 1.25) + 16 * 1024 * 1024
+            try checkDiskSpace(for: outputURL, requiredBytes: required)
+        }
+
+        return .merge(plan: plan)
+    }
+
+    private func checkFileAvailable(url: URL, role: String) throws {
+        if let volumeName = Self.missingExternalVolumeName(for: url) {
+            throw PreflightError.validationFailed(
+                "\(role) “\(url.lastPathComponent)” is on disconnected volume “\(volumeName)”.",
+                reason: .missingVolume
+            )
+        }
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw PreflightError.validationFailed("\(role) “\(url.lastPathComponent)” was not found at \(url.path).")
+        }
+    }
+
+    private func checkDestinationParentAvailable(for destinationURL: URL) throws {
+        if let volumeName = Self.missingExternalVolumeName(for: destinationURL) {
+            throw PreflightError.validationFailed(
+                "Destination volume “\(volumeName)” is disconnected or unavailable.",
+                reason: .missingVolume
+            )
+        }
+        let targetDir = destinationURL.hasDirectoryPath
+            ? destinationURL
+            : destinationURL.deletingLastPathComponent()
+        if targetDir.path.hasPrefix("/Volumes/"),
+           let volumeName = Self.missingExternalVolumeName(for: targetDir) {
+            throw PreflightError.validationFailed(
+                "Destination volume “\(volumeName)” is disconnected.",
+                reason: .missingVolume
+            )
+        }
+    }
+
+    private func checkDiskSpace(for destinationURL: URL, requiredBytes: Int64) throws {
+        let probeURL = nearestExistingDirectory(for: destinationURL)
+        guard let available = freeSpaceProvider(probeURL) else { return }
+        if available < requiredBytes {
+            let formatter = ByteCountFormatter()
+            formatter.allowedUnits = [.useMB, .useGB]
+            formatter.countStyle = .file
+            let availStr = formatter.string(fromByteCount: available)
+            let reqStr = formatter.string(fromByteCount: requiredBytes)
+            throw PreflightError.validationFailed(
+                "Insufficient free disk space in “\(probeURL.lastPathComponent)” (\(availStr) available, ~\(reqStr) required).",
+                reason: .insufficientSpace
+            )
+        }
+    }
+
+    private func nearestExistingDirectory(for url: URL) -> URL {
+        var candidate = url.hasDirectoryPath ? url : url.deletingLastPathComponent()
+        let fm = FileManager.default
+        while !fm.fileExists(atPath: candidate.path) && candidate.path != "/" {
+            candidate = candidate.deletingLastPathComponent()
+        }
+        return candidate
+    }
+
+    private static func missingExternalVolumeName(for url: URL) -> String? {
+        let comps = url.standardizedFileURL.pathComponents
+        guard comps.count >= 3, comps[1] == "Volumes" else { return nil }
+        let volumeName = comps[2]
+        let volumeRoot = "/Volumes/\(volumeName)"
+        return FileManager.default.fileExists(atPath: volumeRoot) ? nil : volumeName
+    }
+
+    private nonisolated static func defaultAvailableDiskBytes(at url: URL) -> Int64? {
+        let keys: Set<URLResourceKey> = [
+            .volumeAvailableCapacityForImportantUsageKey,
+            .volumeAvailableCapacityKey
+        ]
+        guard let values = try? url.resourceValues(forKeys: keys) else { return nil }
+        if let important = values.volumeAvailableCapacityForImportantUsage, important > 0 {
+            return important
+        }
+        if let standard = values.volumeAvailableCapacity {
+            return Int64(standard)
+        }
+        return nil
     }
 }

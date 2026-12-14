@@ -323,4 +323,38 @@ struct EditSessionTests {
         #expect(session.segments[0].start == t(5))
         #expect(session.segments[0].end == t(60))
     }
+
+    @Test
+    func removeRangeAndKeepOnlyRangePreserveCustomStoryboardOrder() {
+        var session = EditSession(sourceURL: sampleURL, duration: t(90))
+        let didSplit1 = session.split(at: t(30))
+        #expect(didSplit1)
+        let didSplit2 = session.split(at: t(60))
+        #expect(didSplit2)
+        let segA = session.segments[0]
+        let segB = session.segments[1]
+        let segC = session.segments[2]
+        _ = session.setSegmentLabel("A", for: segA.id)
+        _ = session.setSegmentLabel("B", for: segB.id)
+        _ = session.setSegmentLabel("C", for: segC.id)
+        session.reorderSegments(ids: [segC.id, segA.id, segB.id])
+        #expect(session.orderedSegments.map(\.label) == ["C", "A", "B"])
+
+        // 1. Trimming edge off C (70..90) must keep C at front: C[60,70) -> A[0,30) -> B[30,60)
+        let didTrimC = session.removeRange(CMTimeRange(start: t(70), end: t(90)))
+        #expect(didTrimC)
+        #expect(session.hasCustomOrder)
+        #expect(session.orderedSegments.map(\.label) == ["C", "A", "B"])
+        #expect(session.orderedSegments[0].sourceRange == CMTimeRange(start: t(60), end: t(70)))
+
+        // 2. Cutting interior silence inside A [10,20) splits A into two parts IN PLACE: C -> A1 -> A2 -> B
+        let didCutA = session.removeRange(CMTimeRange(start: t(10), end: t(20)))
+        #expect(didCutA)
+        #expect(session.orderedSegments.map { Int($0.start.seconds) } == [60, 0, 20, 30])
+
+        // 3. keepOnlyRange [5, 65) trims ends of C and A without destroying C -> A -> B order
+        let didKeep = session.keepOnlyRange(CMTimeRange(start: t(5), end: t(65)))
+        #expect(didKeep)
+        #expect(session.orderedSegments.map { Int($0.start.seconds) } == [60, 5, 20, 30])
+    }
 }

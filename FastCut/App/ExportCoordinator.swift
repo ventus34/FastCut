@@ -7,6 +7,16 @@ import UniformTypeIdentifiers
 @Observable
 @MainActor
 public final class ExportCoordinator {
+    public struct PendingQuickExport: Identifiable, Sendable {
+        public let id = UUID()
+        public let plan: ExportPlan
+        public let session: EditSession
+        public let mediaInfo: MediaInfo
+        public let keyframeIndex: KeyframeIndex?
+        public let sourceRange: CMTimeRange
+        let onQueued: @MainActor @Sendable (String) -> Void
+    }
+
     public var isShowingSheet: Bool = false
     public var operation: ExportOperation = .singleFile
     public var mode: ExportMode = .streamCopy
@@ -14,6 +24,7 @@ public final class ExportCoordinator {
     public var showAdvancedOptions: Bool = false
     public var segmentFilenameTemplateOverride: String? = nil
     public private(set) var activePlan: ExportPlan?
+    public private(set) var pendingQuickExport: PendingQuickExport?
     public private(set) var progress: ExportProgress?
     public private(set) var isExporting: Bool = false
     public private(set) var error: String?
@@ -35,19 +46,29 @@ public final class ExportCoordinator {
         self.ffmpegAvailableProvider = ffmpegAvailableProvider
     }
 
+    public func resetSettings(for mediaInfo: MediaInfo) {
+        operation = .singleFile
+        mode = .streamCopy
+        selectedOutputContainer = mediaInfo.defaultOutputContainer
+        segmentFilenameTemplateOverride = nil
+    }
+
     public func openSheet(
         session: EditSession,
         mediaInfo: MediaInfo,
         keyframeIndex: KeyframeIndex?,
-        initialOperation: ExportOperation = .singleFile,
+        initialOperation: ExportOperation? = nil,
         settings: AppSettings? = nil
     ) {
         guard !isExporting else { return }
         error = nil
         progress = nil
-        operation = initialOperation
-        mode = .streamCopy
-        selectedOutputContainer = mediaInfo.defaultOutputContainer
+        if let initialOperation {
+            operation = initialOperation
+            if initialOperation == .remuxOnly || initialOperation == .extractAudio {
+                mode = .streamCopy
+            }
+        }
         if segmentFilenameTemplateOverride == nil, let tmpl = settings?.segmentFileTemplate, !tmpl.isEmpty {
             segmentFilenameTemplateOverride = tmpl
         }
@@ -174,7 +195,10 @@ public final class ExportCoordinator {
                 plan: finalPlan,
                 mediaInfo: mediaInfo,
                 keyframeIndex: keyframeIndex,
-                sourceRange: session.sourceRange
+                sourceRange: session.sourceRange,
+                session: session,
+                segmentFilenameTemplate: segmentFilenameTemplateOverride ?? settings?.segmentFileTemplate,
+                protectExistingDestination: false
             )
             isShowingSheet = false
             onSuccess("Queued export: \(finalPlan.outputURL.lastPathComponent)")
@@ -198,7 +222,7 @@ public final class ExportCoordinator {
         keyframeIndex: KeyframeIndex?,
         settings: AppSettings?,
         exportQueue: ExportJobQueue,
-        onQueued: @escaping @MainActor (String) -> Void,
+        onQueued: @escaping @MainActor @Sendable (String) -> Void,
         onError: @escaping @MainActor (String) -> Void
     ) {
         refreshPlan(session: session, mediaInfo: mediaInfo, keyframeIndex: keyframeIndex, settings: settings)
@@ -207,13 +231,46 @@ public final class ExportCoordinator {
             onError(plan.blockingIssues.first?.message ?? "Export plan is blocked.")
             return
         }
+        if plan.impact.requiresQuickExportConfirmation {
+            pendingQuickExport = PendingQuickExport(
+                plan: plan,
+                session: session,
+                mediaInfo: mediaInfo,
+                keyframeIndex: keyframeIndex,
+                sourceRange: session.sourceRange,
+                onQueued: onQueued
+            )
+            return
+        }
         exportQueue.enqueueExport(
             plan: plan,
             mediaInfo: mediaInfo,
             keyframeIndex: keyframeIndex,
-            sourceRange: session.sourceRange
+            sourceRange: session.sourceRange,
+            session: session,
+            segmentFilenameTemplate: segmentFilenameTemplateOverride ?? settings?.segmentFileTemplate,
+            protectExistingDestination: true
         )
         onQueued("Queued quick export: \(plan.outputURL.lastPathComponent)")
+    }
+
+    public func confirmPendingQuickExport(exportQueue: ExportJobQueue) {
+        guard let pending = pendingQuickExport else { return }
+        pendingQuickExport = nil
+        exportQueue.enqueueExport(
+            plan: pending.plan,
+            mediaInfo: pending.mediaInfo,
+            keyframeIndex: pending.keyframeIndex,
+            sourceRange: pending.sourceRange,
+            session: pending.session,
+            segmentFilenameTemplate: segmentFilenameTemplateOverride,
+            protectExistingDestination: true
+        )
+        pending.onQueued("Queued quick export: \(pending.plan.outputURL.lastPathComponent)")
+    }
+
+    public func cancelPendingQuickExport() {
+        pendingQuickExport = nil
     }
 
     private func suggestedDestinationURL(

@@ -159,9 +159,17 @@ public struct KeyframeIndex: Equatable, Sendable {
     public let points: [AccessPoint]
     public let timeBase: Rational
     public let isComplete: Bool
+    public let isVerifiedForExport: Bool
+    public let sourceFileIdentity: CacheFileIdentity?
     private let endBoundaries: [CMTime]
 
-    public init(points: [AccessPoint], timeBase: Rational, isComplete: Bool = true) {
+    public init(
+        points: [AccessPoint],
+        timeBase: Rational,
+        isComplete: Bool = true,
+        isVerifiedForExport: Bool = true,
+        sourceFileIdentity: CacheFileIdentity? = nil
+    ) {
         let sorted = points.sorted { CMTimeCompare($0.pts, $1.pts) < 0 }
         var deduplicated: [AccessPoint] = []
         deduplicated.reserveCapacity(sorted.count)
@@ -174,6 +182,8 @@ public struct KeyframeIndex: Equatable, Sendable {
         self.points = deduplicated
         self.timeBase = timeBase
         self.isComplete = isComplete
+        self.isVerifiedForExport = isVerifiedForExport
+        self.sourceFileIdentity = sourceFileIdentity
         self.endBoundaries = deduplicated.compactMap { point in
             point.isClosedGOP ? point.pts : point.openGOPEndBoundary
         }.sorted()
@@ -285,6 +295,23 @@ public struct KeyframeIndex: Equatable, Sendable {
         return low < endBoundaries.count ? endBoundaries[low] : nil
     }
 
+    public func endBoundary(atOrBefore time: CMTime, tolerance: CMTime = .fastCutTolerance) -> CMTime? {
+        guard !endBoundaries.isEmpty, time.isValidNumeric else { return nil }
+        let threshold = CMTimeAdd(time, tolerance)
+        var low = 0
+        var high = endBoundaries.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if endBoundaries[mid] <= threshold {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        let idx = low - 1
+        return idx >= 0 ? endBoundaries[idx] : nil
+    }
+
     public static func parseCSV(_ csv: String, timeBase: Rational) -> KeyframeIndex {
         let parser = KeyframeStreamParser(timeBase: timeBase)
         csv.enumerateLines { line, _ in
@@ -323,6 +350,14 @@ public struct KeyframeIndex: Equatable, Sendable {
         ) { line in
             parser.consumeLine(line)
         }
-        return parser.finish()
+        let parsed = parser.finish()
+        let identity = CacheFileIdentity.compute(for: url)
+        return KeyframeIndex(
+            points: parsed.points,
+            timeBase: parsed.timeBase,
+            isComplete: parsed.isComplete,
+            isVerifiedForExport: true,
+            sourceFileIdentity: identity
+        )
     }
 }

@@ -483,4 +483,60 @@ struct ExportPlannerTests {
         #expect(plan.canExport)
         #expect(plan.warnings.contains { $0.code == "open_gop_cut" })
     }
+
+    @Test
+    func detectsCollapsedGapAndDistinguishesFromTouchingSplitWithoutRemovedMaterial() {
+        let keyframes = makeKeyframes(at: [0, 4, 8])
+
+        // 1. Remove [4.5, 5.5) on 10s video -> both [0, 4.5) and [5.5, 10) snap across [4, 8) and collapse gap
+        var removedGapSession = EditSession(sourceURL: sourceURL, duration: t(10))
+        let didRemoveGap = removedGapSession.removeRange(CMTimeRange(start: t(4.5), end: t(5.5)))
+        #expect(didRemoveGap)
+        let collapsedPlan = ExportPlanner.makePlan(
+            session: removedGapSession,
+            mediaInfo: makeMediaInfo(),
+            keyframeIndex: keyframes,
+            outputURL: outputURL,
+            ffmpegAvailable: true
+        )
+        #expect(collapsedPlan.canExport)
+        #expect(collapsedPlan.warnings.contains { $0.code == "gop_merge" })
+        #expect(collapsedPlan.impact.hasCollapsedGaps)
+        #expect(collapsedPlan.impact.restoresRemovedMaterial)
+        #expect(abs(collapsedPlan.impact.totalRestoredDuration.seconds - 1.0) < 0.01)
+        #expect(!collapsedPlan.impact.boundaryShifts.isEmpty)
+        #expect(collapsedPlan.impact.requiresQuickExportConfirmation)
+
+        // 2. Plain split at 4.5s (no removed material) in singleFile -> coalesces cleanly with NO warning
+        var plainSplitSession = EditSession(sourceURL: sourceURL, duration: t(10))
+        let didSplitPlain = plainSplitSession.split(at: t(4.5))
+        #expect(didSplitPlain)
+        let splitSinglePlan = ExportPlanner.makePlan(
+            session: plainSplitSession,
+            mediaInfo: makeMediaInfo(),
+            keyframeIndex: keyframes,
+            outputURL: outputURL,
+            ffmpegAvailable: true,
+            operation: .singleFile
+        )
+        #expect(splitSinglePlan.canExport)
+        #expect(!splitSinglePlan.warnings.contains { $0.code == "gop_merge" })
+        #expect(!splitSinglePlan.impact.hasCollapsedGaps)
+        #expect(!splitSinglePlan.impact.restoresRemovedMaterial)
+        #expect(!splitSinglePlan.impact.requiresQuickExportConfirmation)
+
+        // 3. Separate segments for plain split at 4.5s -> files overlap across [4, 8) -> warns on boundary shifts
+        let splitSeparatePlan = ExportPlanner.makePlan(
+            session: plainSplitSession,
+            mediaInfo: makeMediaInfo(),
+            keyframeIndex: keyframes,
+            outputURL: URL(fileURLWithPath: "/tmp/split_parts", isDirectory: true),
+            ffmpegAvailable: true,
+            operation: .separateSegments
+        )
+        #expect(splitSeparatePlan.canExport)
+        #expect(splitSeparatePlan.plannedSegments.count == 2)
+        #expect(splitSeparatePlan.impact.hasSignificantBoundaryShifts)
+        #expect(splitSeparatePlan.impact.requiresQuickExportConfirmation)
+    }
 }

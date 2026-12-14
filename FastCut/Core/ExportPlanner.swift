@@ -1,6 +1,49 @@
 import CoreMedia
 import Foundation
 
+public enum SmartCutProfile: String, Sendable, Equatable, CaseIterable {
+    case h264SDR8Bit
+    case hevcSDR8Bit
+    case vp9SDR8Bit
+
+    public var displayName: String {
+        switch self {
+        case .h264SDR8Bit: return "H.264 8-bit SDR (MP4 / MOV / MKV)"
+        case .hevcSDR8Bit: return "HEVC 8-bit SDR (MP4 / MOV / MKV)"
+        case .vp9SDR8Bit: return "VP9 8-bit SDR (MKV / WebM)"
+        }
+    }
+
+    public static func resolve(
+        video: VideoStreamInfo,
+        container: OutputContainer
+    ) -> (profile: SmartCutProfile?, blockingReason: String?) {
+        if video.hdrFormat != .sdr || (video.bitDepth ?? 8) > 8 {
+            return (nil, "10-bit and HDR sources are restricted to lossless Stream Copy.")
+        }
+        let codec = video.codecName.lowercased()
+        switch codec {
+        case "h264":
+            if [.mp4, .mov, .m4v, .mkv].contains(container) {
+                return (.h264SDR8Bit, nil)
+            }
+            return (nil, "H.264 Smart Cut is supported only in MP4, MOV, M4V, or MKV containers.")
+        case "hevc", "h265":
+            if [.mp4, .mov, .m4v, .mkv].contains(container) {
+                return (.hevcSDR8Bit, nil)
+            }
+            return (nil, "HEVC Smart Cut is supported only in MP4, MOV, M4V, or MKV containers.")
+        case "vp9":
+            if [.mkv, .webm].contains(container) {
+                return (.vp9SDR8Bit, nil)
+            }
+            return (nil, "VP9 Smart Cut is supported only in MKV or WebM containers.")
+        default:
+            return (nil, "Smart Cut supports 8-bit SDR H.264, HEVC (MP4/MOV/MKV), and VP9 (MKV/WebM).")
+        }
+    }
+}
+
 public struct ExportPlanner: Sendable {
     public static let supportedVideoCodecs: Set<String> = [
         "h264", "hevc", "h265", "prores", "mpeg4", "vp8", "vp9", "av1"
@@ -127,12 +170,11 @@ public struct ExportPlanner: Sendable {
         if mode == .smartCutExperimental {
             if operation == .remuxOnly {
                 blockingIssues.append(.smartCutUnsupported("Remux uses Stream Copy directly."))
-            } else if videoCodec != "h264" && videoCodec != "hevc" && videoCodec != "h265" {
-                blockingIssues.append(.smartCutUnsupported("Only H.264 and HEVC are supported in Smart Cut."))
-            } else if primaryVideo.hdrFormat != .sdr || (primaryVideo.bitDepth ?? 8) > 8 {
-                blockingIssues.append(.smartCutUnsupported("10-bit and HDR sources are restricted to lossless Stream Copy."))
-            } else if container == .webm {
-                blockingIssues.append(.smartCutUnsupported("WebM is not supported for Smart Cut."))
+            } else {
+                let resolved = SmartCutProfile.resolve(video: primaryVideo, container: container)
+                if let blockingReason = resolved.blockingReason {
+                    blockingIssues.append(.smartCutUnsupported(blockingReason))
+                }
             }
         }
 
@@ -143,7 +185,7 @@ public struct ExportPlanner: Sendable {
 
         var cuts: [SegmentCut] = []
         var firstOpenGOPCut: CMTime?
-        if needsInteriorSnapping && keyframeIndex?.isEmpty != false {
+        if needsInteriorSnapping && (keyframeIndex?.isEmpty != false || keyframeIndex?.isVerifiedForExport != true) {
             blockingIssues.append(.missingKeyframeIndex)
         } else {
             for segment in effectiveSegments {
@@ -187,13 +229,35 @@ public struct ExportPlanner: Sendable {
             }
         }
 
-        let plannedCuts = usesCustomOrder ? cuts : mergeCuts(cuts, includingTouching: operation != .separateSegments)
+        let plannedCuts: [SegmentCut]
+        let collapsedGapCount: Int
+        if usesCustomOrder || operation == .separateSegments {
+            plannedCuts = cuts
+            collapsedGapCount = 0
+        } else {
+            let mergeResult = mergeCuts(cuts, includingTouching: true)
+            plannedCuts = mergeResult.merged
+            collapsedGapCount = mergeResult.collapsedRemovedGaps
+        }
         let plannedSegments = plannedCuts.enumerated().map { index, cut in
             PlannedSegment(index: index, requestedRange: cut.requestedRange, actualRange: cut.actualRange)
         }
         let plannedLabels = plannedCuts.map(\.label)
 
-        if plannedCuts.count < cuts.count {
+        let impact: ExportPlanImpact
+        if operation == .remuxOnly || blockingIssues.contains(.missingKeyframeIndex) {
+            impact = .empty
+        } else {
+            impact = computeImpact(
+                session: session,
+                preMergeCuts: cuts,
+                plannedSegments: plannedSegments,
+                plannedLabels: plannedLabels,
+                collapsedGapCount: collapsedGapCount
+            )
+        }
+
+        if collapsedGapCount > 0 {
             warnings.append(
                 ExportWarning(
                     code: "gop_merge",
@@ -202,7 +266,7 @@ public struct ExportPlanner: Sendable {
             )
         }
 
-        let hasShifts = plannedSegments.contains { !$0.isExact }
+        let hasShifts = plannedSegments.contains { !$0.isExact } || impact.hasCollapsedGaps
         if hasShifts && mode == .streamCopy {
             warnings.append(
                 ExportWarning(
@@ -473,10 +537,10 @@ public struct ExportPlanner: Sendable {
                 } else {
                     filename = String(format: "%@_part%02d.%@", stem, idx + 1, containerExt)
                 }
-                if !usedNames.insert(filename).inserted {
+                if !usedNames.insert(filename.lowercased()).inserted {
                     let base = URL(fileURLWithPath: filename).deletingPathExtension().lastPathComponent
                     filename = "\(base)_\(idx + 1).\(containerExt)"
-                    usedNames.insert(filename)
+                    usedNames.insert(filename.lowercased())
                 }
                 return folder.appendingPathComponent(filename)
             }
@@ -522,19 +586,28 @@ public struct ExportPlanner: Sendable {
             replaceSourceAudioWithExternal: session.replaceSourceAudioWithExternal,
             externalSubtitleURL: session.externalSubtitleURL,
             segmentLabels: plannedLabels,
-            usesCustomOrder: usesCustomOrder
+            usesCustomOrder: usesCustomOrder,
+            impact: impact
         )
     }
 
-    private static func mergeCuts(_ cuts: [SegmentCut], includingTouching: Bool) -> [SegmentCut] {
+    private static func mergeCuts(
+        _ cuts: [SegmentCut],
+        includingTouching: Bool
+    ) -> (merged: [SegmentCut], collapsedRemovedGaps: Int) {
         let sorted = cuts.sorted { $0.actualRange.start < $1.actualRange.start }
         var merged: [SegmentCut] = []
+        var collapsedRemovedGaps = 0
         for cut in sorted {
             let start = cut.actualRange.start
             guard let last = merged.last,
                   start < last.actualRange.end || (includingTouching && start == last.actualRange.end) else {
                 merged.append(cut)
                 continue
+            }
+
+            if CMTimeCompare(cut.requestedRange.start, last.requestedRange.end) > 0 {
+                collapsedRemovedGaps += 1
             }
 
             let requestedEnd = cut.requestedRange.end > last.requestedRange.end
@@ -546,7 +619,115 @@ public struct ExportPlanner: Sendable {
                 label: last.label ?? cut.label
             )
         }
-        return merged
+        return (merged, collapsedRemovedGaps)
+    }
+
+    private static func computeImpact(
+        session: EditSession,
+        preMergeCuts: [SegmentCut],
+        plannedSegments: [PlannedSegment],
+        plannedLabels: [String?],
+        collapsedGapCount: Int
+    ) -> ExportPlanImpact {
+        let tolerance = CMTime.fastCutTolerance
+
+        // 1. Detect any removed material restored into actual exported segments
+        struct RawRestored {
+            let range: CMTimeRange
+            let causedGapCollapse: Bool
+            let coveringActual: CMTimeRange
+        }
+        var rawRestored: [RawRestored] = []
+        for removed in session.removedRanges {
+            for seg in plannedSegments {
+                let intersection = CMTimeRangeGetIntersection(removed, otherRange: seg.actualRange)
+                guard intersection.isValid, CMTimeCompare(intersection.duration, tolerance) > 0 else {
+                    continue
+                }
+                let coversEntireGap = CMTimeCompare(seg.actualRange.start, CMTimeAdd(removed.start, tolerance)) <= 0
+                    && CMTimeCompare(seg.actualRange.end, CMTimeSubtract(removed.end, tolerance)) >= 0
+                rawRestored.append(RawRestored(
+                    range: intersection,
+                    causedGapCollapse: coversEntireGap,
+                    coveringActual: seg.actualRange
+                ))
+            }
+        }
+
+        let sortedRaw = rawRestored.sorted { CMTimeCompare($0.range.start, $1.range.start) < 0 }
+        var restoredRanges: [RestoredRemovedRange] = []
+        for item in sortedRaw {
+            if let last = restoredRanges.last,
+               CMTimeCompare(item.range.start, CMTimeAdd(last.removedRange.end, tolerance)) <= 0 {
+                let mergedEnd = max(last.removedRange.end, item.range.end)
+                let mergedRange = CMTimeRange(start: last.removedRange.start, end: mergedEnd)
+                let mergedActual = CMTimeRange(
+                    start: min(last.coveringActualRange.start, item.coveringActual.start),
+                    end: max(last.coveringActualRange.end, item.coveringActual.end)
+                )
+                restoredRanges[restoredRanges.count - 1] = RestoredRemovedRange(
+                    id: last.id,
+                    removedRange: mergedRange,
+                    causedGapCollapse: last.causedGapCollapse || item.causedGapCollapse,
+                    coveringActualRange: mergedActual
+                )
+            } else {
+                restoredRanges.append(RestoredRemovedRange(
+                    removedRange: item.range,
+                    causedGapCollapse: item.causedGapCollapse,
+                    coveringActualRange: item.coveringActual
+                ))
+            }
+        }
+        let totalRestoredDuration = restoredRanges.reduce(CMTime.zero) {
+            CMTimeAdd($0, $1.removedRange.duration)
+        }
+
+        // 2. Collect boundary shifts (using pre-merge cuts when a gap collapsed so shifts aren't masked)
+        var boundaryShifts: [BoundaryShiftDetail] = []
+        var maxShift = CMTime.zero
+        if collapsedGapCount > 0 {
+            for (idx, cut) in preMergeCuts.enumerated() {
+                let startDelta = CMTimeSubtract(cut.actualRange.start, cut.requestedRange.start)
+                let endDelta = CMTimeSubtract(cut.actualRange.end, cut.requestedRange.end)
+                let absStart = CMTimeAbsoluteValue(startDelta)
+                let absEnd = CMTimeAbsoluteValue(endDelta)
+                maxShift = max(maxShift, max(absStart, absEnd))
+                if CMTimeCompare(absStart, tolerance) > 0 || CMTimeCompare(absEnd, tolerance) > 0 {
+                    boundaryShifts.append(BoundaryShiftDetail(
+                        segmentIndex: idx,
+                        requestedRange: cut.requestedRange,
+                        actualRange: cut.actualRange,
+                        startDelta: startDelta,
+                        endDelta: endDelta,
+                        label: cut.label
+                    ))
+                }
+            }
+        } else {
+            for seg in plannedSegments where !seg.isExact {
+                let absStart = CMTimeAbsoluteValue(seg.startDelta)
+                let absEnd = CMTimeAbsoluteValue(seg.endDelta)
+                maxShift = max(maxShift, max(absStart, absEnd))
+                let label = seg.index < plannedLabels.count ? plannedLabels[seg.index] : nil
+                boundaryShifts.append(BoundaryShiftDetail(
+                    segmentIndex: seg.index,
+                    requestedRange: seg.requestedRange,
+                    actualRange: seg.actualRange,
+                    startDelta: seg.startDelta,
+                    endDelta: seg.endDelta,
+                    label: label
+                ))
+            }
+        }
+
+        return ExportPlanImpact(
+            restoredRemovedRanges: restoredRanges,
+            boundaryShifts: boundaryShifts,
+            collapsedGapCount: collapsedGapCount,
+            totalRestoredDuration: totalRestoredDuration,
+            maxBoundaryShift: maxShift
+        )
     }
 
     private static func makeAudioExtractPlan(
@@ -686,8 +867,8 @@ public struct ExportPlanner: Sendable {
         if end.isApproximatelyEqual(to: sourceRange.end) {
             copyEnd = end
         } else {
-            copyEnd = keyframeIndex.nearestAtOrBefore(end, closedGOPOnly: true).map {
-                $0.pts.isApproximatelyEqual(to: end) ? end : $0.pts
+            copyEnd = keyframeIndex.endBoundary(atOrBefore: end).map {
+                $0.isApproximatelyEqual(to: end) ? end : $0
             }
         }
         guard let copyStart, let copyEnd, copyEnd > copyStart else {
