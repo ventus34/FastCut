@@ -777,12 +777,15 @@ public final class SmartCutExporter: Sendable {
                 "-i", sourceURL.path
             ])
         }
+        let encoderTimeBase = (video.timeBase.numerator > 0 && video.timeBase.denominator > 0)
+            ? "\(video.timeBase.numerator)/\(video.timeBase.denominator)"
+            : "1/90000"
         args.append(contentsOf: [
             "-t", String(format: "%.6f", effectiveDurSec),
             "-map", "0:\(video.index)",
             "-an", "-sn", "-dn",
             "-fps_mode", "passthrough",
-            "-enc_time_base", "-1"
+            "-enc_time_base", encoderTimeBase
         ])
 
         let isAppleContainer = ["mp4", "mov", "m4v"].contains(containerExtension.lowercased())

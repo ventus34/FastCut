@@ -251,6 +251,19 @@ public struct ExportVerifier: Sendable {
                         actual: "\(actCh)"
                     ))
                 }
+                let targetDur = expectedDurationOverride ?? plan.plannedOutputDuration
+                if output.audioStreams.count > 1,
+                   targetDur.isValidNumeric, targetDur.seconds > 0,
+                   let actDur = actualAudio.duration, actDur.isValidNumeric, actDur.seconds > 0 {
+                    let tol = max(0.05, min(0.5, targetDur.seconds * 0.02))
+                    if abs(actDur.seconds - targetDur.seconds) > tol {
+                        issues.append(ExportVerificationIssue(
+                            field: "Audio #\(idx + 1) duration",
+                            expected: TimeFormatting.formatTimecode(targetDur),
+                            actual: TimeFormatting.formatTimecode(actDur)
+                        ))
+                    }
+                }
             }
         } else {
             for (idx, (expectedAudio, actualAudio)) in zip(expectedAudioStreams, output.audioStreams).enumerated() {

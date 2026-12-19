@@ -921,6 +921,15 @@ public struct ExportPlanner: Sendable {
                 warns.append(ExportWarning(code: "audio_packet_estimate", message: "The packet boundaries and final duration will be verified before exporting. The preview duration is an estimate."))
             }
         }
+        let hasInteriorMP3Cut = !isConverting
+            && selectedAudio.contains { $0.codecName.lowercased() == "mp3" }
+            && segments.contains { $0.sourceRange.start > session.sourceRange.start }
+        if hasInteriorMP3Cut {
+            warns.append(ExportWarning(
+                code: "mp3_bit_reservoir",
+                message: "MP3 frames use a bit reservoir that can reference prior frames. An interior Stream Copy cut may have ~20–30 ms of muted or attenuated audio at the start of the cut segment. Use Convert Audio for seamless cuts."
+            ))
+        }
         if !isConverting && isTrimmed && selectedAudio.contains(where: \.supportsLosslessSampleTrimming) {
             warns.append(ExportWarning(
                 code: "audio_lossless_sample_trim",
@@ -953,14 +962,25 @@ public struct ExportPlanner: Sendable {
         if isConverting && !selectedAudio.isEmpty {
             let groups = operation == .separateSegments ? plannedSegments.map { [$0] } : [plannedSegments]
             var availableSeconds = 0.0
+            var hasStaggeredTracks = false
             for group in groups {
-                let trackDurations = AudioCutTiming.decodedDurations(
+                let rawDurations = AudioCutTiming.decodedDurations(
                     segments: group, sourceRange: session.sourceRange, source: mediaInfo, streams: selectedAudio
                 )
-                if trackDurations.values.contains(where: { $0 <= 0 }) {
+                if rawDurations.values.contains(where: { $0 <= 0 }) {
                     issues.append(.audioCutUnavailable("One or more selected audio tracks contain no samples in the chosen range."))
                 }
-                availableSeconds += trackDurations.values.max() ?? 0
+                let syncInfo = AudioCutTiming.synchronizedDurations(
+                    segments: group, sourceRange: session.sourceRange, source: mediaInfo, streams: selectedAudio
+                )
+                hasStaggeredTracks = hasStaggeredTracks || syncInfo.hasStaggeredTracks
+                availableSeconds += syncInfo.trackDurations.values.max() ?? 0
+            }
+            if hasStaggeredTracks {
+                warns.append(ExportWarning(
+                    code: "audio_multitrack_sync_pad",
+                    message: "Selected audio tracks have different start or end offsets; silence padding will be added during conversion to preserve track synchronization."
+                ))
             }
             if availableSeconds < duration.seconds - 0.002 {
                 warns.append(ExportWarning(code: "audio_track_coverage", message: "Selected audio tracks do not cover the entire timeline. Audio output is limited to the available samples."))

@@ -151,6 +151,53 @@ enum AudioCutTiming {
         })
     }
 
+    static func segmentEnvelope(
+        for requested: CMTimeRange, sourceRange: CMTimeRange,
+        source: MediaInfo, streams: [AudioStreamInfo]
+    ) -> CMTimeRange? {
+        let available = streams.compactMap {
+            availableRange(for: requested, sourceRange: sourceRange, source: source, stream: $0)
+        }
+        guard let start = available.map(\.start).min(),
+              let end = available.map(\.end).max(),
+              end > start else {
+            return nil
+        }
+        return CMTimeRange(start: start, end: end)
+    }
+
+    static func synchronizedDurations(
+        segments: [PlannedSegment], sourceRange: CMTimeRange,
+        source: MediaInfo, streams: [AudioStreamInfo]
+    ) -> (trackDurations: [Int: Double], hasStaggeredTracks: Bool) {
+        if streams.count <= 1 {
+            return (decodedDurations(segments: segments, sourceRange: sourceRange, source: source, streams: streams), false)
+        }
+        var totalEnvelopeSeconds = 0.0
+        var staggered = false
+        for segment in segments {
+            guard let env = segmentEnvelope(for: segment.actualRange, sourceRange: sourceRange, source: source, streams: streams) else {
+                continue
+            }
+            totalEnvelopeSeconds += env.duration.seconds
+            if !staggered {
+                for stream in streams {
+                    guard let avail = availableRange(for: segment.actualRange, sourceRange: sourceRange, source: source, stream: stream) else {
+                        staggered = true
+                        break
+                    }
+                    if abs(CMTimeSubtract(avail.start, env.start).seconds) > 0.001
+                        || abs(CMTimeSubtract(avail.end, env.end).seconds) > 0.001 {
+                        staggered = true
+                        break
+                    }
+                }
+            }
+        }
+        let durations = Dictionary(uniqueKeysWithValues: streams.map { ($0.index, totalEnvelopeSeconds) })
+        return (durations, staggered)
+    }
+
     static func needsEndBoundary(stream: AudioStreamInfo, trimsStart: Bool, trimsEnd: Bool) -> Bool {
         // An MP3 stream copy that begins in the middle must not carry a final
         // partial/padded frame as if it were complete. Otherwise muxing the

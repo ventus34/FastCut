@@ -49,7 +49,7 @@ struct SmartCutVerificationTests {
         }
         var args = ["-nostdin", "-hide_banner", "-v", "error", "-i", url.path]
         if isVFR {
-            args += ["-fps_mode", "passthrough", "-enc_time_base", "-1"]
+            args += ["-fps_mode", "passthrough", "-enc_time_base", "1/1000000"]
         }
         args += ["-f", "null", "-"]
         let result = try await ProcessRunner().run(

@@ -227,6 +227,19 @@ public final class AudioConverterExporter: Sendable {
         return (inSec, outSec)
     }
 
+    private static func channelLayoutString(for stream: AudioStreamInfo) -> String {
+        if let layout = stream.channelLayout?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !layout.isEmpty, layout.lowercased() != "unknown" {
+            return layout
+        }
+        let ch = stream.channels ?? 2
+        switch ch {
+        case 1: return "mono"
+        case 2: return "stereo"
+        default: return "\(max(1, ch))c"
+        }
+    }
+
     public static func buildFilterComplex(
         audioStreamIndices: [Int],
         segments: [PlannedSegment],
@@ -235,11 +248,17 @@ public final class AudioConverterExporter: Sendable {
         sourceSampleRates: [Int: Int] = [:],
         trackDurations: [Int: Double] = [:],
         loudnormMeasurements: [Int: LoudnormMeasurements] = [:],
-        analysisMode: Bool = false
+        analysisMode: Bool = false,
+        source: MediaInfo? = nil,
+        sourceRange: CMTimeRange? = nil,
+        alignmentStreams: [AudioStreamInfo] = []
     ) -> (filterComplex: String, outputLabels: [String]) {
         var chains: [String] = []
         var outputLabels: [String] = []
         let requestedDuration = segments.reduce(0.0) { $0 + max(0.0, $1.actualRange.duration.seconds) }
+        let posixLocale = Locale(identifier: "en_US_POSIX")
+        let syncStreams = alignmentStreams.count > 1 ? alignmentStreams : []
+        let streamByIndex = Dictionary(uniqueKeysWithValues: syncStreams.map { ($0.index, $0) })
 
         for (streamPos, streamIdx) in audioStreamIndices.enumerated() {
             let targetDuration = trackDurations[streamIdx] ?? requestedDuration
@@ -247,12 +266,49 @@ public final class AudioConverterExporter: Sendable {
                                      durationSeconds: targetDuration)
             var segLabels: [String] = []
             for (segPos, seg) in segments.enumerated() {
-                let relStart = max(0.0, CMTimeSubtract(seg.actualRange.start, sourceStart).seconds)
-                let relEnd = CMTimeSubtract(seg.actualRange.end, sourceStart).seconds
-                let startStr = String(format: "%.6f", locale: Locale(identifier: "en_US_POSIX"), relStart)
-                let endStr = String(format: "%.6f", locale: Locale(identifier: "en_US_POSIX"), relEnd)
                 let label = "s\(streamPos)_\(segPos)"
-                chains.append("[0:\(streamIdx)]atrim=start=\(startStr):end=\(endStr),asetpts=PTS-STARTPTS[\(label)]")
+                if !syncStreams.isEmpty,
+                   let source,
+                   let sourceRange,
+                   let stream = streamByIndex[streamIdx],
+                   let env = AudioCutTiming.segmentEnvelope(
+                       for: seg.actualRange, sourceRange: sourceRange, source: source, streams: syncStreams
+                   ) {
+                    let rate = stream.sampleRate ?? 48_000
+                    let segSamples = max(1, Int64((env.duration.seconds * Double(rate)).rounded()))
+                    if let avail = AudioCutTiming.availableRange(
+                        for: seg.actualRange, sourceRange: sourceRange, source: source, stream: stream
+                    ) {
+                        let envStartRel = max(0.0, CMTimeSubtract(env.start, sourceRange.start).seconds + source.startTime.seconds)
+                        let envEndRel = max(envStartRel, CMTimeSubtract(env.end, sourceRange.start).seconds + source.startTime.seconds)
+                        let startStr = String(format: "%.6f", locale: posixLocale, envStartRel)
+                        let endStr = String(format: "%.6f", locale: posixLocale, envEndRel)
+                        let leadGap = max(0.0, CMTimeSubtract(avail.start, env.start).seconds)
+                        let leadSamples = Int64((leadGap * Double(rate)).rounded())
+                        var segFilters = [
+                            "atrim=start=\(startStr):end=\(endStr)",
+                            "asetpts=PTS-STARTPTS"
+                        ]
+                        if leadSamples > 0 {
+                            segFilters.append("adelay=\(leadSamples)S:all=1")
+                        }
+                        segFilters += [
+                            "apad=whole_len=\(segSamples)",
+                            "atrim=end_sample=\(segSamples)",
+                            "asetpts=PTS-STARTPTS"
+                        ]
+                        chains.append("[0:\(streamIdx)]\(segFilters.joined(separator: ","))[\(label)]")
+                    } else {
+                        let layout = channelLayoutString(for: stream)
+                        chains.append("anullsrc=r=\(rate):cl=\(layout),atrim=end_sample=\(segSamples),asetpts=PTS-STARTPTS[\(label)]")
+                    }
+                } else {
+                    let relStart = max(0.0, CMTimeSubtract(seg.actualRange.start, sourceStart).seconds)
+                    let relEnd = CMTimeSubtract(seg.actualRange.end, sourceStart).seconds
+                    let startStr = String(format: "%.6f", locale: posixLocale, relStart)
+                    let endStr = String(format: "%.6f", locale: posixLocale, relEnd)
+                    chains.append("[0:\(streamIdx)]atrim=start=\(startStr):end=\(endStr),asetpts=PTS-STARTPTS[\(label)]")
+                }
                 segLabels.append("[\(label)]")
             }
 
@@ -330,7 +386,10 @@ public final class AudioConverterExporter: Sendable {
         stripMetadata: Bool,
         hasLibVorbis: Bool,
         copyChapters: Bool = false,
-        loudnormMeasurements: [Int: LoudnormMeasurements] = [:]
+        loudnormMeasurements: [Int: LoudnormMeasurements] = [:],
+        source: MediaInfo? = nil,
+        sourceRange: CMTimeRange? = nil,
+        alignmentStreams: [AudioStreamInfo] = []
     ) -> [String] {
         var args = ["-nostdin", "-hide_banner", "-y", "-xerror", "-i", sourceURL.path]
 
@@ -342,7 +401,10 @@ public final class AudioConverterExporter: Sendable {
             sourceSampleRates: sourceSampleRates,
             trackDurations: trackDurations,
             loudnormMeasurements: loudnormMeasurements,
-            analysisMode: false
+            analysisMode: false,
+            source: source,
+            sourceRange: sourceRange,
+            alignmentStreams: alignmentStreams
         )
 
         args.append(contentsOf: ["-filter_complex", built.filterComplex])
@@ -443,10 +505,17 @@ public final class AudioConverterExporter: Sendable {
             )
         }
 
-        let trackDurations = AudioCutTiming.decodedDurations(
+        let rawDurations = AudioCutTiming.decodedDurations(
             segments: plan.plannedSegments, sourceRange: sourceRange, source: source, streams: selectedStreams
         )
-        guard !trackDurations.values.contains(where: { $0 <= 0 }), let totalDurationSec = trackDurations.values.max() else {
+        guard !rawDurations.values.contains(where: { $0 <= 0 }) else {
+            throw StreamCopyExportError.invalidPlan("One or more selected audio tracks contain no samples in the chosen range.")
+        }
+        let syncInfo = AudioCutTiming.synchronizedDurations(
+            segments: plan.plannedSegments, sourceRange: sourceRange, source: source, streams: selectedStreams
+        )
+        let trackDurations = syncInfo.trackDurations
+        guard let totalDurationSec = trackDurations.values.max(), totalDurationSec > 0 else {
             throw StreamCopyExportError.invalidPlan("One or more selected audio tracks contain no samples in the chosen range.")
         }
         var measurements: [Int: LoudnormMeasurements] = [:]
@@ -466,7 +535,10 @@ public final class AudioConverterExporter: Sendable {
                 audioStreamIndices: streamIndices,
                 sourceSampleRates: sourceSampleRates,
                 trackDurations: trackDurations,
-                settings: settings
+                settings: settings,
+                source: source,
+                sourceRange: sourceRange,
+                alignmentStreams: selectedStreams
             )
             encodeBaseFraction = 0.35
         } else {
@@ -496,7 +568,10 @@ public final class AudioConverterExporter: Sendable {
             stripMetadata: plan.stripMetadata,
             hasLibVorbis: hasLibVorbis,
             copyChapters: source.isAudioOnly && plan.plannedSegments.count == 1 && !AudioCutTiming.isTrimmed(plan.plannedSegments[0].actualRange, in: sourceRange),
-            loudnormMeasurements: measurements
+            loudnormMeasurements: measurements,
+            source: source,
+            sourceRange: sourceRange,
+            alignmentStreams: selectedStreams
         )
 
         let durationUs = max(1.0, totalDurationSec * 1_000_000.0)
@@ -570,14 +645,21 @@ public final class AudioConverterExporter: Sendable {
         var totalSize: Int64 = 0
         var firstVerified: MediaInfo?
 
+        let selectedStreams = source.audioStreams.filter { streamIndices.contains($0.index) }
         for (idx, segment) in plan.plannedSegments.enumerated() {
             try Task.checkCancellation()
             let tempOut = tempDir.appendingPathComponent(String(format: "part_%04d.%@", idx, ext))
-            let trackDurations = AudioCutTiming.decodedDurations(
+            let rawDurations = AudioCutTiming.decodedDurations(
                 segments: [segment], sourceRange: sourceRange, source: source,
-                streams: source.audioStreams.filter { streamIndices.contains($0.index) }
+                streams: selectedStreams
             )
-            guard !trackDurations.values.contains(where: { $0 <= 0 }), let segDurSec = trackDurations.values.max() else {
+            guard !rawDurations.values.contains(where: { $0 <= 0 }) else {
+                throw StreamCopyExportError.invalidPlan("Segment \(idx + 1) has no samples for a selected audio track.")
+            }
+            let trackDurations = AudioCutTiming.synchronizedDurations(
+                segments: [segment], sourceRange: sourceRange, source: source, streams: selectedStreams
+            ).trackDurations
+            guard let segDurSec = trackDurations.values.max(), segDurSec > 0 else {
                 throw StreamCopyExportError.invalidPlan("Segment \(idx + 1) has no samples for a selected audio track.")
             }
             let baseFraction = Double(idx) / Double(total) * 0.92
@@ -599,7 +681,10 @@ public final class AudioConverterExporter: Sendable {
                     audioStreamIndices: streamIndices,
                     sourceSampleRates: sourceSampleRates,
                     trackDurations: trackDurations,
-                    settings: settings
+                    settings: settings,
+                    source: source,
+                    sourceRange: sourceRange,
+                    alignmentStreams: selectedStreams
                 )
             }
 
@@ -624,7 +709,10 @@ public final class AudioConverterExporter: Sendable {
                 stripMetadata: plan.stripMetadata,
                 hasLibVorbis: hasLibVorbis,
                 copyChapters: source.isAudioOnly && !AudioCutTiming.isTrimmed(segment.actualRange, in: sourceRange),
-                loudnormMeasurements: measurements
+                loudnormMeasurements: measurements,
+                source: source,
+                sourceRange: sourceRange,
+                alignmentStreams: selectedStreams
             )
 
             let durationUs = max(1.0, segDurSec * 1_000_000.0)
@@ -698,7 +786,10 @@ public final class AudioConverterExporter: Sendable {
         audioStreamIndices: [Int],
         sourceSampleRates: [Int: Int],
         trackDurations: [Int: Double],
-        settings: AudioConversionSettings
+        settings: AudioConversionSettings,
+        source: MediaInfo? = nil,
+        sourceRange: CMTimeRange? = nil,
+        alignmentStreams: [AudioStreamInfo] = []
     ) async throws -> [Int: LoudnormMeasurements] {
         var measurements: [Int: LoudnormMeasurements] = [:]
         for streamIndex in audioStreamIndices {
@@ -710,7 +801,10 @@ public final class AudioConverterExporter: Sendable {
                 settings: settings,
                 sourceSampleRates: sourceSampleRates,
                 trackDurations: trackDurations,
-                analysisMode: true
+                analysisMode: true,
+                source: source,
+                sourceRange: sourceRange,
+                alignmentStreams: alignmentStreams
             )
             guard let label = built.outputLabels.first else { continue }
             let args = [

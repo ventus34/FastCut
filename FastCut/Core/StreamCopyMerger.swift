@@ -62,6 +62,53 @@ public final class StreamCopyMerger: Sendable {
         return args
     }
 
+    public static func flacFilterMergeArguments(
+        inputURLs: [URL],
+        concatListURL: URL?,
+        outputURL: URL,
+        containerExtension: String,
+        sourceAudio: [AudioStreamInfo]
+    ) -> [String] {
+        var args = ["-nostdin", "-hide_banner", "-y", "-xerror"]
+        let allFLAC = sourceAudio.allSatisfy { $0.codecName.lowercased() == "flac" }
+        let flacBaseInput: Int
+        if !allFLAC, let concatListURL {
+            args += ["-f", "concat", "-safe", "0", "-i", concatListURL.path]
+            flacBaseInput = 1
+        } else {
+            flacBaseInput = 0
+        }
+        for url in inputURLs {
+            args += ["-i", url.path]
+        }
+
+        var chains: [String] = []
+        for (position, stream) in sourceAudio.enumerated() where stream.codecName.lowercased() == "flac" {
+            let labels = (0..<inputURLs.count).map { "[\(flacBaseInput + $0):a:\(position)]" }.joined()
+            chains.append("\(labels)concat=n=\(inputURLs.count):v=0:a=1[a\(position)]")
+        }
+        args += ["-filter_complex", chains.joined(separator: ";")]
+
+        for (position, stream) in sourceAudio.enumerated() {
+            if stream.codecName.lowercased() == "flac" {
+                args += ["-map", "[a\(position)]"]
+            } else {
+                args += ["-map", "0:a:\(position)"]
+            }
+        }
+        args.append("-vn")
+        if !allFLAC {
+            args += ["-c:a", "copy"]
+        }
+        for (position, stream) in sourceAudio.enumerated() where stream.codecName.lowercased() == "flac" {
+            args += AudioMuxerArguments.flacEncoder(stream: stream, outputIndex: position)
+        }
+        args += ["-map_metadata", "0"]
+        args += AudioMuxerArguments.container(containerExtension)
+        args.append(contentsOf: ["-progress", "pipe:1", "-nostats", outputURL.path])
+        return args
+    }
+
     public func merge(
         plan: MergePlan,
         onProgress: @escaping @Sendable (ExportProgress) -> Void
@@ -85,9 +132,13 @@ public final class StreamCopyMerger: Sendable {
         }
 
         let reference = plan.clips.first?.mediaInfo
+        let isAudioOnly = reference?.isAudioOnly == true
+        let sourceAudio = reference?.audioStreams ?? []
+        let hasFLAC = isAudioOnly && sourceAudio.contains { $0.codecName.lowercased() == "flac" }
+        let allFLAC = hasFLAC && sourceAudio.allSatisfy { $0.codecName.lowercased() == "flac" }
         let ext = plan.containerExtension.isEmpty ? "mp4" : plan.containerExtension
         var inputURLs = plan.clips.map(\.url)
-        if reference?.isAudioOnly == true && plan.clips.contains(where: { $0.mediaInfo?.auxiliaryStreams.isEmpty == false }) {
+        if isAudioOnly && !allFLAC && plan.clips.contains(where: { $0.mediaInfo?.auxiliaryStreams.isEmpty == false }) {
             // The concat demuxer matches streams by position. Remove cover art and
             // other auxiliary streams from every input before joining.
             for (index, clip) in plan.clips.enumerated() {
@@ -101,11 +152,17 @@ public final class StreamCopyMerger: Sendable {
             }
         }
 
-        let concatListURL = tempDir.appendingPathComponent("concat.txt")
-        let concatContent = inputURLs
-            .map { "file '\(FFmpegConcatEscaper.escapePath($0.path))'" }
-            .joined(separator: "\n") + "\n"
-        try concatContent.write(to: concatListURL, atomically: true, encoding: .utf8)
+        let concatListURL: URL?
+        if allFLAC {
+            concatListURL = nil
+        } else {
+            let listURL = tempDir.appendingPathComponent("concat.txt")
+            let concatContent = inputURLs
+                .map { "file '\(FFmpegConcatEscaper.escapePath($0.path))'" }
+                .joined(separator: "\n") + "\n"
+            try concatContent.write(to: listURL, atomically: true, encoding: .utf8)
+            concatListURL = listURL
+        }
 
         let tempFinalURL = tempDir.appendingPathComponent("merged.\(ext)")
 
@@ -118,14 +175,25 @@ public final class StreamCopyMerger: Sendable {
 
         let totalUs = max(1.0, plan.totalDuration.seconds * 1_000_000.0)
         let tracker = FFmpegProgressParser()
-        let args = Self.mergeArguments(
-            concatListURL: concatListURL,
-            outputURL: tempFinalURL,
-            containerExtension: ext,
-            sourceVideo: reference?.primaryVideo,
-            isAudioOnly: reference?.isAudioOnly == true,
-            sourceAudio: reference?.audioStreams ?? []
-        )
+        let args: [String]
+        if hasFLAC {
+            args = Self.flacFilterMergeArguments(
+                inputURLs: inputURLs,
+                concatListURL: concatListURL,
+                outputURL: tempFinalURL,
+                containerExtension: ext,
+                sourceAudio: sourceAudio
+            )
+        } else {
+            args = Self.mergeArguments(
+                concatListURL: concatListURL!,
+                outputURL: tempFinalURL,
+                containerExtension: ext,
+                sourceVideo: reference?.primaryVideo,
+                isAudioOnly: isAudioOnly,
+                sourceAudio: sourceAudio
+            )
+        }
 
         _ = try await runner.run(executableURL: ffmpeg, arguments: args, captureStdout: false) { line in
             if let progress = tracker.parseLine(

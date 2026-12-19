@@ -82,15 +82,32 @@ struct AudioStreamCopyExporter: Sendable {
 
         if joining {
             try Task.checkCancellation()
-            let concat = tempDir.appendingPathComponent("audio_concat.txt")
-            let content = tempOutputs.map { "file '\(FFmpegConcatEscaper.escapePath($0.lastPathComponent))'" }
-                .joined(separator: "\n") + "\n"
-            try content.write(to: concat, atomically: true, encoding: .utf8)
+            let hasFLAC = streams.contains { $0.codecName.lowercased() == "flac" }
+            let allFLAC = streams.allSatisfy { $0.codecName.lowercased() == "flac" }
+            let concat: URL?
+            if !hasFLAC || !allFLAC {
+                let concatURL = tempDir.appendingPathComponent("audio_concat.txt")
+                let content = tempOutputs.map { "file '\(FFmpegConcatEscaper.escapePath($0.lastPathComponent))'" }
+                    .joined(separator: "\n") + "\n"
+                try content.write(to: concatURL, atomically: true, encoding: .utf8)
+                concat = concatURL
+            } else {
+                concat = nil
+            }
             let url = tempDir.appendingPathComponent("joined.\(ext)")
-            let args = Self.concatArguments(
-                source: source, concatURL: concat, streams: streams, outputURL: url,
-                ext: ext, stripMetadata: plan.stripMetadata, cover: cover
-            )
+            let args: [String]
+            if hasFLAC {
+                args = Self.flacFilterConcatArguments(
+                    source: source, segmentURLs: tempOutputs, concatURL: concat,
+                    streams: streams, outputURL: url, ext: ext,
+                    stripMetadata: plan.stripMetadata, cover: cover
+                )
+            } else {
+                args = Self.concatArguments(
+                    source: source, concatURL: concat!, streams: streams, outputURL: url,
+                    ext: ext, stripMetadata: plan.stripMetadata, cover: cover
+                )
+            }
             let stage = "Joining audio segments…"
             onProgress(ExportProgress(fractionCompleted: 0.77, stageDescription: stage,
                                       currentSegment: segments.count, totalSegments: segments.count))
@@ -208,6 +225,56 @@ struct AudioStreamCopyExporter: Sendable {
         args += AudioMuxerArguments.metadata(
             input: 0, streamIndices: streams.map(\.index), strip: stripMetadata, copyChapters: source.isAudioOnly && !trimmed
         )
+        args += AudioMuxerArguments.container(ext)
+        return args + ["-progress", "pipe:1", "-nostats", outputURL.path]
+    }
+
+    static func flacFilterConcatArguments(
+        source: MediaInfo, segmentURLs: [URL], concatURL: URL?,
+        streams: [AudioStreamInfo], outputURL: URL, ext: String,
+        stripMetadata: Bool, cover: AuxiliaryStreamInfo?
+    ) -> [String] {
+        // Each cut FLAC segment carries its own STREAMINFO blocksize bounds.
+        // Passing segments as independent inputs gives each one its own decoder
+        // before joining decoded samples with the concat filter (avoiding
+        // FFmpeg 9.1's concat demuxer "blocksize X > Y" failure).
+        var args = ["-nostdin", "-hide_banner", "-y", "-xerror"]
+        let allFLAC = streams.allSatisfy { $0.codecName.lowercased() == "flac" }
+        let flacBaseInput: Int
+        if !allFLAC, let concatURL {
+            args += ["-f", "concat", "-safe", "0", "-i", concatURL.path]
+            flacBaseInput = 1
+        } else {
+            flacBaseInput = 0
+        }
+        for url in segmentURLs {
+            args += ["-i", url.path]
+        }
+        let sourceInput = flacBaseInput + segmentURLs.count
+        args += ["-i", source.url.path]
+
+        var chains: [String] = []
+        for (position, stream) in streams.enumerated() where stream.codecName.lowercased() == "flac" {
+            let labels = (0..<segmentURLs.count).map { "[\(flacBaseInput + $0):a:\(position)]" }.joined()
+            chains.append("\(labels)concat=n=\(segmentURLs.count):v=0:a=1[a\(position)]")
+        }
+        args += ["-filter_complex", chains.joined(separator: ";")]
+
+        for (position, stream) in streams.enumerated() {
+            if stream.codecName.lowercased() == "flac" {
+                args += ["-map", "[a\(position)]"]
+            } else {
+                args += ["-map", "0:a:\(position)"]
+            }
+        }
+        if !allFLAC {
+            args += ["-c:a", "copy"]
+        }
+        for (position, stream) in streams.enumerated() where stream.codecName.lowercased() == "flac" {
+            args += AudioMuxerArguments.flacEncoder(stream: stream, outputIndex: position)
+        }
+        args += AudioMuxerArguments.attachedCover(input: sourceInput, stream: cover)
+        args += AudioMuxerArguments.metadata(input: sourceInput, streamIndices: streams.map(\.index), strip: stripMetadata)
         args += AudioMuxerArguments.container(ext)
         return args + ["-progress", "pipe:1", "-nostats", outputURL.path]
     }
