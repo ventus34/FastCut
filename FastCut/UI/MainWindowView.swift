@@ -16,6 +16,36 @@ struct MainWindowView: View {
     }
 
     var body: some View {
+        windowWithEditorSheets
+            .sheet(
+                isPresented: Binding(
+                    get: { appState.isShowingPresetsSheet },
+                    set: { appState.isShowingPresetsSheet = $0 }
+                )
+            ) {
+                PresetsManagerSheetView(appState: appState)
+            }
+            .sheet(
+                isPresented: Binding(
+                    get: { appState.batch.isShowingSheet },
+                    set: { if !$0 { appState.batch.dismissSheet() } }
+                )
+            ) {
+                BatchOperationsSheetView(appState: appState)
+            }
+            .sheet(
+                isPresented: Binding(
+                    get: { appState.pendingMultiFileURLs != nil },
+                    set: { if !$0 { appState.pendingMultiFileURLs = nil } }
+                )
+            ) {
+                if let urls = appState.pendingMultiFileURLs {
+                    MultiFileActionSheetView(appState: appState, urls: urls)
+                }
+            }
+    }
+
+    private var windowContent: some View {
         VStack(spacing: 0) {
             ZStack {
                 canvasBackground
@@ -65,6 +95,10 @@ struct MainWindowView: View {
         .onDisappear {
             appState.stopKeyboardMonitoring()
         }
+    }
+
+    private var windowWithExportSheets: some View {
+        windowContent
         .sheet(
             isPresented: Binding(
                 get: { appState.export.isShowingSheet },
@@ -97,6 +131,10 @@ struct MainWindowView: View {
         ) {
             CompilationExportSheetView(appState: appState)
         }
+    }
+
+    private var windowWithEditorSheets: some View {
+        windowWithExportSheets
         .sheet(
             isPresented: Binding(
                 get: { appState.isShowingDetectionSheet },
@@ -128,32 +166,6 @@ struct MainWindowView: View {
             )
         ) {
             JoinInspectorSheetView(appState: appState)
-        }
-        .sheet(
-            isPresented: Binding(
-                get: { appState.isShowingPresetsSheet },
-                set: { appState.isShowingPresetsSheet = $0 }
-            )
-        ) {
-            PresetsManagerSheetView(appState: appState)
-        }
-        .sheet(
-            isPresented: Binding(
-                get: { appState.batch.isShowingSheet },
-                set: { if !$0 { appState.batch.dismissSheet() } }
-            )
-        ) {
-            BatchOperationsSheetView(appState: appState)
-        }
-        .sheet(
-            isPresented: Binding(
-                get: { appState.pendingMultiFileURLs != nil },
-                set: { if !$0 { appState.pendingMultiFileURLs = nil } }
-            )
-        ) {
-            if let urls = appState.pendingMultiFileURLs {
-                MultiFileActionSheetView(appState: appState, urls: urls)
-            }
         }
     }
 
