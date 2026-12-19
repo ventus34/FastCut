@@ -51,28 +51,48 @@ public struct LoudnormMeasurements: Equatable, Sendable {
     }
 }
 
-public actor AudioEncoderResolver {
+public final class AudioEncoderResolver: @unchecked Sendable {
     public static let shared = AudioEncoderResolver()
-    private var cache: [String: Bool] = [:]
+    private let lock = NSLock()
+    private struct ExecutableIdentity: Equatable {
+        let modified: Date?
+        let size: Int?
+    }
+    private var cache: [URL: (identity: ExecutableIdentity, names: Set<String>)] = [:]
 
-    public func hasLibVorbis(ffmpegURL: URL, runner: ProcessRunner) async -> Bool {
-        let key = ffmpegURL.standardizedFileURL.path
-        if let cached = cache[key] {
-            return cached
-        }
-        let result: Bool
+    /// FFmpeg's encoder list is small, and a successful lookup is cached by executable.
+    /// Both the synchronous export planner and the executor use the same capabilities.
+    public func encoders(ffmpegURL: URL?) -> Set<String>? {
+        guard let ffmpegURL else { return nil }
+        let key = ffmpegURL.resolvingSymlinksInPath()
+        let attributes = try? key.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+        let identity = ExecutableIdentity(modified: attributes?.contentModificationDate, size: attributes?.fileSize)
+        lock.lock()
+        defer { lock.unlock() }
+        if let cached = cache[key], cached.identity == identity { return cached.names }
+        let process = Process()
+        process.executableURL = key
+        process.arguments = ["-hide_banner", "-encoders"]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
         do {
-            let output = try await runner.run(
-                executableURL: ffmpegURL,
-                arguments: ["-hide_banner", "-encoders"]
-            )
-            let text = String(data: output.stdout, encoding: .utf8) ?? ""
-            result = text.contains(" libvorbis ")
+            try process.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else { return nil }
+            let result = Set(String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline).compactMap { line -> String? in
+                let columns = line.split(whereSeparator: \.isWhitespace)
+                guard columns.count >= 2, columns[0].count == 6, columns[0].first == "A", columns[1] != "=" else { return nil }
+                return String(columns[1])
+            })
+            guard !result.isEmpty else { return nil }
+            cache[key] = (identity, result)
+            return result
         } catch {
-            result = false
+            return nil
         }
-        cache[key] = result
-        return result
     }
 }
 
@@ -97,7 +117,6 @@ public final class AudioConverterExporter: Sendable {
 
     public static func encoderArguments(
         for settings: AudioConversionSettings,
-        sourceSampleRate: Int? = nil,
         hasLibVorbis: Bool = false
     ) -> [String] {
         var args: [String] = []
@@ -184,15 +203,7 @@ public final class AudioConverterExporter: Sendable {
             }
 
         case .aiff:
-            let codec = settings.pcmBitDepth == .bit16 ? "pcm_s16be" : "pcm_s24be"
-            args.append(contentsOf: ["-c:a", codec, "-write_id3v2", "1"])
-        }
-
-        if let resolvedRate = settings.resolvedSampleRate(sourceRate: sourceSampleRate) {
-            args.append(contentsOf: ["-ar", "\(resolvedRate)"])
-        }
-        if let ch = settings.channels.channelCount {
-            args.append(contentsOf: ["-ac", "\(ch)"])
+            args.append(contentsOf: ["-c:a", settings.expectedProbeCodecName, "-write_id3v2", "1"])
         }
 
         return args
@@ -221,25 +232,25 @@ public final class AudioConverterExporter: Sendable {
         segments: [PlannedSegment],
         sourceStart: CMTime,
         settings: AudioConversionSettings,
-        loudnormMeasurements: LoudnormMeasurements? = nil,
+        sourceSampleRates: [Int: Int] = [:],
+        trackDurations: [Int: Double] = [:],
+        loudnormMeasurements: [Int: LoudnormMeasurements] = [:],
         analysisMode: Bool = false
     ) -> (filterComplex: String, outputLabels: [String]) {
         var chains: [String] = []
         var outputLabels: [String] = []
-        let targetDuration = segments.reduce(0.0) { $0 + max(0.0, $1.actualRange.duration.seconds) }
-        let fades = clampedFades(
-            fadeIn: settings.fadeInSeconds,
-            fadeOut: settings.fadeOutSeconds,
-            durationSeconds: targetDuration
-        )
+        let requestedDuration = segments.reduce(0.0) { $0 + max(0.0, $1.actualRange.duration.seconds) }
 
         for (streamPos, streamIdx) in audioStreamIndices.enumerated() {
+            let targetDuration = trackDurations[streamIdx] ?? requestedDuration
+            let fades = clampedFades(fadeIn: settings.fadeInSeconds, fadeOut: settings.fadeOutSeconds,
+                                     durationSeconds: targetDuration)
             var segLabels: [String] = []
             for (segPos, seg) in segments.enumerated() {
                 let relStart = max(0.0, CMTimeSubtract(seg.actualRange.start, sourceStart).seconds)
-                let relEnd = max(relStart + 0.001, CMTimeSubtract(seg.actualRange.end, sourceStart).seconds)
-                let startStr = String(format: "%.6f", relStart)
-                let endStr = String(format: "%.6f", relEnd)
+                let relEnd = CMTimeSubtract(seg.actualRange.end, sourceStart).seconds
+                let startStr = String(format: "%.6f", locale: Locale(identifier: "en_US_POSIX"), relStart)
+                let endStr = String(format: "%.6f", locale: Locale(identifier: "en_US_POSIX"), relEnd)
                 let label = "s\(streamPos)_\(segPos)"
                 chains.append("[0:\(streamIdx)]atrim=start=\(startStr):end=\(endStr),asetpts=PTS-STARTPTS[\(label)]")
                 segLabels.append("[\(label)]")
@@ -255,6 +266,13 @@ public final class AudioConverterExporter: Sendable {
             }
 
             var postFilters: [String] = []
+            let rate = settings.resolvedSampleRate(sourceRate: sourceSampleRates[streamIdx])
+            if let rate {
+                postFilters.append("aresample=\(rate)")
+            }
+            if let channels = settings.channels.channelCount {
+                postFilters.append("aformat=channel_layouts=\(channels == 1 ? "mono" : "stereo")")
+            }
             if fades.fadeIn > 0.001 {
                 postFilters.append(String(format: "afade=t=in:st=0:d=%.4f", fades.fadeIn))
             }
@@ -270,7 +288,7 @@ public final class AudioConverterExporter: Sendable {
                         format: "loudnorm=I=%.2f:TP=%.2f:LRA=%.2f:print_format=json",
                         ln.targetLUFS, ln.truePeakDBTP, ln.loudnessRangeLU
                     ))
-                } else if let m = loudnormMeasurements {
+                } else if let m = loudnormMeasurements[streamIdx] {
                     postFilters.append(String(
                         format: "loudnorm=I=%.2f:TP=%.2f:LRA=%.2f:measured_I=%@:measured_LRA=%@:measured_TP=%@:measured_thresh=%@:offset=%@:linear=true",
                         ln.targetLUFS, ln.truePeakDBTP, ln.loudnessRangeLU,
@@ -282,6 +300,9 @@ public final class AudioConverterExporter: Sendable {
                         ln.targetLUFS, ln.truePeakDBTP, ln.loudnessRangeLU
                     ))
                 }
+                // Dynamic loudnorm uses a 192 kHz internal sample rate. Restore the
+                // rate of this particular track, in both analysis and encoding.
+                postFilters.append("aresample=\(rate ?? 48_000)")
             }
 
             if !postFilters.isEmpty {
@@ -303,19 +324,23 @@ public final class AudioConverterExporter: Sendable {
         sourceStart: CMTime,
         audioStreamIndices: [Int],
         settings: AudioConversionSettings,
-        sourceSampleRate: Int?,
-        coverArtStreamIndex: Int?,
+        sourceSampleRates: [Int: Int],
+        trackDurations: [Int: Double] = [:],
+        coverArt: AuxiliaryStreamInfo?,
         stripMetadata: Bool,
         hasLibVorbis: Bool,
-        loudnormMeasurements: LoudnormMeasurements? = nil
+        copyChapters: Bool = false,
+        loudnormMeasurements: [Int: LoudnormMeasurements] = [:]
     ) -> [String] {
-        var args = ["-nostdin", "-hide_banner", "-y", "-i", sourceURL.path]
+        var args = ["-nostdin", "-hide_banner", "-y", "-xerror", "-i", sourceURL.path]
 
         let built = buildFilterComplex(
             audioStreamIndices: audioStreamIndices,
             segments: segments,
             sourceStart: sourceStart,
             settings: settings,
+            sourceSampleRates: sourceSampleRates,
+            trackDurations: trackDurations,
             loudnormMeasurements: loudnormMeasurements,
             analysisMode: false
         )
@@ -325,19 +350,16 @@ public final class AudioConverterExporter: Sendable {
             args.append(contentsOf: ["-map", "[\(label)]"])
         }
 
-        if let coverArtStreamIndex {
-            args.append(contentsOf: ["-map", "0:\(coverArtStreamIndex)", "-c:v", "copy", "-disposition:v:0", "attached_pic"])
-        } else {
-            args.append("-vn")
-        }
+        args += AudioMuxerArguments.attachedCover(input: 0, stream: coverArt)
 
         args.append(contentsOf: encoderArguments(
             for: settings,
-            sourceSampleRate: sourceSampleRate,
             hasLibVorbis: hasLibVorbis
         ))
 
-        args.append(contentsOf: ["-map_metadata", stripMetadata ? "-1" : "0"])
+        args += AudioMuxerArguments.metadata(
+            input: 0, streamIndices: audioStreamIndices, strip: stripMetadata, copyChapters: copyChapters
+        )
         args.append(contentsOf: ["-progress", "pipe:1", "-nostats", outputURL.path])
         return args
     }
@@ -381,16 +403,25 @@ public final class AudioConverterExporter: Sendable {
         if let sourceMediaInfo {
             source = sourceMediaInfo
         } else {
-            source = try await probe.probe(url: plan.sourceURL)
+            source = try await probe.probe(url: plan.sourceURL, includeAudioPackets: false)
         }
 
-        let streamIndices = plan.includedStreamIndices.filter { $0 < 10_000 }
-        let selectedStreams = source.audioStreams.filter { streamIndices.contains($0.index) }
-        let sourceSampleRate = selectedStreams.first?.sampleRate
-        let coverArtIndex = plan.preserveCoverArt ? source.attachedPictureStream?.index : nil
-        let hasLibVorbis = (settings.format == .ogg)
-            ? await AudioEncoderResolver.shared.hasLibVorbis(ffmpegURL: ffmpeg, runner: runner)
-            : false
+        let selectedStreams = source.audioStreams.filter { plan.includedStreamIndices.contains($0.index) }
+        guard !selectedStreams.isEmpty else {
+            throw StreamCopyExportError.invalidPlan("No audio streams are selected.")
+        }
+        guard let encoders = AudioEncoderResolver.shared.encoders(ffmpegURL: ffmpeg) else {
+            throw StreamCopyExportError.invalidPlan("Could not inspect the installed FFmpeg audio encoders.")
+        }
+        if let error = settings.validationErrors(for: selectedStreams, encoders: encoders).first {
+            throw StreamCopyExportError.invalidPlan(error)
+        }
+        let streamIndices = selectedStreams.map(\.index)
+        let sourceSampleRates = Dictionary(uniqueKeysWithValues: selectedStreams.compactMap { stream in
+            stream.sampleRate.map { (stream.index, $0) }
+        })
+        let coverArt = plan.preserveCoverArt ? source.attachedPictureStream : nil
+        let hasLibVorbis = encoders.contains("libvorbis")
         let ext = settings.format.fileExtension
         let tracker = FFmpegProgressParser()
 
@@ -401,8 +432,8 @@ public final class AudioConverterExporter: Sendable {
                 sourceRange: sourceRange,
                 streamIndices: streamIndices,
                 settings: settings,
-                sourceSampleRate: sourceSampleRate,
-                coverArtIndex: coverArtIndex,
+                sourceSampleRates: sourceSampleRates,
+                coverArt: coverArt,
                 hasLibVorbis: hasLibVorbis,
                 ffmpeg: ffmpeg,
                 tempDir: tempDir,
@@ -412,10 +443,15 @@ public final class AudioConverterExporter: Sendable {
             )
         }
 
-        let totalDurationSec = max(0.001, plan.plannedOutputDuration.seconds)
-        var measurements: LoudnormMeasurements? = nil
+        let trackDurations = AudioCutTiming.decodedDurations(
+            segments: plan.plannedSegments, sourceRange: sourceRange, source: source, streams: selectedStreams
+        )
+        guard !trackDurations.values.contains(where: { $0 <= 0 }), let totalDurationSec = trackDurations.values.max() else {
+            throw StreamCopyExportError.invalidPlan("One or more selected audio tracks contain no samples in the chosen range.")
+        }
+        var measurements: [Int: LoudnormMeasurements] = [:]
         let encodeBaseFraction: Double
-        if settings.loudnessNormalization.enabled && totalDurationSec >= 3.0 {
+        if settings.loudnessNormalization.enabled {
             onProgress(ExportProgress(
                 fractionCompleted: 0.04,
                 stageDescription: "Analyzing loudness (Pass 1/2)…",
@@ -427,7 +463,9 @@ public final class AudioConverterExporter: Sendable {
                 sourceURL: plan.sourceURL,
                 segments: plan.plannedSegments,
                 sourceStart: sourceRange.start,
-                audioStreamIndices: [streamIndices[0]],
+                audioStreamIndices: streamIndices,
+                sourceSampleRates: sourceSampleRates,
+                trackDurations: trackDurations,
                 settings: settings
             )
             encodeBaseFraction = 0.35
@@ -452,10 +490,12 @@ public final class AudioConverterExporter: Sendable {
             sourceStart: sourceRange.start,
             audioStreamIndices: streamIndices,
             settings: settings,
-            sourceSampleRate: sourceSampleRate,
-            coverArtStreamIndex: coverArtIndex,
+            sourceSampleRates: sourceSampleRates,
+            trackDurations: trackDurations,
+            coverArt: coverArt,
             stripMetadata: plan.stripMetadata,
             hasLibVorbis: hasLibVorbis,
+            copyChapters: source.isAudioOnly && plan.plannedSegments.count == 1 && !AudioCutTiming.isTrimmed(plan.plannedSegments[0].actualRange, in: sourceRange),
             loudnormMeasurements: measurements
         )
 
@@ -482,7 +522,11 @@ public final class AudioConverterExporter: Sendable {
             totalSegments: 1
         ))
 
-        let report = try await verifier.verifyExport(tempURL: tempFinalURL, source: source, plan: plan)
+        try await AudioMuxerArguments.requireDecodableAudio(at: tempFinalURL, ffmpeg: ffmpeg, runner: runner)
+        let report = try await verifier.verifyExport(
+            tempURL: tempFinalURL, source: source, plan: plan,
+            expectedDurationOverride: CMTime(seconds: totalDurationSec, preferredTimescale: 1_000_000)
+        )
         let fileSize = report.fileSize
         let verified = report.verifiedMediaInfo
 
@@ -496,20 +540,7 @@ public final class AudioConverterExporter: Sendable {
             bytesWritten: fileSize
         ))
 
-        let finalVerified = MediaInfo(
-            url: plan.outputURL,
-            formatName: verified.formatName,
-            formatLongName: verified.formatLongName,
-            fileSize: fileSize,
-            startTime: verified.startTime,
-            duration: verified.duration,
-            bitRate: verified.bitRate,
-            videoStreams: verified.videoStreams,
-            audioStreams: verified.audioStreams,
-            auxiliaryStreams: verified.auxiliaryStreams,
-            chapters: verified.chapters,
-            metadata: verified.metadata
-        )
+        let finalVerified = verified.withURL(plan.outputURL)
 
         return ExportResult(
             outputURL: plan.outputURL,
@@ -525,8 +556,8 @@ public final class AudioConverterExporter: Sendable {
         sourceRange: CMTimeRange,
         streamIndices: [Int],
         settings: AudioConversionSettings,
-        sourceSampleRate: Int?,
-        coverArtIndex: Int?,
+        sourceSampleRates: [Int: Int],
+        coverArt: AuxiliaryStreamInfo?,
         hasLibVorbis: Bool,
         ffmpeg: URL,
         tempDir: URL,
@@ -542,12 +573,18 @@ public final class AudioConverterExporter: Sendable {
         for (idx, segment) in plan.plannedSegments.enumerated() {
             try Task.checkCancellation()
             let tempOut = tempDir.appendingPathComponent(String(format: "part_%04d.%@", idx, ext))
-            let segDurSec = max(0.001, segment.actualRange.duration.seconds)
+            let trackDurations = AudioCutTiming.decodedDurations(
+                segments: [segment], sourceRange: sourceRange, source: source,
+                streams: source.audioStreams.filter { streamIndices.contains($0.index) }
+            )
+            guard !trackDurations.values.contains(where: { $0 <= 0 }), let segDurSec = trackDurations.values.max() else {
+                throw StreamCopyExportError.invalidPlan("Segment \(idx + 1) has no samples for a selected audio track.")
+            }
             let baseFraction = Double(idx) / Double(total) * 0.92
             let sliceFraction = (1.0 / Double(total)) * 0.92
 
-            var measurements: LoudnormMeasurements? = nil
-            if settings.loudnessNormalization.enabled && segDurSec >= 3.0 {
+            var measurements: [Int: LoudnormMeasurements] = [:]
+            if settings.loudnessNormalization.enabled {
                 onProgress(ExportProgress(
                     fractionCompleted: baseFraction,
                     stageDescription: "Analyzing loudness for part \(idx + 1)/\(total)…",
@@ -559,7 +596,9 @@ public final class AudioConverterExporter: Sendable {
                     sourceURL: plan.sourceURL,
                     segments: [segment],
                     sourceStart: sourceRange.start,
-                    audioStreamIndices: [streamIndices[0]],
+                    audioStreamIndices: streamIndices,
+                    sourceSampleRates: sourceSampleRates,
+                    trackDurations: trackDurations,
                     settings: settings
                 )
             }
@@ -579,10 +618,12 @@ public final class AudioConverterExporter: Sendable {
                 sourceStart: sourceRange.start,
                 audioStreamIndices: streamIndices,
                 settings: settings,
-                sourceSampleRate: sourceSampleRate,
-                coverArtStreamIndex: coverArtIndex,
+                sourceSampleRates: sourceSampleRates,
+                trackDurations: trackDurations,
+                coverArt: coverArt,
                 stripMetadata: plan.stripMetadata,
                 hasLibVorbis: hasLibVorbis,
+                copyChapters: source.isAudioOnly && !AudioCutTiming.isTrimmed(segment.actualRange, in: sourceRange),
                 loudnormMeasurements: measurements
             )
 
@@ -601,11 +642,12 @@ public final class AudioConverterExporter: Sendable {
                 }
             }
 
+            try await AudioMuxerArguments.requireDecodableAudio(at: tempOut, ffmpeg: ffmpeg, runner: runner)
             let report = try await verifier.verifyExport(
                 tempURL: tempOut,
                 source: source,
                 plan: plan,
-                expectedDurationOverride: segment.actualRange.duration
+                expectedDurationOverride: CMTime(seconds: segDurSec, preferredTimescale: 1_000_000)
             )
             if firstVerified == nil {
                 firstVerified = report.verifiedMediaInfo
@@ -643,7 +685,7 @@ public final class AudioConverterExporter: Sendable {
         return ExportResult(
             outputURL: plan.outputFileURLs[0],
             outputURLs: plan.outputFileURLs,
-            verifiedMediaInfo: fallbackInfo,
+            verifiedMediaInfo: fallbackInfo.withURL(plan.outputFileURLs[0]),
             fileSize: totalSize
         )
     }
@@ -654,34 +696,35 @@ public final class AudioConverterExporter: Sendable {
         segments: [PlannedSegment],
         sourceStart: CMTime,
         audioStreamIndices: [Int],
+        sourceSampleRates: [Int: Int],
+        trackDurations: [Int: Double],
         settings: AudioConversionSettings
-    ) async throws -> LoudnormMeasurements? {
-        let built = Self.buildFilterComplex(
-            audioStreamIndices: audioStreamIndices,
-            segments: segments,
-            sourceStart: sourceStart,
-            settings: settings,
-            loudnormMeasurements: nil,
-            analysisMode: true
-        )
-        guard let firstLabel = built.outputLabels.first else { return nil }
-        let args = [
-            "-nostdin", "-hide_banner",
-            "-i", sourceURL.path,
-            "-filter_complex", built.filterComplex,
-            "-map", "[\(firstLabel)]",
-            "-f", "null", "-"
-        ]
-        do {
+    ) async throws -> [Int: LoudnormMeasurements] {
+        var measurements: [Int: LoudnormMeasurements] = [:]
+        for streamIndex in audioStreamIndices {
+            try Task.checkCancellation()
+            let built = Self.buildFilterComplex(
+                audioStreamIndices: [streamIndex],
+                segments: segments,
+                sourceStart: sourceStart,
+                settings: settings,
+                sourceSampleRates: sourceSampleRates,
+                trackDurations: trackDurations,
+                analysisMode: true
+            )
+            guard let label = built.outputLabels.first else { continue }
+            let args = [
+                "-nostdin", "-hide_banner", "-xerror",
+                "-i", sourceURL.path,
+                "-filter_complex", built.filterComplex,
+                "-map", "[\(label)]",
+                "-f", "null", "-"
+            ]
             let output = try await runner.run(executableURL: ffmpeg, arguments: args)
-            return LoudnormMeasurements.parse(fromFFmpegStderr: output.stderr)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch ProcessError.cancelled {
-            throw ProcessError.cancelled
-        } catch {
-            // Fall back cleanly to single-pass loudnorm if analysis pass fails
-            return nil
+            // Silence and clips shorter than the EBU measurement window can return
+            // non-finite statistics. Use dynamic normalization only for that track.
+            measurements[streamIndex] = LoudnormMeasurements.parse(fromFFmpegStderr: output.stderr)
         }
+        return measurements
     }
 }

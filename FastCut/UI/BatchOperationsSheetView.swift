@@ -238,11 +238,7 @@ struct BatchOperationsSheetView: View {
                         } else if model.audioConversion.format.isPCM {
                             Picker("Bit Depth", selection: $model.audioConversion.pcmBitDepth) {
                                 ForEach(AudioPCMBitDepth.allCases) { d in
-                                    if model.audioConversion.format == .aiff && d == .bit32Float {
-                                        EmptyView()
-                                    } else {
-                                        Text(d.displayName).tag(d)
-                                    }
+                                    Text(d.displayName).tag(d)
                                 }
                             }
                             .font(.system(size: 11))

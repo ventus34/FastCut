@@ -170,7 +170,8 @@ public final class DetectionCoordinator {
         operation: ExportOperation,
         mode: ExportMode,
         outputContainer: OutputContainer?,
-        ffmpegAvailable: Bool
+        ffmpegAvailable: Bool,
+        audioConversion: AudioConversionSettings? = nil
     ) {
         guard let result = pendingDetectionResult,
               result.kind == .silence,
@@ -192,7 +193,8 @@ public final class DetectionCoordinator {
             operation: operation,
             mode: mode,
             outputContainer: outputContainer,
-            ffmpegAvailable: ffmpegAvailable
+            ffmpegAvailable: ffmpegAvailable,
+            audioConversion: audioConversion
         )
     }
 
@@ -203,7 +205,8 @@ public final class DetectionCoordinator {
         operation: ExportOperation,
         mode: ExportMode,
         outputContainer: OutputContainer?,
-        ffmpegAvailable: Bool
+        ffmpegAvailable: Bool,
+        audioConversion: AudioConversionSettings? = nil
     ) {
         guard let session, pendingDetectionResult?.kind == .silence else {
             silenceSavings = nil
@@ -217,7 +220,8 @@ public final class DetectionCoordinator {
             operation: operation,
             mode: mode,
             outputContainer: outputContainer,
-            ffmpegAvailable: ffmpegAvailable
+            ffmpegAvailable: ffmpegAvailable,
+            audioConversion: audioConversion
         )
     }
 

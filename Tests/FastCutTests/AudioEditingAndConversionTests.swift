@@ -91,7 +91,7 @@ struct AudioEditingAndConversionTests {
         }
         _ = try await ProcessRunner().run(
             executableURL: ffmpeg,
-            arguments: ["-nostdin", "-hide_banner", "-v", "error", "-i", url.path, "-f", "null", "-"]
+            arguments: ["-nostdin", "-hide_banner", "-v", "error", "-xerror", "-i", url.path, "-f", "null", "-"]
         )
     }
 
@@ -179,7 +179,7 @@ struct AudioEditingAndConversionTests {
         _ = session.trimStart(to: CMTime(seconds: 2, preferredTimescale: 60_000))
         _ = session.trimEnd(to: CMTime(seconds: 8, preferredTimescale: 60_000))
 
-        // Lossless audio-only Stream Copy does NOT require keyframeIndex and preserves exact cut + cover art
+        // Audio Stream Copy uses audio packet boundaries instead of video keyframes.
         let copyPlan = ExportPlanner.makePlan(
             session: session,
             mediaInfo: info,
@@ -194,6 +194,7 @@ struct AudioEditingAndConversionTests {
         #expect(copyPlan.preserveCoverArt)
         #expect(copyPlan.containerExtension == "mp3")
         #expect(abs(copyPlan.plannedOutputDuration.seconds - 6.0) < 0.01)
+        #expect(copyPlan.warnings.contains { $0.code == "audio_packet_estimate" })
 
         // Opus conversion triggers cover art + 48 kHz + loudnorm + fade warnings
         let opusConv = AudioConversionSettings(
@@ -386,7 +387,7 @@ struct AudioEditingAndConversionTests {
             try await Self.verifyDecodesCleanly(outURL)
             #expect(result.verifiedMediaInfo.primaryAudio?.codecName == expectedCodec)
             #expect(result.verifiedMediaInfo.isAudioOnly)
-            if settings.format.supportsCoverArt && settings.preserveCoverArt && settings.format != .aiff {
+            if settings.format.supportsCoverArt && settings.preserveCoverArt {
                 #expect(result.verifiedMediaInfo.attachedPictureStream != nil, "Cover art missing for \(settings.format.displayName)")
             }
         }
@@ -491,6 +492,7 @@ struct AudioEditingAndConversionTests {
         #expect(goodPlan.canMerge)
         let result = try await StreamCopyMerger().merge(plan: goodPlan) { _ in }
         try await Self.verifyDecodesCleanly(outMerged)
+        #expect(result.verifiedMediaInfo.url == outMerged)
         #expect(result.verifiedMediaInfo.isAudioOnly)
         #expect(abs(result.verifiedMediaInfo.duration.seconds - 4.0) < 0.25)
     }
@@ -623,6 +625,54 @@ struct AudioEditingAndConversionTests {
 
     @MainActor
     @Test
+    func retryWithNewAudioFilenameKeepsFormatSampleRateAndChannels() async throws {
+        guard ToolLocator.locate("ffmpeg") != nil else { return }
+        let dir = try Self.makeTempDir("fastcut-retry-audio")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let input = dir.appendingPathComponent("input.wav")
+        try await Self.generateAudio(at: input, durationSec: 2, sampleRate: 44_100, channels: 2, codecArgs: ["-c:a", "pcm_s16le"])
+        let info = try await MediaProbe().probe(url: input)
+        let session = EditSession(sourceURL: input, duration: info.duration)
+        let settings = AudioConversionSettings(format: .wav, sampleRate: .hz48000, channels: .mono, pcmBitDepth: .bit24)
+        for operation in [ExportOperation.singleFile, .separateSegments] {
+            let output = operation == .singleFile
+                ? dir.appendingPathComponent("result.wav")
+                : dir.appendingPathComponent("parts", isDirectory: true)
+            let plan = ExportPlanner.makePlan(session: session, mediaInfo: info, keyframeIndex: nil,
+                                             outputURL: output, ffmpegAvailable: true, operation: operation,
+                                             mode: .audioConvert, segmentFilenameTemplate: "{name}_part{index}", audioConversion: settings)
+            #expect(plan.canExport)
+            let original = try #require(plan.outputFileURLs.first)
+            try FileManager.default.createDirectory(at: original.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let marker = Data("Protected".utf8)
+            try marker.write(to: original)
+            let descriptor = PersistedExportJobDescriptor.make(plan: plan, mediaInfo: info, sourceRange: session.sourceRange,
+                                                               session: session, protectExistingDestination: true, segmentFilenameTemplate: "{name}_part{index}")
+            let id = UUID()
+            let queueURL = dir.appendingPathComponent("queue-\(operation.rawValue).json")
+            PersistentQueueStore(storageURL: queueURL).save(PersistedQueueSnapshot(jobs: [
+                PersistedQueueJob(id: id, title: "Audio retry", createdAt: Date(), state: .queued, descriptor: .export(descriptor))
+            ]))
+            let queue = ExportJobQueue(storageURL: queueURL, autoStartRecoveredQueued: true, diskCache: nil)
+            for _ in 0..<100 where queue.hasActiveJobs { try await Task.sleep(for: .milliseconds(50)) }
+            #expect(queue.jobs.first?.failureReason == .destinationExists)
+            queue.retry(id: id, resolveNameConflict: true)
+            for _ in 0..<100 where queue.hasActiveJobs { try await Task.sleep(for: .milliseconds(50)) }
+            guard case .completed(let urls, _) = queue.jobs.first?.status, let newURL = urls.first else {
+                Issue.record("Audio retry failed: \(String(describing: queue.jobs.first?.status))")
+                continue
+            }
+            #expect(newURL != original)
+            #expect(try Data(contentsOf: original) == marker)
+            let result = try await MediaProbe().probe(url: newURL)
+            #expect(result.primaryAudio?.codecName == "pcm_s24le")
+            #expect(result.primaryAudio?.sampleRate == 48_000)
+            #expect(result.primaryAudio?.channels == 1)
+        }
+    }
+
+    @MainActor
+    @Test
     func continuousEngineLoadsAudioOnlyOpus() async throws {
         guard ToolLocator.locate("ffmpeg") != nil else { return }
         let tempDir = try Self.makeTempDir("fastcut-audio-play")
@@ -645,5 +695,453 @@ struct AudioEditingAndConversionTests {
         #expect(loaded)
         #expect(engine.status == .ready)
         engine.shutdown()
+    }
+
+    // MARK: - Audio review regressions
+
+    private static func runFFmpeg(_ arguments: [String]) async throws -> ProcessOutput {
+        let ffmpeg = try #require(ToolLocator.locate("ffmpeg"))
+        return try await ProcessRunner().run(
+            executableURL: ffmpeg, arguments: ["-nostdin", "-hide_banner", "-y", "-xerror"] + arguments
+        )
+    }
+
+    private static func decodedPCM(_ url: URL, codec: String = "pcm_s16le", muxer: String = "s16le") async throws -> Data {
+        try await runFFmpeg(["-v", "error", "-i", url.path, "-map", "0:a:0", "-c:a", codec, "-f", muxer, "-"]).stdout
+    }
+
+    private static func integratedLoudness(_ url: URL, audioTrack: Int = 0) async throws -> Double {
+        let log = try await runFFmpeg(["-i", url.path, "-map", "0:a:\(audioTrack)",
+                                       "-af", "loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json", "-f", "null", "-"])
+        let measurement = try #require(LoudnormMeasurements.parse(fromFFmpegStderr: log.stderr))
+        return try #require(Double(measurement.inputI))
+    }
+
+    private static func sampleRange(_ first: Int64, _ last: Int64, rate: Int32 = 48_000) -> CMTimeRange {
+        CMTimeRange(start: CMTime(value: first, timescale: rate), end: CMTime(value: last, timescale: rate))
+    }
+
+    @Test
+    func losslessPCMCutNeverIncludesAudioOutsideTheSelectedRange() async throws {
+        guard ToolLocator.locate("ffmpeg") != nil else { return }
+        let dir = try Self.makeTempDir("fastcut-pcm-boundary")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let input = dir.appendingPathComponent("speech.wav")
+        _ = try await Self.runFFmpeg([
+            "-v", "error", "-f", "lavfi", "-i",
+            "aevalsrc='if(lt(t,2.06),0,0.2*sin(2*PI*440*t))':s=48000:d=3",
+            "-ac", "2", "-c:a", "pcm_s16le", input.path
+        ])
+        let info = try await MediaProbe().probe(url: input)
+        var session = EditSession(sourceURL: input, duration: info.duration)
+        session.segments = [VideoSegment(sourceRange: Self.sampleRange(96_000, 98_400))]
+        let output = dir.appendingPathComponent("cut.wav")
+        let plan = ExportPlanner.makePlan(session: session, mediaInfo: info, keyframeIndex: nil,
+                                         outputURL: output, ffmpegAvailable: true)
+        #expect(plan.canExport)
+        #expect(plan.warnings.contains { $0.code == "audio_lossless_sample_trim" })
+        let result = try await StreamCopyExporter().export(plan: plan, sourceRange: session.sourceRange, sourceMediaInfo: info) { _ in }
+        let samples = try await Self.decodedPCM(output)
+        #expect(samples.count == 2_400 * 2 * MemoryLayout<Int16>.size)
+        #expect(samples.allSatisfy { $0 == 0 })
+        #expect(abs(result.verifiedMediaInfo.duration.seconds - 0.05) < 0.0001)
+    }
+
+    @Test
+    func flacSingleAndSeparateCutsPreserveSamplesBitDepthAndCoverArt() async throws {
+        guard ToolLocator.locate("ffmpeg") != nil else { return }
+        let dir = try Self.makeTempDir("fastcut-flac-samples")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cover = dir.appendingPathComponent("art.png")
+        try await Self.generateCoverArtPNG(at: cover)
+        let input = dir.appendingPathComponent("master.flac")
+        _ = try await Self.runFFmpeg([
+            "-v", "error", "-f", "lavfi", "-i", "aevalsrc=0.317123*sin(2*PI*731*t):s=48000:d=4",
+            "-i", cover.path, "-map", "0:a", "-map", "1:v",
+            "-c:a", "flac", "-sample_fmt", "s32", "-bits_per_raw_sample", "24",
+            "-c:v", "copy", "-disposition:v:0", "attached_pic", "-metadata", "title=Master", input.path
+        ])
+        let info = try await MediaProbe().probe(url: input)
+        #expect(info.primaryAudio?.bitDepth == 24)
+        let original = try await Self.decodedPCM(input, codec: "pcm_s32le", muxer: "s32le")
+        var session = EditSession(sourceURL: input, duration: info.duration)
+        let first = Self.sampleRange(48_034, 81_001)
+        let last = Self.sampleRange(123_456, 161_000)
+        session.segments = [VideoSegment(sourceRange: first)]
+        let exporter = StreamCopyExporter()
+
+        let output = dir.appendingPathComponent("trim.flac")
+        let plan = ExportPlanner.makePlan(session: session, mediaInfo: info, keyframeIndex: nil,
+                                         outputURL: output, ffmpegAvailable: true)
+        let result = try await exporter.export(plan: plan, sourceRange: session.sourceRange, sourceMediaInfo: info) { _ in }
+        #expect(result.verifiedMediaInfo.primaryAudio?.bitDepth == 24)
+        #expect(result.verifiedMediaInfo.attachedPictureStream != nil)
+        #expect(result.verifiedMediaInfo.metadata.title == "Master")
+        let expectedFirst = original.subdata(in: (48_034 * 4)..<(81_001 * 4))
+        let expectedLast = original.subdata(in: (123_456 * 4)..<(161_000 * 4))
+        #expect(try await Self.decodedPCM(output, codec: "pcm_s32le", muxer: "s32le") == expectedFirst)
+
+        session.segments = [VideoSegment(sourceRange: first), VideoSegment(sourceRange: last)]
+        let parts = dir.appendingPathComponent("parts", isDirectory: true)
+        let partsPlan = ExportPlanner.makePlan(session: session, mediaInfo: info, keyframeIndex: nil,
+                                              outputURL: parts, ffmpegAvailable: true, operation: .separateSegments)
+        let separate = try await exporter.export(plan: partsPlan, sourceRange: session.sourceRange, sourceMediaInfo: info) { _ in }
+        #expect(separate.outputURLs.count == 2)
+        #expect(separate.verifiedMediaInfo.url == separate.outputURLs[0])
+        for (url, expected) in zip(separate.outputURLs, [expectedFirst, expectedLast]) {
+            let part = try await MediaProbe().probe(url: url)
+            #expect(part.attachedPictureStream != nil)
+            #expect(part.primaryAudio?.bitDepth == 24)
+            #expect(try await Self.decodedPCM(url, codec: "pcm_s32le", muxer: "s32le") == expected)
+        }
+
+        let joined = dir.appendingPathComponent("joined.flac")
+        let joinPlan = ExportPlanner.makePlan(session: session, mediaInfo: info, keyframeIndex: nil, outputURL: joined, ffmpegAvailable: true)
+        _ = try await exporter.export(plan: joinPlan, sourceRange: session.sourceRange, sourceMediaInfo: info) { _ in }
+        #expect(try await Self.decodedPCM(joined, codec: "pcm_s32le", muxer: "s32le") == expectedFirst + expectedLast)
+
+        var clips: [MergeClip] = []
+        for url in separate.outputURLs {
+            clips.append(MergeClip(url: url, mediaInfo: try await MediaProbe().probe(url: url)))
+        }
+        let merged = dir.appendingPathComponent("merged.flac")
+        let mergePlan = MergePlanner.makePlan(clips: clips, outputURL: merged, ffmpegAvailable: true)
+        #expect(mergePlan.canMerge)
+        let mergeResult = try await StreamCopyMerger().merge(plan: mergePlan) { _ in }
+        #expect(mergeResult.verifiedMediaInfo.primaryAudio?.bitDepth == 24)
+        #expect(try await Self.decodedPCM(merged, codec: "pcm_s32le", muxer: "s32le") == expectedFirst + expectedLast)
+    }
+
+    @Test
+    func compressedAudioCutsHaveInwardPacketBoundariesAndRetainArtwork() async throws {
+        guard ToolLocator.locate("ffmpeg") != nil else { return }
+        let dir = try Self.makeTempDir("fastcut-cover-packet")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cover = dir.appendingPathComponent("art.png")
+        try await Self.generateCoverArtPNG(at: cover)
+        for (ext, codec) in [("mp3", "libmp3lame"), ("m4a", "aac")] {
+            let input = dir.appendingPathComponent("cover.\(ext)")
+            try await Self.generateAudio(at: input, durationSec: 4, sampleRate: 48_000,
+                                         codecArgs: ["-c:a", codec], coverArtURL: cover, metadata: ["title": "Keep me"])
+            let info = try await MediaProbe().probe(url: input)
+            var session = EditSession(sourceURL: input, duration: info.duration)
+            session.segments = [VideoSegment(sourceRange: Self.sampleRange(48_123, 123_345))]
+            let output = dir.appendingPathComponent("trimmed.\(ext)")
+            let plan = ExportPlanner.makePlan(session: session, mediaInfo: info, keyframeIndex: nil, outputURL: output, ffmpegAvailable: true)
+            let segment = try #require(plan.plannedSegments.first)
+            #expect(plan.canExport)
+            #expect(segment.actualRange.start >= segment.requestedRange.start)
+            #expect(segment.actualRange.end <= segment.requestedRange.end)
+            #expect(plan.hasBoundaryShifts)
+            #expect(plan.warnings.contains { $0.code == "audio_packet_boundaries" })
+            let result = try await StreamCopyExporter().export(plan: plan, sourceRange: session.sourceRange, sourceMediaInfo: info) { _ in }
+            #expect(result.verifiedMediaInfo.attachedPictureStream != nil)
+            #expect(result.verifiedMediaInfo.metadata.title == "Keep me")
+            try await Self.verifyDecodesCleanly(output)
+        }
+    }
+
+    @Test
+    func rawAudioDurationUsesPacketsAndMP3TailKeepsValidDelayMetadata() async throws {
+        guard ToolLocator.locate("ffmpeg") != nil else { return }
+        let dir = try Self.makeTempDir("fastcut-raw-audio")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let aac = dir.appendingPathComponent("variable.aac")
+        // VBR ADTS has no reliable duration header.
+        try await Self.generateAudio(at: aac, durationSec: 5, sampleRate: 48_000, channels: 1, codecArgs: ["-c:a", "aac", "-q:a", "1.5"])
+        let aacInfo = try await MediaProbe().probe(url: aac)
+        let decodedAAC = try await Self.decodedPCM(aac)
+        let decodedSeconds = Double(decodedAAC.count) / 2 / 48_000
+        #expect(abs(aacInfo.duration.seconds - decodedSeconds) < 0.001)
+        let aacSession = EditSession(sourceURL: aac, duration: aacInfo.duration)
+        let remuxed = dir.appendingPathComponent("whole.m4a")
+        let aacPlan = ExportPlanner.makePlan(session: aacSession, mediaInfo: aacInfo, keyframeIndex: nil,
+                                            outputURL: remuxed, ffmpegAvailable: true)
+        _ = try await StreamCopyExporter().export(plan: aacPlan, sourceRange: aacSession.sourceRange, sourceMediaInfo: aacInfo) { _ in }
+        #expect(try await Self.decodedPCM(remuxed) == decodedAAC)
+        var trimmedAAC = aacSession
+        trimmedAAC.segments = [VideoSegment(sourceRange: Self.sampleRange(24_123, 96_123))]
+        let trimmedOutput = dir.appendingPathComponent("aac-trim.m4a")
+        let trimPlan = ExportPlanner.makePlan(session: trimmedAAC, mediaInfo: aacInfo, keyframeIndex: nil,
+                                             outputURL: trimmedOutput, ffmpegAvailable: true)
+        let trimmedResult = try await StreamCopyExporter().export(plan: trimPlan, sourceRange: aacSession.sourceRange, sourceMediaInfo: aacInfo) { _ in }
+        #expect(abs(trimmedResult.verifiedMediaInfo.duration.seconds - trimPlan.plannedOutputDuration.seconds) < 0.01)
+
+        // Recreate a source with both initial delay and final padding.
+        let mp3 = dir.appendingPathComponent("padded.mp3")
+        _ = try await Self.runFFmpeg(["-v", "error", "-i", aac.path, "-c:a", "libmp3lame", mp3.path])
+        let info = try await MediaProbe().probe(url: mp3)
+        var session = EditSession(sourceURL: mp3, duration: info.duration)
+        session.segments = [VideoSegment(sourceRange: CMTimeRange(
+            start: CMTime(seconds: 3.1, preferredTimescale: 60_000), end: session.sourceRange.end
+        ))]
+        let output = dir.appendingPathComponent("tail.mp3")
+        let plan = ExportPlanner.makePlan(session: session, mediaInfo: info, keyframeIndex: nil, outputURL: output, ffmpegAvailable: true)
+        #expect(plan.canExport)
+        let result = try await StreamCopyExporter().export(plan: plan, sourceRange: session.sourceRange, sourceMediaInfo: info) { _ in }
+        #expect(abs(result.verifiedMediaInfo.duration.seconds - plan.plannedOutputDuration.seconds) < 0.035)
+        try await Self.verifyDecodesCleanly(output)
+
+        let eac3 = dir.appendingPathComponent("source.eac3")
+        try await Self.generateAudio(at: eac3, durationSec: 3, sampleRate: 48_000, channels: 2, codecArgs: ["-c:a", "eac3"])
+        let eac3Info = try await MediaProbe().probe(url: eac3)
+        #expect(AudioExtractContainer.preferred(for: eac3Info.audioStreams) == .eac3)
+        var eac3Session = EditSession(sourceURL: eac3, duration: eac3Info.duration)
+        eac3Session.segments = [VideoSegment(sourceRange: Self.sampleRange(24_123, 96_123))]
+        let eac3Output = dir.appendingPathComponent("trim.eac3")
+        let eac3Plan = ExportPlanner.makePlan(session: eac3Session, mediaInfo: eac3Info, keyframeIndex: nil,
+                                             outputURL: eac3Output, ffmpegAvailable: true)
+        let eac3Result = try await StreamCopyExporter().export(plan: eac3Plan, sourceRange: eac3Session.sourceRange, sourceMediaInfo: eac3Info) { _ in }
+        #expect(eac3Result.verifiedMediaInfo.primaryAudio?.codecName == "eac3")
+    }
+
+    @Test
+    func audioMergeRejectsDifferentBitDepthAndTimeBasesAndDetectsShortenedOutput() async throws {
+        guard ToolLocator.locate("ffmpeg") != nil else { return }
+        let dir = try Self.makeTempDir("fastcut-incompatible-audio-merge")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let source = dir.appendingPathComponent("long.flac")
+        let tail = dir.appendingPathComponent("tail.flac")
+        try await Self.generateAudio(at: source, durationSec: 4, sampleRate: 48_000, channels: 1, codecArgs: ["-c:a", "flac"])
+        try await Self.generateAudio(at: tail, durationSec: 0.2, frequency: 890, sampleRate: 48_000,
+                                     channels: 1, codecArgs: ["-c:a", "flac", "-sample_fmt", "s32", "-bits_per_raw_sample", "24"])
+        let probe = MediaProbe()
+        let reference = try await probe.probe(url: source)
+        let tailInfo = try await probe.probe(url: tail)
+        let target = dir.appendingPathComponent("merged.flac")
+        let clips = [MergeClip(url: source, mediaInfo: reference), MergeClip(url: tail, mediaInfo: tailInfo)]
+        let mismatch = MergePlanner.makePlan(clips: clips, outputURL: target, ffmpegAvailable: true)
+        #expect(!mismatch.canMerge)
+        #expect(mismatch.blockingIssues.contains { $0.message.contains("bit depth") })
+        let missingTail = ExportVerifier.compareMerge(reference: reference, output: reference, plan: mismatch, fileSize: 1_000)
+        #expect(!missingTail.isValid)
+        #expect(missingTail.fatalIssues.contains { $0.field == "Merged duration" })
+        #expect(!FileManager.default.fileExists(atPath: target.path))
+
+        let aac = dir.appendingPathComponent("track.m4a")
+        let mka = dir.appendingPathComponent("track.mka")
+        _ = try await Self.runFFmpeg(["-v", "error", "-i", source.path, "-c:a", "aac", aac.path])
+        _ = try await Self.runFFmpeg(["-v", "error", "-i", aac.path, "-c:a", "copy", mka.path])
+        let aacInfo = try await probe.probe(url: aac)
+        let mkaInfo = try await probe.probe(url: mka)
+        let timeBaseMismatch = MergePlanner.makePlan(clips: [MergeClip(url: aac, mediaInfo: aacInfo),
+                                                            MergeClip(url: mka, mediaInfo: mkaInfo)],
+                                                     outputURL: dir.appendingPathComponent("merged.m4a"), ffmpegAvailable: true)
+        #expect(!timeBaseMismatch.canMerge)
+        #expect(timeBaseMismatch.blockingIssues.contains { $0.message.contains("time base") })
+    }
+
+    @Test
+    func loudnessNormalizationUsesIndependentTracksAndTheirOwnSampleRates() async throws {
+        guard ToolLocator.locate("ffmpeg") != nil else { return }
+        let dir = try Self.makeTempDir("fastcut-track-normalization")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let source = dir.appendingPathComponent("different.mka")
+        _ = try await Self.runFFmpeg([
+            "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=8",
+            "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=44100:duration=8",
+            "-filter_complex", "[1:a]volume=-14dB[quiet]",
+            "-map", "0:a", "-map", "[quiet]", "-c:a", "flac", source.path
+        ])
+        let info = try await MediaProbe().probe(url: source)
+        var session = EditSession(sourceURL: source, duration: info.duration)
+        let settings = AudioConversionSettings(format: .aac, bitrateKbps: 128,
+                                               loudnessNormalization: .init(enabled: true))
+        let converter = AudioConverterExporter()
+        let output = dir.appendingPathComponent("normalized.m4a")
+        let plan = ExportPlanner.makePlan(session: session, mediaInfo: info, keyframeIndex: nil, outputURL: output,
+                                         ffmpegAvailable: true, mode: .audioConvert, audioConversion: settings)
+        let result = try await converter.export(plan: plan, sourceRange: session.sourceRange, sourceMediaInfo: info) { _ in }
+        #expect(result.verifiedMediaInfo.audioStreams.map(\.sampleRate) == [48_000, 44_100])
+        for track in 0..<2 {
+            #expect(abs(try await Self.integratedLoudness(output, audioTrack: track) + 16) < 0.7)
+        }
+
+        session.segments = [VideoSegment(sourceRange: Self.sampleRange(48_000, 240_000))]
+        let parts = dir.appendingPathComponent("normalized-parts", isDirectory: true)
+        let partsPlan = ExportPlanner.makePlan(session: session, mediaInfo: info, keyframeIndex: nil, outputURL: parts,
+                                              ffmpegAvailable: true, operation: .separateSegments, mode: .audioConvert, audioConversion: settings)
+        let partResult = try await converter.export(plan: partsPlan, sourceRange: session.sourceRange, sourceMediaInfo: info) { _ in }
+        #expect(partResult.verifiedMediaInfo.audioStreams.map(\.sampleRate) == [48_000, 44_100])
+        for track in 0..<2 {
+            #expect(abs(try await Self.integratedLoudness(partResult.outputURL, audioTrack: track) + 16) < 0.7)
+        }
+    }
+
+    @Test
+    func downmixIsAppliedBeforeLoudnessAnalysisAndEncoding() async throws {
+        guard ToolLocator.locate("ffmpeg") != nil else { return }
+        let dir = try Self.makeTempDir("fastcut-downmix-normalization")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let source = dir.appendingPathComponent("stereo.wav")
+        try await Self.generateAudio(at: source, durationSec: 6, sampleRate: 48_000, channels: 2, codecArgs: ["-c:a", "pcm_s16le"])
+        let info = try await MediaProbe().probe(url: source)
+        let session = EditSession(sourceURL: source, duration: info.duration)
+        let output = dir.appendingPathComponent("mono.wav")
+        let settings = AudioConversionSettings(format: .wav, sampleRate: .hz44100, channels: .mono,
+                                               loudnessNormalization: .init(enabled: true))
+        let plan = ExportPlanner.makePlan(session: session, mediaInfo: info, keyframeIndex: nil, outputURL: output,
+                                         ffmpegAvailable: true, mode: .audioConvert, audioConversion: settings)
+        let result = try await AudioConverterExporter().export(plan: plan, sourceRange: session.sourceRange, sourceMediaInfo: info) { _ in }
+        #expect(result.verifiedMediaInfo.primaryAudio?.channels == 1)
+        #expect(result.verifiedMediaInfo.primaryAudio?.sampleRate == 44_100)
+        #expect(abs(try await Self.integratedLoudness(output) + 16) < 0.3)
+    }
+
+    @Test
+    func videoExtractionHandlesAudioThatCoversOnlyPartOfItsTimeline() async throws {
+        guard ToolLocator.locate("ffmpeg") != nil else { return }
+        let dir = try Self.makeTempDir("fastcut-delayed-audio")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let source = dir.appendingPathComponent("clip.mp4")
+        _ = try await Self.runFFmpeg([
+            "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=64x64:r=10:d=6",
+            "-itsoffset", "1.5", "-f", "lavfi", "-i", "sine=r=48000:d=3",
+            "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-c:a", "aac", source.path
+        ])
+        let info = try await MediaProbe().probe(url: source)
+        let session = EditSession(sourceURL: source, duration: info.duration)
+        let copied = dir.appendingPathComponent("audio.m4a")
+        let copyPlan = ExportPlanner.makePlan(session: session, mediaInfo: info, keyframeIndex: nil, outputURL: copied,
+                                             ffmpegAvailable: true, operation: .extractAudio)
+        #expect(copyPlan.canExport)
+        #expect(abs(copyPlan.plannedOutputDuration.seconds - 3.02) < 0.05)
+        let copyResult = try await StreamCopyExporter().export(plan: copyPlan, sourceRange: session.sourceRange, sourceMediaInfo: info) { _ in }
+        #expect(abs(copyResult.verifiedMediaInfo.duration.seconds - 3.02) < 0.05)
+        let converted = dir.appendingPathComponent("audio.wav")
+        let plan = ExportPlanner.makePlan(session: session, mediaInfo: info, keyframeIndex: nil, outputURL: converted,
+                                         ffmpegAvailable: true, operation: .extractAudio, mode: .audioConvert,
+                                         audioConversion: .init(format: .wav, fadeOutSeconds: 0.2))
+        let result = try await AudioConverterExporter().export(plan: plan, sourceRange: session.sourceRange, sourceMediaInfo: info) { _ in }
+        #expect(abs(result.verifiedMediaInfo.duration.seconds - 3.02) < 0.05)
+    }
+
+    @Test
+    func opusExposes48kDecodeClockAtBothLowerEncodingRates() async throws {
+        guard ToolLocator.locate("ffmpeg") != nil else { return }
+        let dir = try Self.makeTempDir("fastcut-opus-clock")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let source = dir.appendingPathComponent("speech.wav")
+        try await Self.generateAudio(at: source, durationSec: 2, sampleRate: 16_000, channels: 1, codecArgs: ["-c:a", "pcm_s16le"])
+        let info = try await MediaProbe().probe(url: source)
+        let session = EditSession(sourceURL: source, duration: info.duration)
+        for option in [AudioSampleRateOption.hz16000, .hz24000, .source] {
+            let settings = AudioConversionSettings(format: .opus, bitrateKbps: 96, sampleRate: option)
+            let output = dir.appendingPathComponent("speech-\(option.rawValue).opus")
+            let plan = ExportPlanner.makePlan(session: session, mediaInfo: info, keyframeIndex: nil, outputURL: output,
+                                             ffmpegAvailable: true, mode: .audioConvert, audioConversion: settings)
+            #expect(plan.canExport)
+            let result = try await AudioConverterExporter().export(plan: plan, sourceRange: session.sourceRange, sourceMediaInfo: info) { _ in }
+            #expect(result.verifiedMediaInfo.primaryAudio?.sampleRate == 48_000)
+            #expect(abs(result.verifiedMediaInfo.duration.seconds - 2) < 0.03)
+        }
+        let opus = dir.appendingPathComponent("speech-16000.opus")
+        let opusInfo = try await MediaProbe().probe(url: opus)
+        let opusSession = EditSession(sourceURL: opus, duration: opusInfo.duration)
+        let wav = dir.appendingPathComponent("decoded.wav")
+        let wavPlan = ExportPlanner.makePlan(session: opusSession, mediaInfo: opusInfo, keyframeIndex: nil,
+                                            outputURL: wav, ffmpegAvailable: true, mode: .audioConvert, audioConversion: .init(format: .wav))
+        let decoded = try await AudioConverterExporter().export(plan: wavPlan, sourceRange: opusSession.sourceRange, sourceMediaInfo: opusInfo) { _ in }
+        #expect(abs(decoded.verifiedMediaInfo.duration.seconds - 2) < 0.001)
+        #expect(decoded.verifiedMediaInfo.primaryAudio?.sampleRate == 48_000)
+    }
+
+    @Test
+    func encoderAndContainerIncompatibilitiesBlockBeforeEncoding() {
+        let source = URL(fileURLWithPath: "/tmp/encoder-validation.mka")
+        let audio = AudioStreamInfo(index: 0, codecName: "flac", sampleRate: 48_000, channels: 1)
+        let second = AudioStreamInfo(index: 1, codecName: "flac", sampleRate: 48_000, channels: 2)
+        let info = MediaInfo(url: source, formatName: "matroska", duration: CMTime(value: 4, timescale: 1),
+                             videoStreams: [], audioStreams: [audio, second])
+        var session = EditSession(sourceURL: source, duration: info.duration)
+        for format in [AudioOutputFormat.mp3, .flac, .wav, .aiff] {
+            let plan = ExportPlanner.makePlan(session: session, mediaInfo: info, keyframeIndex: nil,
+                                             outputURL: URL(fileURLWithPath: "/tmp/result.\(format.fileExtension)"),
+                                             ffmpegAvailable: true, mode: .audioConvert, audioConversion: .init(format: format))
+            #expect(!plan.canExport)
+            #expect(plan.blockingIssues.contains { $0.message.contains("one audio track") })
+        }
+        session.selectedAudioStreamIndices = [audio.index]
+        let unsupportedRate = ExportPlanner.makePlan(session: session, mediaInfo: info, keyframeIndex: nil,
+                                                     outputURL: URL(fileURLWithPath: "/tmp/result.mp3"), ffmpegAvailable: true,
+                                                     mode: .audioConvert, audioConversion: .init(format: .mp3, sampleRate: .hz96000))
+        #expect(!unsupportedRate.canExport)
+        #expect(unsupportedRate.blockingIssues.contains { $0.message.contains("96 kHz") })
+        let highBitrate = AudioConversionSettings(format: .mp3, bitrateKbps: 192, sampleRate: .hz16000)
+        #expect(highBitrate.validationErrors(for: [audio], encoders: ["libmp3lame"]).contains { $0.contains("192 kbps") })
+        let vorbis = AudioConversionSettings(format: .ogg)
+        #expect(!vorbis.validationErrors(for: [audio], encoders: ["vorbis"]).isEmpty)
+        #expect(vorbis.validationErrors(for: [audio], encoders: ["libvorbis"]).isEmpty)
+        #expect(vorbis.validationErrors(for: [second], encoders: ["vorbis"]).isEmpty)
+    }
+
+    @Test
+    func audioStreamMetadataIsPreservedOrStrippedAccordingToSettings() async throws {
+        guard ToolLocator.locate("ffmpeg") != nil else { return }
+        let dir = try Self.makeTempDir("fastcut-audio-track-tags")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let input = dir.appendingPathComponent("tags.opus")
+        try await Self.generateAudio(at: input, durationSec: 2, sampleRate: 48_000,
+                                     codecArgs: ["-c:a", "libopus"], metadata: ["title": "A track", "artist": "An artist"])
+        let info = try await MediaProbe().probe(url: input)
+        #expect(info.metadata.artist == "An artist")
+        #expect(info.metadata.title == "A track")
+        var session = EditSession(sourceURL: input, duration: info.duration)
+        let output = dir.appendingPathComponent("tags.mp3")
+        let plan = ExportPlanner.makePlan(session: session, mediaInfo: info, keyframeIndex: nil, outputURL: output,
+                                         ffmpegAvailable: true, mode: .audioConvert, audioConversion: .init(format: .mp3))
+        let converted = try await AudioConverterExporter().export(plan: plan, sourceRange: session.sourceRange, sourceMediaInfo: info) { _ in }
+        #expect(converted.verifiedMediaInfo.metadata.artist == "An artist")
+        #expect(converted.verifiedMediaInfo.metadata.title == "A track")
+        session.stripMetadata = true
+        let clean = dir.appendingPathComponent("clean.opus")
+        let cleanPlan = ExportPlanner.makePlan(session: session, mediaInfo: info, keyframeIndex: nil, outputURL: clean, ffmpegAvailable: true)
+        let stripped = try await StreamCopyExporter().export(plan: cleanPlan, sourceRange: session.sourceRange, sourceMediaInfo: info) { _ in }
+        #expect(stripped.verifiedMediaInfo.metadata.isEmpty)
+    }
+
+    @MainActor
+    @Test
+    func playbackControllerRestoresAudioClockAfterNativeLoadAndOnReload() async throws {
+        guard ToolLocator.locate("ffmpeg") != nil else { return }
+        let dir = try Self.makeTempDir("fastcut-audio-clock")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let input = dir.appendingPathComponent("short.opus")
+        try await Self.generateAudio(at: input, durationSec: 0.7, sampleRate: 48_000, channels: 2, codecArgs: ["-c:a", "libopus"])
+        let info = try await MediaProbe().probe(url: input)
+        let controller = PlaybackController()
+        controller.isMuted = true
+        defer { controller.shutdown() }
+        for _ in 0..<2 {
+            controller.load(url: input)
+            let ready = await controller.loadContinuousFFmpeg(mediaInfo: info, audioStreamIndex: info.primaryAudio?.index)
+            #expect(ready)
+            controller.play()
+            for _ in 0..<40 where controller.isPlaying {
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            #expect(controller.currentTime.seconds > 0.6)
+            #expect(!controller.isPlaying)
+        }
+    }
+
+    @MainActor
+    @Test
+    func audioOverviewWaveformRemainsCompleteWhenTimelineZooms() async throws {
+        guard ToolLocator.locate("ffmpeg") != nil else { return }
+        let dir = try Self.makeTempDir("fastcut-audio-overview")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let input = dir.appendingPathComponent("song.wav")
+        try await Self.generateAudio(at: input, durationSec: 8, codecArgs: ["-c:a", "pcm_s16le"])
+        let info = try await MediaProbe().probe(url: input)
+        let timeline = TimelineCoordinator(diskCache: nil)
+        defer { timeline.reset() }
+        timeline.scheduleWaveform(for: input, audioStreamIndex: 0, duration: info.duration)
+        for _ in 0..<100 where timeline.isGeneratingWaveform { try await Task.sleep(for: .milliseconds(30)) }
+        let overview = timeline.overviewWaveformPeaks
+        #expect(!overview.isEmpty)
+        timeline.setZoom(32, url: input, duration: info.duration, audioStreamIndex: 0, isNativelyPlayable: true)
+        #expect(timeline.activeWaveformRange.duration.seconds < info.duration.seconds / 8)
+        #expect(timeline.overviewWaveformPeaks == overview)
     }
 }

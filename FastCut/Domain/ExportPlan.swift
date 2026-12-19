@@ -260,6 +260,8 @@ public enum ExportBlockingIssue: Equatable, Sendable {
     case unsupportedCodec(String)
     case incompatibleStreamForContainer(streamType: String, codec: String, container: String)
     case noAudioStreamsSelected
+    case audioSettingsUnsupported(String)
+    case audioCutUnavailable(String)
     case smartCutUnsupported(String)
     case externalTrackUnsupported(String)
 
@@ -287,6 +289,8 @@ public enum ExportBlockingIssue: Equatable, Sendable {
             return "\(streamType.capitalized) codec “\(codec)” cannot be stream-copied into \(container.uppercased())."
         case .noAudioStreamsSelected:
             return "No audio streams are available or selected for audio extraction."
+        case .audioSettingsUnsupported(let reason), .audioCutUnavailable(let reason):
+            return reason
         case .smartCutUnsupported(let reason):
             return "Experimental Smart Cut unavailable: \(reason)"
         case .externalTrackUnsupported(let reason):
@@ -316,6 +320,10 @@ public enum ExportBlockingIssue: Equatable, Sendable {
             return "Switch the output container (for example MKV) or deselect the incompatible track."
         case .noAudioStreamsSelected:
             return "Select at least one audio stream or use a source file with audio."
+        case .audioSettingsUnsupported:
+            return "Adjust the audio format, sample rate, channel count or selected tracks."
+        case .audioCutUnavailable:
+            return "Extend the kept range or choose Convert Audio for sample-level cuts."
         case .smartCutUnsupported:
             return "Use lossless Stream Copy mode instead."
         case .externalTrackUnsupported:

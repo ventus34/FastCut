@@ -48,7 +48,9 @@ public struct ExportVerifier: Sendable {
         source: MediaInfo,
         plan: ExportPlan,
         expectedDurationOverride: CMTime? = nil,
-        expectedSubtitles: [AuxiliaryStreamInfo]? = nil
+        expectedSubtitles: [AuxiliaryStreamInfo]? = nil,
+        expectedCoverArtOverride: Bool? = nil,
+        audioSegmentCount: Int? = nil
     ) async throws -> ExportVerificationReport {
         let attributes = try FileManager.default.attributesOfItem(atPath: tempURL.path)
         let fileSize = (attributes[.size] as? NSNumber)?.int64Value ?? 0
@@ -56,14 +58,16 @@ public struct ExportVerifier: Sendable {
             throw StreamCopyExportError.verificationFailed("Generated file is empty.")
         }
 
-        let outputInfo = try await probe.probe(url: tempURL)
+        let outputInfo = try await probe.probe(url: tempURL, includeAudioPackets: false)
         let report = Self.compare(
             source: source,
             output: outputInfo,
             plan: plan,
             fileSize: fileSize,
             expectedDurationOverride: expectedDurationOverride,
-            expectedSubtitles: expectedSubtitles
+            expectedSubtitles: expectedSubtitles,
+            expectedCoverArtOverride: expectedCoverArtOverride,
+            audioSegmentCount: audioSegmentCount
         )
         if !report.isValid {
             throw StreamCopyExportError.verificationFailed(report.summary)
@@ -82,7 +86,7 @@ public struct ExportVerifier: Sendable {
             throw StreamCopyExportError.verificationFailed("Merged output file is empty.")
         }
 
-        let outputInfo = try await probe.probe(url: tempURL)
+        let outputInfo = try await probe.probe(url: tempURL, includeAudioPackets: false)
         let report = Self.compareMerge(
             reference: reference,
             output: outputInfo,
@@ -101,7 +105,9 @@ public struct ExportVerifier: Sendable {
         plan: ExportPlan,
         fileSize: Int64,
         expectedDurationOverride: CMTime? = nil,
-        expectedSubtitles: [AuxiliaryStreamInfo]? = nil
+        expectedSubtitles: [AuxiliaryStreamInfo]? = nil,
+        expectedCoverArtOverride: Bool? = nil,
+        audioSegmentCount: Int? = nil
     ) -> ExportVerificationReport {
         var issues: [ExportVerificationIssue] = []
 
@@ -171,6 +177,14 @@ public struct ExportVerifier: Sendable {
                     actual: "\(output.videoStreams.count) stream(s)"
                 ))
             }
+            let expectsCover = expectedCoverArtOverride ?? plan.preserveCoverArt
+            if expectsCover != (output.attachedPictureStream != nil) {
+                issues.append(ExportVerificationIssue(
+                    field: "Cover art",
+                    expected: expectsCover ? "present" : "absent",
+                    actual: output.attachedPictureStream != nil ? "present" : "absent"
+                ))
+            }
         }
 
         if let expectedSubtitles, plan.externalSubtitleURL == nil {
@@ -220,7 +234,7 @@ public struct ExportVerifier: Sendable {
                         actual: actualAudio.codecName
                     ))
                 }
-                if let expRate = conv.resolvedSampleRate(sourceRate: expectedAudio.sampleRate),
+                if let expRate = conv.expectedDecodedSampleRate(sourceRate: expectedAudio.sampleRate),
                    let actRate = actualAudio.sampleRate,
                    expRate != actRate {
                     issues.append(ExportVerificationIssue(
@@ -261,6 +275,11 @@ public struct ExportVerifier: Sendable {
                         actual: "\(actCh)"
                     ))
                 }
+                if isAudioOnlyOutput, let depth = expectedAudio.bitDepth, expectedAudio.supportsLosslessSampleTrimming,
+                   let actualDepth = actualAudio.bitDepth, actualDepth < depth {
+                    issues.append(ExportVerificationIssue(field: "Audio #\(idx + 1) bit depth",
+                                                          expected: "at least \(depth)", actual: "\(actualDepth)"))
+                }
             }
         }
 
@@ -274,7 +293,11 @@ public struct ExportVerifier: Sendable {
                     actual: "00:00:00.000"
                 ))
             } else {
-                let toleranceSec = max(0.75, targetDuration.seconds * 0.2)
+                let count = audioSegmentCount ?? (plan.requiresConcatenation ? plan.plannedSegments.count : 1)
+                let durationStreams = output.audioStreams + (plan.mode == .audioConvert ? expectedAudioStreams : [])
+                let toleranceSec = isAudioOnlyOutput
+                    ? audioDurationTolerance(streams: durationStreams, segmentCount: count)
+                    : max(0.75, targetDuration.seconds * 0.2)
                 let diff = abs(output.duration.seconds - targetDuration.seconds)
                 if diff > toleranceSec {
                     issues.append(ExportVerificationIssue(
@@ -344,12 +367,31 @@ public struct ExportVerifier: Sendable {
                 if let expCh = refA.channels, let actCh = outA.channels, expCh != actCh {
                     issues.append(ExportVerificationIssue(field: "Audio #\(idx + 1) channels", expected: "\(expCh)", actual: "\(actCh)"))
                 }
+                if reference.isAudioOnly, refA.supportsLosslessSampleTrimming, let depth = refA.bitDepth,
+                   let actualDepth = outA.bitDepth, actualDepth < depth {
+                    issues.append(ExportVerificationIssue(field: "Audio #\(idx + 1) bit depth",
+                                                          expected: "at least \(depth)", actual: "\(actualDepth)"))
+                }
+                if reference.isAudioOnly, let resultDuration = outA.duration,
+                   plan.clips.allSatisfy({ $0.mediaInfo?.audioStreams.indices.contains(idx) == true && $0.mediaInfo?.audioStreams[idx].duration != nil }) {
+                    let expectedDuration = plan.clips.compactMap { $0.mediaInfo?.audioStreams[idx].duration }
+                        .reduce(CMTime.zero, CMTimeAdd)
+                    if abs(resultDuration.seconds - expectedDuration.seconds) > audioDurationTolerance(streams: [outA], segmentCount: plan.clips.count) {
+                        issues.append(ExportVerificationIssue(
+                            field: "Audio #\(idx + 1) merged duration",
+                            expected: TimeFormatting.formatTimecode(expectedDuration),
+                            actual: TimeFormatting.formatTimecode(resultDuration)
+                        ))
+                    }
+                }
             }
         }
 
         if plan.totalDuration.isValidNumeric && plan.totalDuration.seconds > 0 {
             let frameTolerance = 2.0 / (reference.primaryVideo?.nominalFPS ?? 25.0)
-            let toleranceSec = max(0.25, frameTolerance) + 0.002 * Double(plan.clips.count)
+            let toleranceSec = reference.isAudioOnly
+                ? audioDurationTolerance(streams: output.audioStreams, segmentCount: plan.clips.count)
+                : max(0.25, frameTolerance) + 0.002 * Double(plan.clips.count)
             let diff = abs(output.duration.seconds - plan.totalDuration.seconds)
             if !output.duration.isValidNumeric || output.duration <= .zero || diff > toleranceSec {
                 issues.append(ExportVerificationIssue(
@@ -366,6 +408,13 @@ public struct ExportVerifier: Sendable {
             verifiedMediaInfo: output,
             issues: issues
         )
+    }
+
+    private static func audioDurationTolerance(streams: [AudioStreamInfo], segmentCount: Int) -> Double {
+        let packet = streams.map(\.packetDurationEstimate).max() ?? 0
+        // Lossless sample cuts should only incur timestamp rounding. Compressed
+        // formats can also add decoder priming and padding at each file boundary.
+        return (max(0.002, 2 * packet) + 0.001) * Double(max(1, segmentCount))
     }
 
     private static func hdrIssues(source: VideoStreamInfo, output: VideoStreamInfo, container: String) -> [ExportVerificationIssue] {

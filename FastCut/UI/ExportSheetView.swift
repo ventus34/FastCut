@@ -60,7 +60,7 @@ struct ExportSheetView: View {
                     smartCutSummaryBox(smart)
                 }
 
-                if appState.export.operation != .extractAudio && appState.export.operation != .remuxOnly {
+                if appState.export.operation != .remuxOnly {
                     segmentsSection(plan)
                 }
 
@@ -329,11 +329,7 @@ struct ExportSheetView: View {
                             )
                         ) {
                             ForEach(AudioPCMBitDepth.allCases) { depth in
-                                if conv.format == .aiff && depth == .bit32Float {
-                                    EmptyView()
-                                } else {
-                                    Text(depth.displayName).tag(depth)
-                                }
+                                Text(depth.displayName).tag(depth)
                             }
                         }
                         .labelsHidden()
@@ -575,7 +571,7 @@ struct ExportSheetView: View {
                 .foregroundStyle(.secondary)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("Planned Output")
+                Text(plan.warnings.contains { $0.code == "audio_packet_estimate" } ? "Estimated Output" : "Planned Output")
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
                 Text(TimeFormatting.formatTimecode(plan.plannedOutputDuration))
@@ -659,8 +655,12 @@ struct ExportSheetView: View {
 
                             Spacer()
 
-                            if seg.isExact {
-                                Text("Exact")
+                            if plan.warnings.contains(where: { $0.code == "audio_packet_estimate" }) {
+                                Text("Estimated")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(.orange)
+                            } else if seg.isExact {
+                                Text(plan.warnings.contains { $0.code == "audio_packet_boundaries" } ? "Packet-aligned" : "Exact")
                                     .font(.system(size: 10, weight: .medium))
                                     .foregroundStyle(Color(red: 114.0 / 255.0, green: 201.0 / 255.0, blue: 156.0 / 255.0))
                             } else {
@@ -702,7 +702,8 @@ struct ExportSheetView: View {
                     }
 
                     ForEach(info.audioStreams, id: \.index) { audio in
-                        let isReplaced = appState.session?.externalAudioURL != nil && appState.session?.replaceSourceAudioWithExternal == true
+                        let isReplaced = !isAudioExportFlow && appState.session?.externalAudioURL != nil
+                            && appState.session?.replaceSourceAudioWithExternal == true
                         let isSelected = !isReplaced && (appState.session?.isAudioStreamSelected(audio.index) ?? true)
                         Toggle(
                             isOn: Binding(

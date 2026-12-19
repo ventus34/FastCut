@@ -293,7 +293,8 @@ public struct SilenceRemovalPlanner: Sendable {
         operation: ExportOperation,
         mode: ExportMode,
         outputContainer: OutputContainer?,
-        ffmpegAvailable: Bool
+        ffmpegAvailable: Bool,
+        audioConversion: AudioConversionSettings? = nil
     ) -> SilenceSavingsEvaluation {
         let selectedHits = hits.filter(\.isSelected)
         var candidateSession = currentSession
@@ -314,9 +315,18 @@ public struct SilenceRemovalPlanner: Sendable {
             )
         }
 
+        let outputExt: String
+        if mode == .audioConvert {
+            outputExt = (audioConversion ?? AudioConversionSettings()).format.fileExtension
+        } else if mediaInfo.isAudioOnly || operation == .extractAudio {
+            let selected = mediaInfo.audioStreams.filter { currentSession.isAudioStreamSelected($0.index) }
+            outputExt = AudioExtractContainer.preferred(for: selected)?.fileExtension ?? mediaInfo.containerExtension
+        } else {
+            outputExt = (outputContainer ?? mediaInfo.defaultOutputContainer).fileExtension
+        }
         let placeholder = currentSession.sourceURL
             .deletingPathExtension()
-            .appendingPathExtension("silence_eval.\((outputContainer ?? mediaInfo.defaultOutputContainer).fileExtension)")
+            .appendingPathExtension("silence_eval.\(outputExt)")
 
         let baselinePlan = ExportPlanner.makePlan(
             session: currentSession,
@@ -326,7 +336,8 @@ public struct SilenceRemovalPlanner: Sendable {
             ffmpegAvailable: ffmpegAvailable,
             operation: operation,
             mode: mode,
-            outputContainer: outputContainer
+            outputContainer: outputContainer,
+            audioConversion: audioConversion
         )
 
         let candidatePlan = ExportPlanner.makePlan(
@@ -337,7 +348,8 @@ public struct SilenceRemovalPlanner: Sendable {
             ffmpegAvailable: ffmpegAvailable,
             operation: operation,
             mode: mode,
-            outputContainer: outputContainer
+            outputContainer: outputContainer,
+            audioConversion: audioConversion
         )
 
         let actualSavings: CMTime

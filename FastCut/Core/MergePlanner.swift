@@ -76,7 +76,7 @@ public struct MergePlanner: Sendable {
         let isAudioOnlyMerge = probedClips.first?.2.isAudioOnly == true
 
         if isAudioOnlyMerge {
-            let supportedAudioMergeExts: Set<String> = ["mp3", "m4a", "aac", "flac", "wav", "opus", "ogg", "oga", "aiff", "aif", "mka", "ac3"]
+            let supportedAudioMergeExts: Set<String> = ["mp3", "m4a", "aac", "flac", "wav", "opus", "ogg", "oga", "aiff", "aif", "mka", "ac3", "eac3", "mov"]
             if !supportedAudioMergeExts.contains(resolvedExt) {
                 issues.append(
                     MergeCompatibilityIssue(
@@ -88,6 +88,18 @@ public struct MergePlanner: Sendable {
                 )
             }
             if let (_, _, refInfo) = probedClips.first {
+                if refInfo.audioStreams.count > 1 && !AudioExtractContainer.supportsMultipleAudioStreams(resolvedExt) {
+                    issues.append(MergeCompatibilityIssue(
+                        clipIndex: 0, clipName: refInfo.url.lastPathComponent,
+                        message: "\(resolvedExt.uppercased()) cannot contain multiple audio tracks.", isBlocking: true
+                    ))
+                }
+                if refInfo.audioStreams.contains(where: { $0.codecName.lowercased() == "flac" }) {
+                    issues.append(MergeCompatibilityIssue(
+                        clipIndex: 0, clipName: refInfo.url.lastPathComponent,
+                        message: "FLAC audio will be encoded losslessly to rebuild frame sample numbers and duration headers.", isBlocking: false
+                    ))
+                }
                 for (aIdx, refAudio) in refInfo.audioStreams.enumerated() {
                     if !AudioExtractContainer.isCompatible(codecName: refAudio.codecName, containerExtension: resolvedExt) {
                         issues.append(
@@ -129,17 +141,28 @@ public struct MergePlanner: Sendable {
                         )
                     } else {
                         for (aIdx, (a, refA)) in zip(info.audioStreams, refInfo.audioStreams).enumerated() {
-                            if a.codecName.lowercased() != refA.codecName.lowercased()
-                                || a.sampleRate != refA.sampleRate
-                                || a.channels != refA.channels {
+                            let codec = a.codecName.lowercased()
+                            let requiresMatchingConfig = ["aac", "alac", "opus", "vorbis"].contains(codec)
+                            if codec != refA.codecName.lowercased()
+                                || a.sampleRate != refA.sampleRate || a.channels != refA.channels
+                                || a.channelLayout != refA.channelLayout || a.bitDepth != refA.bitDepth
+                                || a.sampleFormat != refA.sampleFormat || a.profile != refA.profile
+                                || (requiresMatchingConfig && a.extradataHash != refA.extradataHash) {
                                 issues.append(
                                     MergeCompatibilityIssue(
                                         clipIndex: index,
                                         clipName: clip.url.lastPathComponent,
-                                        message: "Audio track #\(aIdx + 1) parameters mismatch (\(a.detailDescription) vs \(refA.detailDescription)).",
+                                        message: "Audio track #\(aIdx + 1) codec parameters, channel layout, bit depth or initialization data differ (\(a.detailDescription) vs \(refA.detailDescription)).",
                                         isBlocking: true
                                     )
                                 )
+                            }
+                            if a.timeBase?.doubleValue != refA.timeBase?.doubleValue {
+                                issues.append(MergeCompatibilityIssue(
+                                    clipIndex: index, clipName: clip.url.lastPathComponent,
+                                    message: "Audio track #\(aIdx + 1) time base differs (\(a.timeBase?.description ?? "unknown") vs \(refA.timeBase?.description ?? "unknown")).",
+                                    isBlocking: true
+                                ))
                             }
                         }
                     }

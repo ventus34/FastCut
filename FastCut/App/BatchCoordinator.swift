@@ -58,7 +58,7 @@ public final class BatchCoordinator {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = true
         var types: [UTType] = [.mpeg4Movie, .quickTimeMovie, .movie, .audiovisualContent, .audio, .mp3, .mpeg4Audio, .wav, .aiff]
-        for ext in ["mkv", "webm", "ts", "mts", "flac", "ogg", "oga", "opus", "mka", "aac", "ac3", "alac"] {
+        for ext in ["mkv", "webm", "ts", "mts", "flac", "ogg", "oga", "opus", "mka", "aac", "ac3", "eac3", "alac"] {
             if let ut = UTType(filenameExtension: ext) { types.append(ut) }
         }
         panel.allowedContentTypes = types

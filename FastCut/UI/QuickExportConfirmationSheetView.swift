@@ -22,7 +22,9 @@ struct QuickExportConfirmationSheetView: View {
                          ? "Quick Export Would Restore Cut Material"
                          : "Quick Export Will Shift Cut Boundaries")
                         .font(.system(size: 15, weight: .semibold))
-                    Text("Lossless Stream Copy aligns cuts to keyframes without re-encoding.")
+                    Text(plan.isAudioOnlyOutput
+                         ? "Stream Copy retains complete compressed audio packets within the selected ranges."
+                         : "Lossless Stream Copy aligns cuts to keyframes without re-encoding.")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }

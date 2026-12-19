@@ -208,24 +208,17 @@ struct AudioCanvasView: View {
                         }
                     }
 
-                    let peaks = appState.timeline.activeWaveformPeaks
+                    let peaks = appState.timeline.overviewWaveformPeaks
                     if !peaks.isEmpty {
-                        let wfRange = appState.timeline.activeWaveformRange
-                        let hasValidRange = wfRange.isValid && wfRange.duration.seconds > 0.01
-                        let wfStartSec = hasValidRange ? wfRange.start.seconds : startOffset
-                        let wfEndSec = hasValidRange ? wfRange.end.seconds : (startOffset + totalSeconds)
-                        let x0 = CGFloat((wfStartSec - startOffset) / totalSeconds) * size.width
-                        let x1 = CGFloat((wfEndSec - startOffset) / totalSeconds) * size.width
-                        let spanWidth = max(1.0, x1 - x0)
-                        let barStep = spanWidth / CGFloat(peaks.count)
+                        let barStep = size.width / CGFloat(peaks.count)
                         let barWidth = max(1.0, barStep * 0.72)
                         let maxHalfH = size.height * 0.43
                         let playheadSec = appState.currentTime.seconds
 
                         for (idx, peak) in peaks.enumerated() {
-                            let bx = x0 + CGFloat(idx) * barStep
+                            let bx = CGFloat(idx) * barStep
                             if bx + barStep < 0 || bx > size.width { continue }
-                            let barTime = wfStartSec + (Double(idx) / Double(peaks.count)) * (wfEndSec - wfStartSec)
+                            let barTime = startOffset + (Double(idx) / Double(peaks.count)) * totalSeconds
                             let halfH = max(1.5, CGFloat(min(1.0, max(0.0, peak))) * maxHalfH)
                             let rect = CGRect(x: bx, y: midY - halfH, width: barWidth, height: halfH * 2.0)
                             let color: Color = barTime <= playheadSec
@@ -256,11 +249,13 @@ struct AudioCanvasView: View {
                     )
                 }
 
-                if appState.timeline.activeWaveformPeaks.isEmpty {
+                if appState.timeline.overviewWaveformPeaks.isEmpty {
                     VStack(spacing: 6) {
-                        ProgressView()
-                            .controlSize(.small)
-                        Text("Generating audio waveform…")
+                        if appState.timeline.isGeneratingWaveform {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
+                        Text(appState.timeline.isGeneratingWaveform ? "Generating audio waveform…" : "Audio waveform unavailable")
                             .font(.system(size: 11))
                             .foregroundStyle(.white.opacity(0.5))
                     }

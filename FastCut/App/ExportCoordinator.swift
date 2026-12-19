@@ -128,7 +128,7 @@ public final class ExportCoordinator {
             guard let self else { return }
             defer { self.isProbingExternalAudio = false }
             do {
-                let info = try await mediaProbe.probe(url: url)
+                let info = try await mediaProbe.probe(url: url, includeAudioPackets: false)
                 guard !Task.isCancelled else { return }
                 self.externalAudioInfo = info
             } catch {

@@ -63,6 +63,7 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
     private var lastReportedAudioPTS: Double?
 
     private var audioRendererDetached = false
+    private var audioReadyGeneration: Int?
 
     private static func makeAudioRendererIfAvailable() -> AVSampleBufferAudioRenderer? {
         let candidate = AVSampleBufferAudioRenderer()
@@ -99,6 +100,9 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
             status = .failed("FFmpeg executable was not found.")
             return false
         }
+        if timeObserverToken == nil {
+            installTimeObserver()
+        }
 
         self.mediaInfo = mediaInfo
         self.selectedAudioStreamIndex = audioStreamIndex ?? mediaInfo.primaryAudio?.index
@@ -129,7 +133,14 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
         self.isAwaitingFirstFrame = true
         synchronizer.setRate(0.0, time: clampedStart)
 
-        let gotFirstFrame = await startDecodePipelines(at: clampedStart, generation: gen, waitForFirstFrame: true)
+        // A restored playhead at the end of an audio file needs no decoded buffer until Play rewinds it.
+        let gotFirstFrame: Bool
+        if mediaInfo.isAudioOnly && duration > .zero && clampedStart >= duration {
+            isAwaitingFirstFrame = false
+            gotFirstFrame = true
+        } else {
+            gotFirstFrame = await startDecodePipelines(at: clampedStart, generation: gen, waitForFirstFrame: true)
+        }
         guard gen == pipelineGeneration else { return false }
 
         if gotFirstFrame {
@@ -153,6 +164,18 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
         isPlaying = true
         let activeGen = pipelineGeneration
         let startAt = currentTime
+        if mediaInfo?.isAudioOnly == true {
+            if audioReadyGeneration == activeGen {
+                synchronizer.setRate(playbackRate, time: startAt)
+            } else if !isAwaitingFirstFrame {
+                isAwaitingFirstFrame = true
+                synchronizer.setRate(0, time: startAt)
+                Task { @MainActor [weak self] in
+                    _ = await self?.startDecodePipelines(at: startAt, generation: activeGen, waitForFirstFrame: false)
+                }
+            }
+            return
+        }
         if !processTracker.hasRunningPipelines {
             isAwaitingFirstFrame = true
             synchronizer.setRate(0.0, time: startAt)
@@ -345,7 +368,9 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
 
     private func shutdownPipelinesOnly() {
         processTracker.terminateAll()
+        synchronizer.rate = 0
         isAwaitingFirstFrame = false
+        audioReadyGeneration = nil
         displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: true)
         audioRenderer?.flush()
         lastReportedVideoPTS = nil
@@ -358,7 +383,7 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
         generation: Int,
         waitForFirstFrame: Bool
     ) async -> Bool {
-        guard let info = mediaInfo, let ffmpeg = ffmpegURLProvider() else { return false }
+        guard generation == pipelineGeneration, let info = mediaInfo, let ffmpeg = ffmpegURLProvider() else { return false }
 
         if info.isAudioOnly {
             if audioRenderer?.status == .failed {
@@ -573,7 +598,7 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
         generation: Int,
         waitForFirstBuffer: Bool = false
     ) async -> Bool {
-        guard let info = mediaInfo,
+        guard generation == pipelineGeneration, let info = mediaInfo,
               let audioIdx = selectedAudioStreamIndex,
               let ffmpeg = ffmpegURLProvider() else {
             return false
@@ -655,6 +680,42 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
                 buffer.reserveCapacity(chunkByteCount * 2)
                 var totalSamples: Int64 = 0
 
+                func enqueuePCM(_ pcmData: Data, frameCount: Int) {
+                    let isFirst = totalSamples == 0
+                    let pts = CMTimeAdd(startTime, CMTime(value: totalSamples, timescale: Int32(sampleRate)))
+                    guard let sampleBuffer = Self.makePCMSampleBuffer(
+                        data: pcmData,
+                        sampleCount: frameCount,
+                        pts: pts,
+                        formatDescription: audioFormatDesc
+                    ) else { return }
+                    totalSamples += Int64(frameCount)
+                    let ptsSec = pts.seconds
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.pipelineGeneration == generation else {
+                            finishWait(false)
+                            return
+                        }
+                        if let renderer = self.audioRenderer, !self.audioRendererDetached {
+                            if renderer.status == .failed {
+                                self.audioRendererDetached = true
+                            } else {
+                                renderer.enqueue(sampleBuffer)
+                            }
+                        }
+                        self.lastReportedAudioPTS = ptsSec
+                        self.updateAVSyncDelta()
+                        if isAudioOnly && isFirst {
+                            self.audioReadyGeneration = generation
+                            self.isAwaitingFirstFrame = false
+                            if self.isPlaying {
+                                self.synchronizer.setRate(self.playbackRate, time: startTime)
+                            }
+                            finishWait(true)
+                        }
+                    }
+                }
+
                 while !token.isCancelled {
                     while !token.isCancelled {
                         let syncSec = sync.currentTime().seconds
@@ -675,39 +736,14 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
                         let pcmData = buffer.prefix(chunkByteCount)
                         buffer.removeFirst(chunkByteCount)
 
-                        let isFirst = (totalSamples == 0)
-                        let pts = CMTimeAdd(startTime, CMTime(value: totalSamples, timescale: Int32(sampleRate)))
-                        if let sampleBuffer = Self.makePCMSampleBuffer(
-                            data: pcmData,
-                            sampleCount: framesPerChunk,
-                            pts: pts,
-                            formatDescription: audioFormatDesc
-                        ) {
-                            let ptsSec = pts.seconds
-                            DispatchQueue.main.async { [weak self] in
-                                guard let self, self.pipelineGeneration == generation else {
-                                    finishWait(false)
-                                    return
-                                }
-                                if let renderer = self.audioRenderer, !self.audioRendererDetached {
-                                    if renderer.status == .failed {
-                                        self.audioRendererDetached = true
-                                    } else {
-                                        renderer.enqueue(sampleBuffer)
-                                    }
-                                }
-                                self.lastReportedAudioPTS = ptsSec
-                                self.updateAVSyncDelta()
-                                if isAudioOnly && isFirst {
-                                    self.isAwaitingFirstFrame = false
-                                    if self.isPlaying {
-                                        self.synchronizer.setRate(self.playbackRate, time: startTime)
-                                    }
-                                    finishWait(true)
-                                }
-                            }
-                        }
-                        totalSamples += Int64(framesPerChunk)
+                        enqueuePCM(Data(pcmData), frameCount: framesPerChunk)
+                    }
+                }
+                if !token.isCancelled {
+                    let bytesPerFrame = channels * MemoryLayout<Float>.size
+                    let frames = buffer.count / bytesPerFrame
+                    if frames > 0 {
+                        enqueuePCM(Data(buffer.prefix(frames * bytesPerFrame)), frameCount: frames)
                     }
                 }
 
@@ -993,11 +1029,11 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
 
         var sampleBuffer: CMSampleBuffer?
         var timing = CMSampleTimingInfo(
-            duration: CMTime(value: Int64(sampleCount), timescale: 48_000),
+            duration: CMTime(value: 1, timescale: 48_000),
             presentationTimeStamp: pts,
             decodeTimeStamp: .invalid
         )
-        var size = byteCount
+        var size = byteCount / sampleCount
         guard CMSampleBufferCreateReady(
             allocator: kCFAllocatorDefault,
             dataBuffer: blockBuffer,

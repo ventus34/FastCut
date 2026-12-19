@@ -825,6 +825,8 @@ public struct ExportPlanner: Sendable {
 
         if let conv {
             ext = conv.format.fileExtension
+            let encoders = AudioEncoderResolver.shared.encoders(ffmpegURL: ToolLocator.locate("ffmpeg"))
+            issues += conv.validationErrors(for: selectedAudio, encoders: encoders).map(ExportBlockingIssue.audioSettingsUnsupported)
             preserveCoverArt = conv.preserveCoverArt && !session.stripMetadata && hasCoverArt && conv.format.supportsCoverArt
             if conv.preserveCoverArt && !session.stripMetadata && hasCoverArt && !conv.format.supportsCoverArt {
                 warns.append(
@@ -842,12 +844,25 @@ public struct ExportPlanner: Sendable {
                     )
                 )
             }
+            if conv.format == .opus, conv.sampleRate == .source,
+               selectedAudio.contains(where: { $0.sampleRate.map { !AudioConversionSettings.opusSupportedSampleRates.contains($0) } ?? true }) {
+                warns.append(ExportWarning(code: "opus_source_resample", message: "Unsupported source rates will be resampled to 48 kHz for Opus. Opus files always use a 48 kHz decoding clock."))
+            } else if conv.format == .opus {
+                warns.append(ExportWarning(code: "opus_decode_rate", message: "Opus files use a 48 kHz decoding clock even when encoded from a lower sample rate."))
+            }
+            if conv.sampleRate == .source && conv.format != .opus {
+                for stream in selectedAudio {
+                    if let rate = stream.sampleRate, let target = conv.resolvedSampleRate(sourceRate: rate), target != rate {
+                        warns.append(ExportWarning(code: "audio_source_resample", message: "Audio track #\(stream.index) will be resampled from \(rate) Hz to \(target) Hz because the encoder does not support its source rate."))
+                    }
+                }
+            }
             if conv.loudnessNormalization.enabled {
                 warns.append(
                     ExportWarning(
                         code: "loudnorm_two_pass",
                         message: String(
-                            format: "Loudness normalization (EBU R128, %.1f LUFS / %.1f dBTP) will run a two-pass analysis before encoding.",
+                            format: "Loudness normalization (EBU R128, %.1f LUFS / %.1f dBTP) analyzes each output track separately. Silence or very short tracks may use dynamic normalization.",
                             conv.loudnessNormalization.targetLUFS,
                             conv.loudnessNormalization.truePeakDBTP
                         )
@@ -856,10 +871,11 @@ public struct ExportPlanner: Sendable {
             }
         } else {
             if mediaInfo.isAudioOnly && operation != .extractAudio {
-                let requestedExt = outputURL.pathExtension.lowercased()
+                let requestedExt = outputURL.hasDirectoryPath ? "" : outputURL.pathExtension.lowercased()
                 let compatibleWithRequested = !requestedExt.isEmpty
                     && !selectedAudio.isEmpty
                     && selectedAudio.allSatisfy { AudioExtractContainer.isCompatible(codecName: $0.codecName, containerExtension: requestedExt) }
+                    && (selectedAudio.count == 1 || AudioExtractContainer.supportsMultipleAudioStreams(requestedExt))
                 if compatibleWithRequested {
                     ext = requestedExt
                 } else {
@@ -869,6 +885,17 @@ public struct ExportPlanner: Sendable {
                 ext = AudioExtractContainer.preferred(for: selectedAudio)?.fileExtension ?? "m4a"
             }
             preserveCoverArt = !session.stripMetadata && hasCoverArt && AudioExtractContainer.containerSupportsCoverArt(ext)
+            if hasCoverArt && !session.stripMetadata && !preserveCoverArt {
+                warns.append(ExportWarning(code: "cover_art_unsupported", message: "Embedded cover art cannot be preserved in \(ext.uppercased()) and will be omitted."))
+            }
+        }
+
+        if operation != .separateSegments, !outputURL.pathExtension.isEmpty {
+            let actualExtension = outputURL.pathExtension.lowercased()
+            let isAIFFAlias = ext == "aiff" && actualExtension == "aif"
+            if actualExtension != ext && !isAIFFAlias {
+                issues.append(.audioSettingsUnsupported("The destination must use the .\(ext) extension for the selected audio format."))
+            }
         }
 
         if session.stripMetadata {
@@ -880,11 +907,69 @@ public struct ExportPlanner: Sendable {
             )
         }
 
-        let plannedSegments = segments.enumerated().map { idx, seg in
-            PlannedSegment(index: idx, requestedRange: seg.sourceRange, actualRange: seg.sourceRange)
+        let isTrimmed = segments.contains { AudioCutTiming.isTrimmed($0.sourceRange, in: session.sourceRange) }
+        if (isTrimmed || !mediaInfo.isAudioOnly) && !session.stripMetadata && !mediaInfo.chapters.isEmpty {
+            warns.append(ExportWarning(code: "audio_edited_chapters", message: "Embedded chapters will be omitted when extracting or editing audio because their original timeline may no longer match."))
+        }
+        let needsPacketBoundaries = !isConverting && isTrimmed && selectedAudio.contains { !$0.supportsLosslessSampleTrimming }
+        if needsPacketBoundaries {
+            warns.append(ExportWarning(
+                code: "audio_packet_boundaries",
+                message: "Stream Copy retains only whole compressed audio packets within the selected ranges. Boundaries may move inward. Use Convert Audio for sample-level cuts."
+            ))
+            if mediaInfo.audioPacketIndex == nil {
+                warns.append(ExportWarning(code: "audio_packet_estimate", message: "The packet boundaries and final duration will be verified before exporting. The preview duration is an estimate."))
+            }
+        }
+        if !isConverting && isTrimmed && selectedAudio.contains(where: \.supportsLosslessSampleTrimming) {
+            warns.append(ExportWarning(
+                code: "audio_lossless_sample_trim",
+                message: "PCM and FLAC cuts are made at sample boundaries using their original lossless codecs, preserving the PCM values. FLAC headers are rebuilt."
+            ))
+            if let encoders = AudioEncoderResolver.shared.encoders(ffmpegURL: ToolLocator.locate("ffmpeg")) {
+                for stream in selectedAudio where stream.supportsLosslessSampleTrimming && !encoders.contains(stream.codecName) {
+                    issues.append(.audioSettingsUnsupported("The installed FFmpeg lacks the \(stream.codecName) encoder required for lossless sample-level cuts."))
+                }
+            }
+        }
+        let plannedSegments = segments.enumerated().map { idx, seg -> PlannedSegment in
+            var actual = seg.sourceRange
+            if !isConverting && !selectedAudio.isEmpty &&
+                (!needsPacketBoundaries || mediaInfo.audioPacketIndex != nil) {
+                if let resolved = AudioCutTiming.actualRange(
+                    for: seg.sourceRange, sourceRange: session.sourceRange,
+                    source: mediaInfo, streams: selectedAudio, index: mediaInfo.audioPacketIndex
+                ) {
+                    actual = resolved
+                } else {
+                    issues.append(.audioCutUnavailable("Segment \(idx + 1) has no verified whole audio packet for one or more selected tracks."))
+                }
+            }
+            return PlannedSegment(index: idx, requestedRange: seg.sourceRange, actualRange: actual)
         }
         let plannedLabels = segments.map(\.label)
-        let duration = plannedSegments.reduce(CMTime.zero) { CMTimeAdd($0, $1.actualRange.duration) }
+        var duration = plannedSegments.reduce(CMTime.zero) { CMTimeAdd($0, $1.actualRange.duration) }
+        let requestedDuration = segments.reduce(CMTime.zero) { CMTimeAdd($0, $1.sourceRange.duration) }
+        if isConverting && !selectedAudio.isEmpty {
+            let groups = operation == .separateSegments ? plannedSegments.map { [$0] } : [plannedSegments]
+            var availableSeconds = 0.0
+            for group in groups {
+                let trackDurations = AudioCutTiming.decodedDurations(
+                    segments: group, sourceRange: session.sourceRange, source: mediaInfo, streams: selectedAudio
+                )
+                if trackDurations.values.contains(where: { $0 <= 0 }) {
+                    issues.append(.audioCutUnavailable("One or more selected audio tracks contain no samples in the chosen range."))
+                }
+                availableSeconds += trackDurations.values.max() ?? 0
+            }
+            if availableSeconds < duration.seconds - 0.002 {
+                warns.append(ExportWarning(code: "audio_track_coverage", message: "Selected audio tracks do not cover the entire timeline. Audio output is limited to the available samples."))
+                duration = CMTime(seconds: availableSeconds, preferredTimescale: 1_000_000)
+            }
+        }
+        if !isConverting && !mediaInfo.isAudioOnly && duration < CMTimeSubtract(requestedDuration, .fastCutTolerance) {
+            warns.append(ExportWarning(code: "audio_track_coverage", message: "The available audio and complete packet boundaries are shorter than the selected video timeline."))
+        }
 
         if let conv, (conv.fadeInSeconds > 0 || conv.fadeOutSeconds > 0), !plannedSegments.isEmpty {
             let referenceDur: Double
@@ -957,12 +1042,16 @@ public struct ExportPlanner: Sendable {
             streamDecisions: decisions,
             warnings: warns,
             blockingIssues: issues,
-            requestedOutputDuration: duration,
+            requestedOutputDuration: requestedDuration,
             plannedOutputDuration: duration,
             estimatedOutputBytes: estimatedBytes,
             stripMetadata: session.stripMetadata,
             segmentLabels: plannedLabels,
             usesCustomOrder: usesCustomOrder,
+            impact: computeImpact(
+                session: session, preMergeCuts: [], plannedSegments: plannedSegments,
+                plannedLabels: plannedLabels, collapsedGapCount: 0
+            ),
             audioConversion: conv,
             preserveCoverArt: preserveCoverArt,
             isAudioOnlyOutput: true

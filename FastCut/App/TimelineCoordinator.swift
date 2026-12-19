@@ -30,6 +30,9 @@ public final class TimelineCoordinator {
     public private(set) var waveformPeaks: [Float] = []
     public private(set) var activeWaveformPeaks: [Float] = []
     public private(set) var activeWaveformRange: CMTimeRange = .zero
+    public var overviewWaveformPeaks: [Float] {
+        waveformPyramid?.coarsestPeaks ?? []
+    }
     public private(set) var isGeneratingWaveform: Bool = false
     public private(set) var previewFrameImage: NSImage?
     public private(set) var isLoadingPreviewFrame: Bool = false
@@ -47,6 +50,7 @@ public final class TimelineCoordinator {
     private var thumbnailTask: Task<Void, Never>?
     private var detailThumbnailTask: Task<Void, Never>?
     private var segmentThumbnailTask: Task<Void, Never>?
+    private var generatesVideoThumbnails = false
     private var waveformTask: Task<Void, Never>?
     private var detailWaveformTask: Task<Void, Never>?
     private var previewFrameTask: Task<Void, Never>?
@@ -84,6 +88,7 @@ public final class TimelineCoordinator {
         thumbnails = []
         overviewThumbnails = []
         detailThumbnails = []
+        generatesVideoThumbnails = false
         segmentThumbnails = [:]
         waveformPeaks = []
         activeWaveformPeaks = []
@@ -158,6 +163,7 @@ public final class TimelineCoordinator {
     }
 
     public func scheduleThumbnails(for url: URL, duration: CMTime) {
+        generatesVideoThumbnails = true
         thumbnailTask?.cancel()
         let activeGeneration = generation
         if visibleRange == .zero || !visibleRange.isValid {
@@ -223,7 +229,7 @@ public final class TimelineCoordinator {
 
         refreshActiveWaveformSlice(url: url, audioStreamIndex: audioStreamIndex, duration: duration)
 
-        guard zoom > 1.05 else { return }
+        guard zoom > 1.05, generatesVideoThumbnails else { return }
         scheduleDetailThumbnails(for: url, duration: duration, visibleRange: effectiveRange, viewportWidth: clampedWidth)
     }
 
@@ -268,6 +274,10 @@ public final class TimelineCoordinator {
         detailWaveformTask?.cancel()
         detailWaveformGeneration += 1
         cachedDetailSlice = nil
+        waveformPyramid = nil
+        waveformPeaks = []
+        activeWaveformPeaks = []
+        activeWaveformRange = .zero
         let activeGeneration = generation
         isGeneratingWaveform = true
         if visibleRange == .zero || !visibleRange.isValid {

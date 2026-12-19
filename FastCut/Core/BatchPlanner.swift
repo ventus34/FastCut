@@ -191,6 +191,10 @@ public struct BatchPlanner: Sendable {
                 || config.splitChunkSeconds != nil
                 || effectiveMode == .smartCutExperimental
         )
+        let needsAudioCuts = effectiveMode != .audioConvert && effectiveOperation != .remuxOnly && (
+            config.trimStartSeconds > 0 || config.trimEndSeconds > 0
+                || config.splitChunkSeconds != nil || config.removeEdgeBlackFrames
+        )
 
         var analyzedByIndex = Array<AnalyzedInput?>(repeating: nil, count: total)
         let concurrency = max(1, min(8, maxConcurrent))
@@ -211,6 +215,7 @@ public struct BatchPlanner: Sendable {
                         blackMinDuration: config.blackMinDuration,
                         blackPixelThreshold: config.blackPixelThreshold,
                         needsKeyframes: needsInteriorKeyframes,
+                        includeAudioPackets: needsAudioCuts ? (effectiveOperation == .extractAudio ? true : nil) : false,
                         mediaProbe: mediaProbe,
                         mediaDetector: mediaDetector,
                         diskCache: diskCache
@@ -256,6 +261,7 @@ public struct BatchPlanner: Sendable {
         blackMinDuration: Double,
         blackPixelThreshold: Double,
         needsKeyframes: Bool,
+        includeAudioPackets: Bool?,
         mediaProbe: MediaProbe,
         mediaDetector: MediaDetector,
         diskCache: MediaDiskCache?
@@ -275,7 +281,7 @@ public struct BatchPlanner: Sendable {
 
         let info: MediaInfo
         do {
-            info = try await mediaProbe.probe(url: url)
+            info = try await mediaProbe.probe(url: url, includeAudioPackets: includeAudioPackets)
         } catch {
             return AnalyzedInput(
                 index: index,

@@ -324,6 +324,7 @@ final class ExporterIntegrationTests {
 
         struct Packet: Decodable {
             let pts_time: String
+            let duration_time: String
             let data_hash: String
         }
         struct Probe: Decodable { let packets: [Packet] }
@@ -331,13 +332,13 @@ final class ExporterIntegrationTests {
         let result = try await runner.run(
             executableURL: ffprobeURL,
             arguments: ["-v", "error", "-select_streams", "a:0", "-show_packets", "-show_data_hash", "md5",
-                        "-show_entries", "packet=pts_time,data_hash", "-of", "json", url.path]
+                        "-show_entries", "packet=pts_time,duration_time,data_hash", "-of", "json", url.path]
         )
         return try JSONDecoder().decode(Probe.self, from: result.stdout).packets
     }
     let expected = try await audioPackets(source).filter { packet in
-            guard let time = Double(packet.pts_time) else { return false }
-            return time >= 2.45 && time < 4.35
+            guard let time = Double(packet.pts_time), let duration = Double(packet.duration_time) else { return false }
+            return time >= 2.45 && time + duration <= 4.35
         }
         let extracted = try await audioPackets(output)
         #expect(!expected.isEmpty)

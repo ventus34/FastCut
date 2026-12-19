@@ -74,6 +74,7 @@
                 <string>aif</string>
                 <string>mka</string>
                 <string>ac3</string>
+                <string>eac3</string>
                 <string>alac</string>
             </array>
             <key>LSItemContentTypes</key>

@@ -715,7 +715,12 @@ public final class ExportJobQueue {
             }
         }
 
-        let mediaInfo = try await mediaProbe.probe(url: sourceURL)
+        let operation = ExportOperation(rawValue: descriptor.operation) ?? .singleFile
+        let mode = ExportMode(rawValue: descriptor.mode) ?? .streamCopy
+        let mediaInfo = try await mediaProbe.probe(
+            url: sourceURL,
+            includeAudioPackets: mode == .audioConvert || operation == .remuxOnly ? false : (operation == .extractAudio ? true : nil)
+        )
         var session = descriptor.toEditSession()
         let effectiveDuration = mediaInfo.duration > .zero ? mediaInfo.duration : session.duration
         if effectiveDuration > .zero {
@@ -750,13 +755,11 @@ public final class ExportJobQueue {
 
         let externalAudioInfo: MediaInfo?
         if let extAudioURL = session.externalAudioURL {
-            externalAudioInfo = try await mediaProbe.probe(url: extAudioURL)
+            externalAudioInfo = try await mediaProbe.probe(url: extAudioURL, includeAudioPackets: false)
         } else {
             externalAudioInfo = nil
         }
 
-        let operation = ExportOperation(rawValue: descriptor.operation) ?? .singleFile
-        let mode = ExportMode(rawValue: descriptor.mode) ?? .streamCopy
         let outputContainer = OutputContainer(rawValue: descriptor.outputContainer)
 
         let isAudioExport = mediaInfo.isAudioOnly || operation == .extractAudio || mode == .audioConvert
@@ -873,7 +876,8 @@ public final class ExportJobQueue {
                         mode: mode,
                         outputContainer: outputContainer,
                         segmentFilenameTemplate: effectiveTemplate,
-                        externalAudioInfo: externalAudioInfo
+                        externalAudioInfo: externalAudioInfo,
+                        audioConversion: descriptor.audioConversion
                     )
                 } else if descriptor.protectExistingDestination {
                     throw PreflightError.validationFailed(
@@ -897,7 +901,8 @@ public final class ExportJobQueue {
                     mode: mode,
                     outputContainer: outputContainer,
                     segmentFilenameTemplate: effectiveTemplate,
-                    externalAudioInfo: externalAudioInfo
+                    externalAudioInfo: externalAudioInfo,
+                    audioConversion: descriptor.audioConversion
                 )
             } else {
                 throw PreflightError.validationFailed(
@@ -938,7 +943,7 @@ public final class ExportJobQueue {
                     )
                 }
             }
-            let info = try await mediaProbe.probe(url: url)
+            let info = try await mediaProbe.probe(url: url, includeAudioPackets: false)
             clips.append(MergeClip(url: url, mediaInfo: info))
         }
 

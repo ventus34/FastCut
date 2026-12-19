@@ -27,7 +27,7 @@ public final class MediaProbe: Sendable {
         self.ffprobeURL = ffprobeURL
     }
 
-    public func probe(url: URL) async throws -> MediaInfo {
+    public func probe(url: URL, includeAudioPackets: Bool? = nil) async throws -> MediaInfo {
         guard let binary = ffprobeURL ?? ToolLocator.locate("ffprobe") else {
             throw MediaProbeError.ffprobeNotFound
         }
@@ -37,12 +37,42 @@ public final class MediaProbe: Sendable {
             "-print_format", "json",
             "-show_format",
             "-show_streams",
+            "-show_data_hash", "sha256",
             "-show_chapters",
             url.path
         ]
 
         let output = try await runner.run(executableURL: binary, arguments: args)
-        return try Self.parse(jsonData: output.stdout, url: url)
+        var info = try Self.parse(jsonData: output.stdout, url: url)
+        if info.needsPacketDuration || (includeAudioPackets ?? info.isAudioOnly) {
+            // Metadata and editing remain available if packet timestamps cannot be read.
+            // A trimmed Stream Copy export will require a verified packet scan before writing.
+            if let index = try? await audioPacketIndex(for: info) {
+                info.applyAudioPacketIndex(index)
+            }
+            try Task.checkCancellation()
+        }
+        return info
+    }
+
+    func audioPacketIndex(for source: MediaInfo) async throws -> AudioPacketIndex {
+        let streams = source.audioStreams.filter { !$0.supportsLosslessSampleTrimming }
+        guard !streams.isEmpty else { return AudioPacketIndex() }
+        guard let binary = ffprobeURL ?? ToolLocator.locate("ffprobe") else {
+            throw MediaProbeError.ffprobeNotFound
+        }
+        let parser = AudioPacketStreamParser(streams: streams)
+        _ = try await runner.run(
+            executableURL: binary,
+            arguments: [
+                "-v", "error", "-select_streams", "a",
+                "-show_entries", "packet=stream_index,pts,duration:packet_side_data=skip_samples,discard_padding",
+                "-of", "csv=p=0", source.url.path
+            ],
+            captureStdout: false,
+            onStdoutLine: { parser.consumeLine($0) }
+        )
+        return parser.finish()
     }
 
     struct SubtitlePacket: Sendable {
@@ -118,7 +148,7 @@ public final class MediaProbe: Sendable {
                 }
                 videoStreams.append(buildVideoStream(from: raw, fallbackDuration: formatDuration))
             case "audio":
-                audioStreams.append(buildAudioStream(from: raw, fallbackDuration: formatDuration))
+                audioStreams.append(buildAudioStream(from: raw, fallbackDuration: formatDuration, fallbackStart: formatStart))
             default:
                 auxiliaryStreams.append(
                     AuxiliaryStreamInfo(
@@ -144,7 +174,15 @@ public final class MediaProbe: Sendable {
             resolvedDuration = .zero
         }
 
-        let metadata = buildMetadata(from: format?.tags)
+        var metadataTags = format?.tags ?? [:]
+        if videoStreams.isEmpty, let firstAudio = audioStreams.first,
+           let streamTags = decoded.streams?.first(where: { $0.index == firstAudio.index })?.tags?.values {
+            let existingKeys = Set(metadataTags.keys.map { $0.lowercased() })
+            for (key, value) in streamTags where !existingKeys.contains(key.lowercased()) {
+                metadataTags[key] = value
+            }
+        }
+        let metadata = buildMetadata(from: metadataTags)
 
         let chapters: [ChapterInfo] = (decoded.chapters ?? []).enumerated().compactMap { idx, raw in
             guard let rawStart = parseCMTime(secondsString: raw.startTime),
@@ -245,9 +283,9 @@ public final class MediaProbe: Sendable {
         )
     }
 
-    private static func buildAudioStream(from raw: RawStream, fallbackDuration: CMTime) -> AudioStreamInfo {
+    private static func buildAudioStream(from raw: RawStream, fallbackDuration: CMTime, fallbackStart: CMTime) -> AudioStreamInfo {
         let timeBase = raw.timeBase.flatMap(Rational.init(parsing:))
-        let startTime = parseCMTime(secondsString: raw.startTime) ?? .zero
+        let startTime = parseCMTime(secondsString: raw.startTime) ?? fallbackStart
         let duration = parseCMTime(secondsString: raw.duration)
             ?? (fallbackDuration > .zero ? fallbackDuration : nil)
 
@@ -263,7 +301,12 @@ public final class MediaProbe: Sendable {
             duration: duration,
             bitRate: raw.bitRate.flatMap { Int64($0) },
             language: raw.tags?.language,
-            title: raw.tags?.title
+            title: raw.tags?.title,
+            bitDepth: raw.bitsPerRawSample.flatMap(Int.init).flatMap { $0 > 0 ? $0 : nil }
+                ?? raw.bitsPerSample.flatMap { $0 > 0 ? $0 : nil },
+            sampleFormat: raw.sampleFormat,
+            profile: raw.profile,
+            extradataHash: raw.extradataHash
         )
     }
 
@@ -414,6 +457,9 @@ private struct RawStream: Decodable {
     let sampleAspectRatio: String?
     let pixFmt: String?
     let bitsPerRawSample: String?
+    let bitsPerSample: Int?
+    let sampleFormat: String?
+    let extradataHash: String?
     let hasBFrames: Int?
     let rFrameRate: String?
     let avgFrameRate: String?
@@ -445,6 +491,9 @@ private struct RawStream: Decodable {
         case sampleAspectRatio = "sample_aspect_ratio"
         case pixFmt = "pix_fmt"
         case bitsPerRawSample = "bits_per_raw_sample"
+        case bitsPerSample = "bits_per_sample"
+        case sampleFormat = "sample_fmt"
+        case extradataHash = "extradata_hash"
         case hasBFrames = "has_b_frames"
         case rFrameRate = "r_frame_rate"
         case avgFrameRate = "avg_frame_rate"
@@ -474,9 +523,20 @@ private struct RawDisposition: Decodable {
 }
 
 private struct RawTags: Decodable {
-    let language: String?
-    let title: String?
-    let rotate: String?
+    let values: [String: String]
+
+    var language: String? { values["language"] }
+    var title: String? { values["title"] }
+    var rotate: String? { values["rotate"] }
+
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode([String: String].self)
+        var normalized: [String: String] = [:]
+        for (key, value) in raw {
+            normalized[key.lowercased()] = value
+        }
+        values = normalized
+    }
 }
 
 private struct RawSideData: Decodable {

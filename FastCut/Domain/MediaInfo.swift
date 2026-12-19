@@ -64,6 +64,7 @@ public enum AudioExtractContainer: String, Equatable, Sendable {
     case flac
     case wav
     case ac3
+    case eac3
     case ogg
     case aiff
     case mka
@@ -77,6 +78,10 @@ public enum AudioExtractContainer: String, Equatable, Sendable {
 
     public static func containerSupportsCoverArt(_ ext: String) -> Bool {
         ["mp3", "m4a", "flac", "aiff", "aif"].contains(ext.lowercased())
+    }
+
+    public static func supportsMultipleAudioStreams(_ ext: String) -> Bool {
+        ["m4a", "mka", "mov", "ogg", "oga", "opus"].contains(ext.lowercased())
     }
 
     public static func preferred(for audioStreams: [AudioStreamInfo]) -> AudioExtractContainer? {
@@ -99,14 +104,16 @@ public enum AudioExtractContainer: String, Equatable, Sendable {
             return .opus
         case "flac":
             return .flac
-        case "ac3", "eac3":
+        case "ac3":
             return .ac3
+        case "eac3":
+            return .eac3
         case "vorbis":
             return .ogg
-        case "pcm_s16le", "pcm_s24le", "pcm_f32le":
+        case "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_f32le", "pcm_f64le", "pcm_u8":
             return .wav
-        case "pcm_s16be", "pcm_s24be":
-            return .mov
+        case "pcm_s16be", "pcm_s24be", "pcm_s32be", "pcm_s8", "pcm_f32be", "pcm_f64be":
+            return .aiff
         case "dts":
             return .mka
         default:
@@ -121,12 +128,14 @@ public enum AudioExtractContainer: String, Equatable, Sendable {
         case "m4a": return ["aac", "alac"].contains(codec)
         case "aac": return codec == "aac"
         case "flac": return codec == "flac"
-        case "wav": return ["pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_f32le", "pcm_u8"].contains(codec)
-        case "aiff", "aif": return ["pcm_s16be", "pcm_s24be"].contains(codec)
+        case "wav": return ["pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_f32le", "pcm_f64le", "pcm_u8"].contains(codec)
+        case "aiff", "aif": return ["pcm_s16be", "pcm_s24be", "pcm_s32be", "pcm_s8", "pcm_f32be", "pcm_f64be"].contains(codec)
         case "opus": return codec == "opus"
         case "ogg", "oga": return ["vorbis", "opus", "flac"].contains(codec)
-        case "ac3": return ["ac3", "eac3"].contains(codec)
+        case "ac3": return codec == "ac3"
+        case "eac3": return codec == "eac3"
         case "mka": return true
+        case "mov": return OutputContainer.mov.supportedAudioCodecs.contains(codec)
         default: return false
         }
     }
@@ -343,10 +352,14 @@ public struct AudioStreamInfo: Equatable, Sendable {
     public let channelLayout: String?
     public let timeBase: Rational?
     public let startTime: CMTime
-    public let duration: CMTime?
+    public fileprivate(set) var duration: CMTime?
     public let bitRate: Int64?
     public let language: String?
     public let title: String?
+    public let bitDepth: Int?
+    public let sampleFormat: String?
+    public let profile: String?
+    public let extradataHash: String?
 
     public init(
         index: Int,
@@ -360,7 +373,11 @@ public struct AudioStreamInfo: Equatable, Sendable {
         duration: CMTime? = nil,
         bitRate: Int64? = nil,
         language: String? = nil,
-        title: String? = nil
+        title: String? = nil,
+        bitDepth: Int? = nil,
+        sampleFormat: String? = nil,
+        profile: String? = nil,
+        extradataHash: String? = nil
     ) {
         self.index = index
         self.codecName = codecName
@@ -374,6 +391,33 @@ public struct AudioStreamInfo: Equatable, Sendable {
         self.bitRate = bitRate
         self.language = language
         self.title = title
+        self.bitDepth = bitDepth
+        self.sampleFormat = sampleFormat
+        self.profile = profile
+        self.extradataHash = extradataHash
+    }
+
+    /// These encoders can trim to a sample boundary while preserving the original PCM values.
+    var supportsLosslessSampleTrimming: Bool {
+        let codec = codecName.lowercased()
+        return codec == "flac" || [
+            "pcm_s8", "pcm_u8", "pcm_s16le", "pcm_s16be", "pcm_s24le", "pcm_s24be",
+            "pcm_s32le", "pcm_s32be", "pcm_f32le", "pcm_f32be", "pcm_f64le", "pcm_f64be"
+        ].contains(codec)
+    }
+
+    var packetDurationEstimate: Double {
+        let rate = Double(sampleRate ?? 48_000)
+        guard rate > 0 else { return 0.06 }
+        switch codecName.lowercased() {
+        case "mp3": return 1152 / rate
+        case "aac": return 1024 / rate
+        case "ac3", "eac3": return 1536 / rate
+        case "opus": return 0.02
+        case "vorbis": return 2048 / rate
+        case "alac": return 4096 / rate
+        default: return supportsLosslessSampleTrimming ? 1 / rate : 0.06
+        }
     }
 
     public var displayCodecName: String {
@@ -473,7 +517,7 @@ public struct MediaInfo: Equatable, Sendable {
     public static let supportedAVPlayerExtensions: Set<String> = ["mp4", "mov", "m4v"]
     public static let supportedStreamCopyExtensions: Set<String> = ["mp4", "mov", "m4v", "mkv", "webm", "ts", "mts"]
     public static let supportedAudioExtensions: Set<String> = [
-        "mp3", "m4a", "aac", "wav", "flac", "ogg", "oga", "opus", "aiff", "aif", "mka", "ac3", "alac"
+        "mp3", "m4a", "aac", "wav", "flac", "ogg", "oga", "opus", "aiff", "aif", "mka", "ac3", "eac3", "alac"
     ]
     public static let supportedAVPlayerAudioExtensions: Set<String> = [
         "mp3", "m4a", "aac", "wav", "flac", "aiff", "aif", "ac3"
@@ -486,13 +530,14 @@ public struct MediaInfo: Equatable, Sendable {
     public let formatLongName: String?
     public let fileSize: Int64?
     public let startTime: CMTime
-    public let duration: CMTime
+    public private(set) var duration: CMTime
     public let bitRate: Int64?
     public let videoStreams: [VideoStreamInfo]
-    public let audioStreams: [AudioStreamInfo]
+    public private(set) var audioStreams: [AudioStreamInfo]
     public let auxiliaryStreams: [AuxiliaryStreamInfo]
     public let chapters: [ChapterInfo]
     public let metadata: MediaMetadata
+    public private(set) var audioPacketIndex: AudioPacketIndex?
 
     public init(
         url: URL,
@@ -506,7 +551,8 @@ public struct MediaInfo: Equatable, Sendable {
         audioStreams: [AudioStreamInfo],
         auxiliaryStreams: [AuxiliaryStreamInfo] = [],
         chapters: [ChapterInfo] = [],
-        metadata: MediaMetadata = .empty
+        metadata: MediaMetadata = .empty,
+        audioPacketIndex: AudioPacketIndex? = nil
     ) {
         self.url = url
         self.formatName = formatName
@@ -520,12 +566,36 @@ public struct MediaInfo: Equatable, Sendable {
         self.auxiliaryStreams = auxiliaryStreams
         self.chapters = chapters
         self.metadata = metadata
+        self.audioPacketIndex = audioPacketIndex
     }
 
     public var primaryVideo: VideoStreamInfo? { videoStreams.first }
     public var primaryAudio: AudioStreamInfo? { audioStreams.first }
     public var isAudioOnly: Bool { videoStreams.isEmpty && !audioStreams.isEmpty }
     public var attachedPictureStream: AuxiliaryStreamInfo? { auxiliaryStreams.first(where: \.isAttachedPic) }
+
+    /// Raw ADTS, MP3 and AC-3 demuxers may estimate duration from bitrate.
+    /// The packet scan has exact frame timing and includes end-padding metadata.
+    var needsPacketDuration: Bool {
+        isAudioOnly && ["aac", "mp3", "ac3", "eac3"].contains(formatName.lowercased())
+    }
+
+    mutating func applyAudioPacketIndex(_ index: AudioPacketIndex) {
+        audioPacketIndex = index
+        guard needsPacketDuration, let primary = primaryAudio,
+              let measured = index.mediaDuration(stream: primary.index, sourceStart: startTime) else { return }
+        duration = measured
+        audioStreams[0].duration = measured
+    }
+
+    func withURL(_ url: URL) -> MediaInfo {
+        MediaInfo(
+            url: url, formatName: formatName, formatLongName: formatLongName,
+            fileSize: fileSize, startTime: startTime, duration: duration, bitRate: bitRate,
+            videoStreams: videoStreams, audioStreams: audioStreams, auxiliaryStreams: auxiliaryStreams,
+            chapters: chapters, metadata: metadata, audioPacketIndex: audioPacketIndex
+        )
+    }
 
     public var containerExtension: String {
         let ext = url.pathExtension.lowercased()

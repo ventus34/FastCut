@@ -174,6 +174,7 @@ public final class AppState {
     private var keyframeTask: Task<Void, Never>?
     private var remuxTask: Task<Void, Never>?
     private var coverArtTask: Task<Void, Never>?
+    private var audioPacketTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
     private var tempPreviewURL: URL?
     private var keyboardMonitor: KeyboardMonitor?
@@ -461,7 +462,7 @@ public final class AppState {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         var types: [UTType] = [.mpeg4Movie, .quickTimeMovie, .movie, .audiovisualContent, .audio, .mp3, .mpeg4Audio, .wav, .aiff]
-        for ext in ["mkv", "webm", "ts", "mts", "flac", "ogg", "oga", "opus", "mka", "aac", "ac3", "alac"] {
+        for ext in ["mkv", "webm", "ts", "mts", "flac", "ogg", "oga", "opus", "mka", "aac", "ac3", "eac3", "alac"] {
             if let ut = UTType(filenameExtension: ext) { types.append(ut) }
         }
         panel.allowedContentTypes = types
@@ -555,6 +556,8 @@ public final class AppState {
         keyframeTask?.cancel()
         remuxTask?.cancel()
         coverArtTask?.cancel()
+        audioPacketTask?.cancel()
+        audioPacketTask = nil
         coverArtImage = nil
         detection.reset()
         split.reset()
@@ -602,7 +605,7 @@ public final class AppState {
         probeTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let info = try await self.mediaProbe.probe(url: standardized)
+                let info = try await self.mediaProbe.probe(url: standardized, includeAudioPackets: false)
                 guard !Task.isCancelled, self.sessionGeneration == generation else { return }
 
                 self.mediaInfo = info
@@ -610,6 +613,7 @@ public final class AppState {
                 if !preserveExportSettings {
                     self.export.resetSettings(for: info)
                 }
+                self.scheduleAudioPacketIndexIfNeeded()
                 if info.audioStreams.isEmpty {
                     self.activeAudioStreamIndex = nil
                 } else if let desiredIdx = restoredActiveAudioStreamIndex,
@@ -905,6 +909,32 @@ public final class AppState {
                 self.coverArtImage = image
             } catch {
                 // Non-fatal: placeholder art remains displayed.
+            }
+        }
+    }
+
+    private func scheduleAudioPacketIndexIfNeeded() {
+        guard audioPacketTask == nil, let info = mediaInfo, info.audioPacketIndex == nil,
+              export.mode != .audioConvert,
+              info.isAudioOnly || export.operation == .extractAudio,
+              info.audioStreams.contains(where: { !$0.supportsLosslessSampleTrimming }) else { return }
+        let generation = sessionGeneration
+        audioPacketTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let index = try await self.mediaProbe.audioPacketIndex(for: info)
+                guard !Task.isCancelled, self.sessionGeneration == generation, var updated = self.mediaInfo else { return }
+                updated.applyAudioPacketIndex(index)
+                self.mediaInfo = updated
+                if self.detection.pendingDetectionResult?.kind == .silence {
+                    self.recomputeSilenceSavings()
+                }
+                if self.export.isShowingSheet {
+                    self.refreshActiveExportPlan()
+                }
+            } catch {
+                // The planner reports an estimated duration until packet data is available.
+                // The exporter independently verifies boundaries before writing.
             }
         }
     }
@@ -1361,7 +1391,7 @@ public final class AppState {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         var types: [UTType] = [.audio, .mpeg4Audio, .mp3, .wav, .aiff]
-        for ext in ["m4a", "opus", "flac", "ac3", "mka", "aac"] {
+        for ext in ["m4a", "opus", "flac", "ac3", "eac3", "mka", "aac"] {
             if let ut = UTType(filenameExtension: ext) { types.append(ut) }
         }
         panel.allowedContentTypes = types
@@ -1633,7 +1663,8 @@ public final class AppState {
             operation: export.operation,
             mode: export.mode,
             outputContainer: export.selectedOutputContainer,
-            ffmpegAvailable: ffmpegAvailable
+            ffmpegAvailable: ffmpegAvailable,
+            audioConversion: export.mode == .audioConvert ? export.audioConversion : nil
         )
     }
 
@@ -1645,7 +1676,8 @@ public final class AppState {
             operation: export.operation,
             mode: export.mode,
             outputContainer: export.selectedOutputContainer,
-            ffmpegAvailable: ffmpegAvailable
+            ffmpegAvailable: ffmpegAvailable,
+            audioConversion: export.mode == .audioConvert ? export.audioConversion : nil
         )
     }
 
@@ -2234,9 +2266,11 @@ public final class AppState {
             initialOperation: initialOperation,
             settings: settings
         )
+        scheduleAudioPacketIndexIfNeeded()
     }
 
     public func refreshActiveExportPlan() {
+        scheduleAudioPacketIndexIfNeeded()
         export.refreshPlan(
             session: session,
             mediaInfo: mediaInfo,
@@ -2348,6 +2382,7 @@ public final class AppState {
         keyframeTask?.cancel()
         remuxTask?.cancel()
         coverArtTask?.cancel()
+        audioPacketTask?.cancel()
         coverArtImage = nil
         detection.reset()
         split.reset()

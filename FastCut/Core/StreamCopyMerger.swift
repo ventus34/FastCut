@@ -25,7 +25,8 @@ public final class StreamCopyMerger: Sendable {
         outputURL: URL,
         containerExtension: String,
         sourceVideo: VideoStreamInfo? = nil,
-        isAudioOnly: Bool = false
+        isAudioOnly: Bool = false,
+        sourceAudio: [AudioStreamInfo] = []
     ) -> [String] {
         var args = [
             "-nostdin", "-hide_banner", "-y",
@@ -34,16 +35,17 @@ public final class StreamCopyMerger: Sendable {
             "-i", concatListURL.path
         ]
         if isAudioOnly {
+            args.insert("-xerror", at: 3)
             args.append(contentsOf: ["-vn", "-map", "0:a"])
         } else {
             args.append(contentsOf: ["-map", "0:v:0", "-map", "0:a?"])
         }
-        args.append(contentsOf: [
-            // Raw FLAC concat with -c copy keeps clip 1's STREAMINFO total_samples and
-            // resets frame sample numbers; lossless -c:a flac writes valid headers.
-            "-c", (isAudioOnly && containerExtension == "flac") ? "flac" : "copy",
-            "-map_metadata", "0"
-        ])
+        args += ["-c", "copy", "-map_metadata", "0"]
+        if isAudioOnly {
+            for (position, stream) in sourceAudio.enumerated() where stream.codecName.lowercased() == "flac" {
+                args += AudioMuxerArguments.flacEncoder(stream: stream, outputIndex: position)
+            }
+        }
 
         if containerExtension == "mp4" || containerExtension == "m4v" || containerExtension == "m4a" {
             args.append(contentsOf: ["-movflags", "+faststart"])
@@ -82,15 +84,30 @@ public final class StreamCopyMerger: Sendable {
             try? fm.removeItem(at: tempDir)
         }
 
+        let reference = plan.clips.first?.mediaInfo
+        let ext = plan.containerExtension.isEmpty ? "mp4" : plan.containerExtension
+        var inputURLs = plan.clips.map(\.url)
+        if reference?.isAudioOnly == true && plan.clips.contains(where: { $0.mediaInfo?.auxiliaryStreams.isEmpty == false }) {
+            // The concat demuxer matches streams by position. Remove cover art and
+            // other auxiliary streams from every input before joining.
+            for (index, clip) in plan.clips.enumerated() {
+                try Task.checkCancellation()
+                let cleanURL = tempDir.appendingPathComponent("audio-\(index).\(ext)")
+                let args = ["-nostdin", "-hide_banner", "-y", "-xerror", "-i", clip.url.path,
+                            "-map", "0:a", "-vn", "-c:a", "copy", "-map_metadata", "0"]
+                    + AudioMuxerArguments.container(ext) + [cleanURL.path]
+                _ = try await runner.run(executableURL: ffmpeg, arguments: args)
+                inputURLs[index] = cleanURL
+            }
+        }
+
         let concatListURL = tempDir.appendingPathComponent("concat.txt")
-        let concatContent = plan.clips
-            .map { "file '\(FFmpegConcatEscaper.escapePath($0.url.path))'" }
+        let concatContent = inputURLs
+            .map { "file '\(FFmpegConcatEscaper.escapePath($0.path))'" }
             .joined(separator: "\n") + "\n"
         try concatContent.write(to: concatListURL, atomically: true, encoding: .utf8)
 
-        let ext = plan.containerExtension.isEmpty ? "mp4" : plan.containerExtension
         let tempFinalURL = tempDir.appendingPathComponent("merged.\(ext)")
-        let reference = plan.clips.first?.mediaInfo
 
         onProgress(ExportProgress(
             fractionCompleted: 0.05,
@@ -106,7 +123,8 @@ public final class StreamCopyMerger: Sendable {
             outputURL: tempFinalURL,
             containerExtension: ext,
             sourceVideo: reference?.primaryVideo,
-            isAudioOnly: reference?.isAudioOnly == true
+            isAudioOnly: reference?.isAudioOnly == true,
+            sourceAudio: reference?.audioStreams ?? []
         )
 
         _ = try await runner.run(executableURL: ffmpeg, arguments: args, captureStdout: false) { line in
@@ -136,6 +154,8 @@ public final class StreamCopyMerger: Sendable {
         if let reference {
             if !reference.isAudioOnly {
                 try StreamCopyHDR.restoreMOVMetadata(in: tempFinalURL, video: reference.primaryVideo)
+            } else {
+                try await AudioMuxerArguments.requireDecodableAudio(at: tempFinalURL, ffmpeg: ffmpeg, runner: runner)
             }
             let report = try await verifier.verifyMerge(
                 tempURL: tempFinalURL,
@@ -151,7 +171,7 @@ public final class StreamCopyMerger: Sendable {
                 throw StreamCopyExportError.verificationFailed("Merged output file is empty.")
             }
 
-            verified = try await probe.probe(url: tempFinalURL)
+            verified = try await probe.probe(url: tempFinalURL, includeAudioPackets: false)
             guard verified.primaryVideo != nil || verified.primaryAudio != nil else {
                 throw StreamCopyExportError.verificationFailed("Merged output contains no readable media stream.")
             }
@@ -170,7 +190,7 @@ public final class StreamCopyMerger: Sendable {
         return ExportResult(
             outputURL: plan.outputURL,
             outputURLs: [plan.outputURL],
-            verifiedMediaInfo: verified,
+            verifiedMediaInfo: verified.withURL(plan.outputURL),
             fileSize: fileSize
         )
     }

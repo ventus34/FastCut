@@ -172,7 +172,7 @@ public final class ProjectCoordinator {
                     relinked = promptRelinkOptionalFile(
                         title: "Missing External Audio",
                         message: "External audio “\(expectedName)” could not be found. Locate it or continue without external audio.",
-                        extensions: ["m4a", "mp3", "wav", "aiff", "opus", "flac", "ac3", "mka", "aac"]
+                        extensions: ["m4a", "mp3", "wav", "aiff", "opus", "flac", "ac3", "eac3", "mka", "aac"]
                     )
                 }
                 if let relinked {

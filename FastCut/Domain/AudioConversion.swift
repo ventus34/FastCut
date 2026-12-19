@@ -81,7 +81,8 @@ public enum AudioOutputFormat: String, CaseIterable, Identifiable, Codable, Send
         case .aiff:
             switch pcmBitDepth {
             case .bit16: return "pcm_s16be"
-            case .bit24, .bit32Float: return "pcm_s24be"
+            case .bit24: return "pcm_s24be"
+            case .bit32Float: return "pcm_f32be"
             }
         }
     }
@@ -272,6 +273,13 @@ public struct AudioLoudnessNormalization: Equatable, Codable, Sendable {
 public struct AudioConversionSettings: Equatable, Codable, Sendable {
     public static let bitratePresetsKbps: [Int] = [64, 96, 128, 160, 192, 256, 320]
     public static let opusSupportedSampleRates: Set<Int> = [8_000, 12_000, 16_000, 24_000, 48_000]
+    private static let mp3SampleRates: Set<Int> = [
+        8_000, 11_025, 12_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000
+    ]
+    private static let aacSampleRates: Set<Int> = [
+        7_350, 8_000, 11_025, 12_000, 16_000, 22_050, 24_000, 32_000, 44_100,
+        48_000, 64_000, 88_200, 96_000
+    ]
 
     public var format: AudioOutputFormat
     public var bitrateMode: AudioBitrateMode
@@ -335,10 +343,94 @@ public struct AudioConversionSettings: Equatable, Codable, Sendable {
             }
             return 48_000
         }
-        if loudnessNormalization.enabled {
-            return sourceRate
+        if let sourceRate, let supported = supportedSampleRates, !supported.contains(sourceRate) {
+            return supported.sorted().min(by: { abs($0 - sourceRate) < abs($1 - sourceRate) })
         }
-        return nil
+        return sourceRate
+    }
+
+    /// Ogg Opus always exposes a 48 kHz decoding clock, regardless of the encoder input rate.
+    public func expectedDecodedSampleRate(sourceRate: Int?) -> Int? {
+        format == .opus ? 48_000 : resolvedSampleRate(sourceRate: sourceRate)
+    }
+
+    private var supportedSampleRates: Set<Int>? {
+        switch format {
+        case .mp3: return Self.mp3SampleRates
+        case .aac: return Self.aacSampleRates
+        case .opus: return Self.opusSupportedSampleRates
+        default: return nil
+        }
+    }
+
+    func encoderName(hasLibVorbis: Bool) -> String {
+        switch format {
+        case .mp3: return "libmp3lame"
+        case .opus: return "libopus"
+        case .ogg: return hasLibVorbis ? "libvorbis" : "vorbis"
+        default: return expectedProbeCodecName
+        }
+    }
+
+    func validationErrors(for streams: [AudioStreamInfo], encoders: Set<String>?) -> [String] {
+        var errors: [String] = []
+        if streams.count > 1 && !AudioExtractContainer.supportsMultipleAudioStreams(format.fileExtension) {
+            errors.append("\(format.displayName) can contain only one audio track. Select one track or choose a multi-track format such as M4A.")
+        }
+        let hasLibVorbis = encoders?.contains("libvorbis") == true
+        let encoder = encoderName(hasLibVorbis: hasLibVorbis)
+        if let encoders, !encoders.contains(encoder) {
+            errors.append("The installed FFmpeg does not provide the \(encoder) encoder for \(format.displayName).")
+        }
+        if let explicit = sampleRate.hertz, let supported = supportedSampleRates,
+           format != .opus, !supported.contains(explicit) {
+            errors.append("\(format.displayName) does not support \(sampleRate.displayName). Choose a compatible sample rate.")
+        }
+
+        for stream in streams {
+            let count = channels.channelCount ?? stream.channels
+            let track = "Audio track #\(stream.index)"
+            if let count {
+                if format == .mp3 && count > 2 {
+                    errors.append("\(track): MP3 supports mono or stereo. Choose a downmix.")
+                }
+                if format == .ogg, encoders != nil, !hasLibVorbis, count != 2 {
+                    errors.append("\(track): the installed native Vorbis encoder requires stereo. Choose Stereo or install FFmpeg with libvorbis.")
+                }
+                if [.aac, .alac, .flac, .opus].contains(format) && count > 8 {
+                    errors.append("\(track): \(format.displayName) supports at most eight channels. Choose a downmix.")
+                }
+            }
+            if format == .mp3, bitrateMode == .cbr,
+               let rate = resolvedSampleRate(sourceRate: stream.sampleRate) {
+                let allowed = rate >= 32_000
+                    ? [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
+                    : [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]
+                if !allowed.contains(bitrateKbps) {
+                    errors.append("\(track): \(bitrateKbps) kbps is unavailable for MP3 at \(rate) Hz.")
+                }
+            }
+            if format == .aac, bitrateMode == .cbr, let count,
+               let rate = resolvedSampleRate(sourceRate: stream.sampleRate),
+               Double(bitrateKbps) * 1_000.0 > Double(rate) * Double(count) * 6.0 {
+                errors.append("\(track): \(bitrateKbps) kbps exceeds the AAC encoder's limit for \(rate) Hz and \(count) channel(s).")
+            }
+        }
+        if format == .flac && !(0...8).contains(flacCompressionLevel) {
+            errors.append("FLAC compression must be between 0 and 8.")
+        }
+        if !fadeInSeconds.isFinite || !fadeOutSeconds.isFinite || fadeInSeconds < 0 || fadeOutSeconds < 0 {
+            errors.append("Fade durations must be finite and nonnegative.")
+        }
+        if loudnessNormalization.enabled {
+            let ln = loudnessNormalization
+            if !(-40.0 ... -5.0).contains(ln.targetLUFS) ||
+                !(-9.0 ... 0.0).contains(ln.truePeakDBTP) ||
+                !(1.0 ... 20.0).contains(ln.loudnessRangeLU) {
+                errors.append("Loudness normalization targets are outside the supported EBU R128 filter ranges.")
+            }
+        }
+        return errors
     }
 
     public var hasFilters: Bool {
@@ -354,8 +446,7 @@ public struct AudioConversionSettings: Equatable, Codable, Sendable {
                 parts.append("VBR \(vbrQuality.displayName)")
             }
         } else if format.isPCM {
-            let depth = (format == .aiff && pcmBitDepth == .bit32Float) ? .bit24 : pcmBitDepth
-            parts.append(depth.displayName)
+            parts.append(pcmBitDepth.displayName)
         } else if format == .flac {
             parts.append("Level \(flacCompressionLevel)")
         }
@@ -372,35 +463,33 @@ public struct AudioConversionSettings: Equatable, Codable, Sendable {
     }
 
     public func estimatedBitrateBps(source streams: [AudioStreamInfo]) -> Double {
-        let count = Double(max(1, streams.count))
-        let firstRate = streams.first?.sampleRate ?? 48_000
-        let sr = Double(resolvedSampleRate(sourceRate: firstRate) ?? firstRate)
-        let ch = Double(channels.channelCount ?? streams.first?.channels ?? 2)
-
-        let perStreamBps: Double
-        switch format {
-        case .mp3, .aac, .ogg:
-            perStreamBps = Double(bitrateMode == .cbr ? bitrateKbps : vbrQuality.approximateKbps) * 1_000.0
-        case .opus:
-            let kbps: Int
-            if bitrateMode == .cbr {
-                kbps = bitrateKbps
-            } else {
-                switch vbrQuality {
-                case .high: kbps = 192
-                case .medium: kbps = 128
-                case .compact: kbps = 96
+        let inputStreams = streams.isEmpty ? [AudioStreamInfo(index: 0, codecName: "unknown")] : streams
+        return inputStreams.reduce(0.0) { total, stream in
+            let sourceRate = stream.sampleRate ?? 48_000
+            let sr = Double(resolvedSampleRate(sourceRate: sourceRate) ?? sourceRate)
+            let ch = Double(channels.channelCount ?? stream.channels ?? 2)
+            let bitrate: Double
+            switch format {
+            case .mp3, .aac, .ogg:
+                bitrate = Double(bitrateMode == .cbr ? bitrateKbps : vbrQuality.approximateKbps) * 1_000.0
+            case .opus:
+                let kbps: Int
+                if bitrateMode == .cbr {
+                    kbps = bitrateKbps
+                } else {
+                    switch vbrQuality {
+                    case .high: kbps = 192
+                    case .medium: kbps = 128
+                    case .compact: kbps = 96
+                    }
                 }
+                bitrate = Double(kbps) * 1_000.0
+            case .wav, .aiff:
+                bitrate = sr * ch * Double(pcmBitDepth.rawValue)
+            case .flac, .alac:
+                bitrate = sr * ch * Double(max(16, stream.bitDepth ?? 24)) * 0.58
             }
-            perStreamBps = Double(kbps) * 1_000.0
-        case .wav:
-            perStreamBps = sr * ch * Double(pcmBitDepth.rawValue)
-        case .aiff:
-            let effectiveBits = pcmBitDepth == .bit32Float ? 24 : pcmBitDepth.rawValue
-            perStreamBps = sr * ch * Double(effectiveBits)
-        case .flac, .alac:
-            perStreamBps = sr * ch * 16.0 * 0.58
+            return total + bitrate
         }
-        return perStreamBps * count
     }
 }
