@@ -83,6 +83,12 @@ struct FastCutApp: App {
                 .keyboardShortcut("o", modifiers: .command)
                 .disabled(focusedAppState == nil || isBusy)
 
+                Button("Open Folder / Compilation…") {
+                    focusedAppState?.openFolderPicker()
+                }
+                .keyboardShortcut("o", modifiers: [.command, .shift])
+                .disabled(focusedAppState == nil || isBusy)
+
                 Button("Open Project…") {
                     focusedAppState?.openProjectPicker()
                 }
@@ -142,11 +148,18 @@ struct FastCutApp: App {
 
                 Divider()
 
-                Button("Export (Stream Copy)…") {
+                Button(focusedAppState?.compilation.isActive == true ? "Export Compilation…" : "Export (Stream Copy)…") {
                     focusedAppState?.openExportSheet()
                 }
                 .keyboardShortcut("s", modifiers: .command)
                 .disabled(!hasSession || isBusy)
+
+                if focusedAppState?.compilation.isActive == true {
+                    Button("Export Current Clip Only…") {
+                        focusedAppState?.openSingleClipExportSheet()
+                    }
+                    .disabled(!hasSession || isBusy)
+                }
 
                 Button("Quick Export to Queue") {
                     focusedAppState?.quickExport()
@@ -279,6 +292,48 @@ struct FastCutApp: App {
                 }
                 .keyboardShortcut("b", modifiers: .command)
                 .disabled(!hasSession || isBusy)
+
+                Button("Toggle Clips Sidebar") {
+                    focusedAppState?.toggleClipsSidebar()
+                }
+                .keyboardShortcut("1", modifiers: .command)
+                .disabled(!hasSession || isBusy)
+
+                if focusedAppState?.compilation.isActive == true {
+                    Button(focusedAppState?.isCompilationPreviewActive == true ? "Stop Compilation Preview" : "Play Compilation Preview") {
+                        focusedAppState?.toggleCompilationPreview()
+                    }
+                    .disabled(isBusy)
+
+                    Button("Include / Exclude Current Clip") {
+                        focusedAppState?.toggleCurrentClipIncluded()
+                    }
+                    .disabled(isBusy)
+
+                    Button("Previous Clip") {
+                        focusedAppState?.selectPreviousCompilationClip()
+                    }
+                    .keyboardShortcut(.upArrow, modifiers: .option)
+                    .disabled(isBusy)
+
+                    Button("Next Clip") {
+                        focusedAppState?.selectNextCompilationClip()
+                    }
+                    .keyboardShortcut(.downArrow, modifiers: .option)
+                    .disabled(isBusy)
+
+                    Button("Move Clip Earlier") {
+                        focusedAppState?.moveCurrentCompilationClip(by: -1)
+                    }
+                    .keyboardShortcut(.upArrow, modifiers: [.command, .option])
+                    .disabled(isBusy)
+
+                    Button("Move Clip Later") {
+                        focusedAppState?.moveCurrentCompilationClip(by: 1)
+                    }
+                    .keyboardShortcut(.downArrow, modifiers: [.command, .option])
+                    .disabled(isBusy)
+                }
 
                 Button("Move Selected Segment Earlier") {
                     focusedAppState?.moveSelectedSegmentOrder(by: -1)

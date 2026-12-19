@@ -56,16 +56,22 @@ struct MultiFileActionSheetView: View {
 
                 Spacer()
 
-                Button("Merge Compatible Clips…") {
+                Button("Batch Process Separately…") {
+                    let files = urls
+                    appState.pendingMultiFileURLs = nil
+                    appState.openBatchSheet(with: files)
+                }
+
+                Button("Quick Merge…") {
                     let files = urls
                     appState.pendingMultiFileURLs = nil
                     appState.openMergeSheet(with: files)
                 }
 
-                Button("Batch Process Separately…") {
+                Button("Build Compilation…") {
                     let files = urls
                     appState.pendingMultiFileURLs = nil
-                    appState.openBatchSheet(with: files)
+                    appState.openCompilation(urls: files, folderURL: files.first?.deletingLastPathComponent(), preserveOrder: true)
                 }
                 .keyboardShortcut(.defaultAction)
             }

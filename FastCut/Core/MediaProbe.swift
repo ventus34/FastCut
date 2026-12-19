@@ -226,6 +226,7 @@ public final class MediaProbe: Sendable {
             guard !trimmed.isEmpty else { continue }
             lowered[key.lowercased()] = trimmed
         }
+        let rawCreation = lowered["com.apple.quicktime.creationdate"] ?? lowered["creation_time"]
         return MediaMetadata(
             title: lowered["title"],
             artist: lowered["artist"],
@@ -233,8 +234,47 @@ public final class MediaProbe: Sendable {
             albumArtist: lowered["album_artist"] ?? lowered["albumartist"],
             date: lowered["date"] ?? lowered["year"],
             genre: lowered["genre"],
-            track: lowered["track"] ?? lowered["tracknumber"]
+            track: lowered["track"] ?? lowered["tracknumber"],
+            creationDate: rawCreation.flatMap(Self.parseCreationDate)
         )
+    }
+
+    public static func parseCreationDate(_ raw: String) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let isoFrac = ISO8601DateFormatter()
+        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = isoFrac.date(from: trimmed) {
+            return date
+        }
+
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+        if let date = iso.date(from: trimmed) {
+            return date
+        }
+
+        let tzNoColon = DateFormatter()
+        tzNoColon.locale = Locale(identifier: "en_US_POSIX")
+        tzNoColon.dateFormat = "yyyy-MM-dd'T'HH:mm:ssZ"
+        if let date = tzNoColon.date(from: trimmed) {
+            return date
+        }
+
+        let utcPlain = DateFormatter()
+        utcPlain.locale = Locale(identifier: "en_US_POSIX")
+        utcPlain.timeZone = TimeZone(secondsFromGMT: 0)
+        utcPlain.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        if let date = utcPlain.date(from: trimmed) {
+            return date
+        }
+
+        let isoSpaceFrac = DateFormatter()
+        isoSpaceFrac.locale = Locale(identifier: "en_US_POSIX")
+        isoSpaceFrac.timeZone = TimeZone(secondsFromGMT: 0)
+        isoSpaceFrac.dateFormat = "yyyy-MM-dd HH:mm:ss.SSSSSS"
+        return isoSpaceFrac.date(from: trimmed)
     }
 
     private static func buildVideoStream(from raw: RawStream, fallbackDuration: CMTime) -> VideoStreamInfo {

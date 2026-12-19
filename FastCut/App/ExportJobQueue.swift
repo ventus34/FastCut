@@ -52,6 +52,7 @@ public final class ExportJobQueue {
             filenameTemplate: String
         )
         case merge(plan: MergePlan)
+        case compilation(plan: CompilationExportPlan)
     }
 
     public struct Job: Identifiable {
@@ -110,6 +111,7 @@ public final class ExportJobQueue {
 
     private let videoExporter: VideoExporter
     private let merger: StreamCopyMerger
+    private let compilationExporter: CompilationExporter
     private let mediaProbe: MediaProbe
     private let diskCache: MediaDiskCache?
     private let store: PersistentQueueStore
@@ -124,6 +126,7 @@ public final class ExportJobQueue {
         exporter: StreamCopyExporter = StreamCopyExporter(),
         smartCutExporter: SmartCutExporter = SmartCutExporter(),
         merger: StreamCopyMerger = StreamCopyMerger(),
+        compilationExporter: CompilationExporter = CompilationExporter(),
         storageURL: URL? = nil,
         autoStartRecoveredQueued: Bool = true,
         mediaProbe: MediaProbe = MediaProbe(),
@@ -133,6 +136,7 @@ public final class ExportJobQueue {
     ) {
         self.videoExporter = VideoExporter(streamCopy: exporter, smartCut: smartCutExporter)
         self.merger = merger
+        self.compilationExporter = compilationExporter
         self.mediaProbe = mediaProbe
         self.diskCache = diskCache
         self.store = PersistentQueueStore(storageURL: storageURL)
@@ -284,6 +288,26 @@ public final class ExportJobQueue {
         return job.id
     }
 
+    @discardableResult
+    public func enqueueCompilation(
+        plan: CompilationExportPlan,
+        protectExistingDestination: Bool = false
+    ) -> UUID {
+        let descriptor = PersistedCompilationJobDescriptor.make(
+            plan: plan,
+            protectExistingDestination: protectExistingDestination
+        )
+        let job = Job(
+            title: plan.outputURL.lastPathComponent,
+            descriptor: .compilation(descriptor),
+            payload: .compilation(plan: plan)
+        )
+        jobs.append(job)
+        persistSnapshot()
+        startWorkerIfNeeded()
+        return job.id
+    }
+
     public func startPending() {
         startWorkerIfNeeded()
     }
@@ -310,6 +334,9 @@ public final class ExportJobQueue {
         case .merge(var mrg):
             mrg.protectExistingDestination = true
             jobs[idx].descriptor = .merge(mrg)
+        case .compilation(var comp):
+            comp.protectExistingDestination = true
+            jobs[idx].descriptor = .compilation(comp)
         }
         persistSnapshot()
         startWorkerIfNeeded()
@@ -331,6 +358,9 @@ public final class ExportJobQueue {
             case .merge(var mrg):
                 mrg.protectExistingDestination = true
                 jobs[idx].descriptor = .merge(mrg)
+            case .compilation(var comp):
+                comp.protectExistingDestination = true
+                jobs[idx].descriptor = .compilation(comp)
             }
             anyQueued = true
         }
@@ -426,6 +456,12 @@ public final class ExportJobQueue {
                     mutated = true
                 }
                 descriptor = .merge(mrg)
+            case .compilation(var comp):
+                if !comp.protectExistingDestination {
+                    comp.protectExistingDestination = true
+                    mutated = true
+                }
+                descriptor = .compilation(comp)
             }
 
             restored.append(
@@ -562,6 +598,8 @@ public final class ExportJobQueue {
                         )
                     case .merge(let plan):
                         return try await self.merger.merge(plan: plan, onProgress: onProgress)
+                    case .compilation(let plan):
+                        return try await self.compilationExporter.export(plan: plan, onProgress: onProgress)
                     }
                 }
                 self.activeTask = task
@@ -668,6 +706,18 @@ public final class ExportJobQueue {
                 let required = Int64(Double(estimated) * 1.25) + 16 * 1024 * 1024
                 try checkDiskSpace(for: plan.outputURL, requiredBytes: required)
             }
+        case (.compilation(let plan), .compilation(let desc)):
+            if desc.protectExistingDestination && !resolveConflict,
+               let existing = OutputFiles.firstExisting([plan.outputURL]) {
+                throw PreflightError.validationFailed(
+                    "Destination file “\(existing.lastPathComponent)” already exists.",
+                    reason: .destinationExists
+                )
+            }
+            if let estimated = plan.estimatedOutputBytes, estimated > 0 {
+                let required = Int64(Double(estimated) * 2.15) + 16 * 1024 * 1024
+                try checkDiskSpace(for: plan.outputURL, requiredBytes: required)
+            }
         default:
             break
         }
@@ -691,6 +741,12 @@ public final class ExportJobQueue {
             )
         case .merge(let desc):
             return try await preflightMerge(
+                descriptor: desc,
+                allowModifiedSource: allowModifiedSource,
+                resolveNameConflict: resolveNameConflict
+            )
+        case .compilation(let desc):
+            return try await preflightCompilation(
                 descriptor: desc,
                 allowModifiedSource: allowModifiedSource,
                 resolveNameConflict: resolveNameConflict
@@ -977,6 +1033,71 @@ public final class ExportJobQueue {
         }
 
         return .merge(plan: plan)
+    }
+
+    private func preflightCompilation(
+        descriptor: PersistedCompilationJobDescriptor,
+        allowModifiedSource: Bool,
+        resolveNameConflict: Bool
+    ) async throws -> JobPayload {
+        var clips: [CompilationClip] = []
+        for (idx, clipDesc) in descriptor.clips.enumerated() {
+            let url = URL(fileURLWithPath: clipDesc.sourcePath).standardizedFileURL
+            try checkFileAvailable(url: url, role: "Compilation clip #\(idx + 1)")
+            if !allowModifiedSource, let expected = clipDesc.sourceIdentity {
+                if CacheFileIdentity.compute(for: url) != expected {
+                    throw PreflightError.validationFailed(
+                        "Compilation clip “\(url.lastPathComponent)” changed since this job was queued.",
+                        reason: .sourceModified
+                    )
+                }
+            }
+            let info = try await mediaProbe.probe(url: url, includeAudioPackets: false)
+            let session = clipDesc.toEditSession(resolvedURL: url, fallbackDuration: info.duration)
+            clips.append(CompilationClip(
+                url: url,
+                isIncluded: true,
+                mediaInfo: info,
+                session: session,
+                recordedDate: clipDesc.recordedDate ?? info.metadata.creationDate
+            ))
+        }
+
+        var outputURL = URL(fileURLWithPath: descriptor.outputPath)
+        try checkDestinationParentAvailable(for: outputURL)
+
+        if FileManager.default.fileExists(atPath: outputURL.path) {
+            if resolveNameConflict {
+                outputURL = ExportCoordinator.uniqueURL(outputURL)
+            } else if descriptor.protectExistingDestination {
+                throw PreflightError.validationFailed(
+                    "Destination file “\(outputURL.lastPathComponent)” already exists. Use “Retry New Name” to save alongside it.",
+                    reason: .destinationExists
+                )
+            }
+        }
+
+        let plan = CompilationPlanner.makePlan(
+            clips: clips,
+            outputURL: outputURL,
+            exportMode: descriptor.exportMode,
+            chapterMode: descriptor.chapterMode,
+            normalization: descriptor.normalization,
+            ffmpegAvailable: true
+        )
+        if !plan.canExport {
+            let reason = plan.generalBlockingIssues.first
+                ?? plan.blockingStreamCopyIssues.first?.message
+                ?? "Compilation plan is no longer valid."
+            throw PreflightError.validationFailed(reason)
+        }
+
+        if let estimated = plan.estimatedOutputBytes, estimated > 0 {
+            let required = Int64(Double(estimated) * 2.15) + 16 * 1024 * 1024
+            try checkDiskSpace(for: outputURL, requiredBytes: required)
+        }
+
+        return .compilation(plan: plan)
     }
 
     private func checkFileAvailable(url: URL, role: String) throws {

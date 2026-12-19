@@ -33,6 +33,13 @@ struct ShortcutsSheetView: View {
             ("⌘ + / ⌘ - / ⌘ 0", "Zoom in / out / reset timeline"),
             ("⌘ Z / ⇧ ⌘ Z", "Undo / Redo")
         ]),
+        ("Compilation & Folder", [
+            ("⇧ ⌘ O", "Open folder as Compilation"),
+            ("⌘ 1", "Toggle Clips sidebar / browse folder"),
+            ("⌥ ↑ / ⌥ ↓", "Previous / Next clip in compilation"),
+            ("V", "Include / Exclude current clip"),
+            ("⌥ ⌘ ↑ / ⌥ ⌘ ↓", "Move current clip earlier / later")
+        ]),
         ("Export, Tools & Windows", [
             ("R / ⇧ R", "Rotate 90° CW / CCW (lossless)"),
             ("⌘ O", "Open video"),

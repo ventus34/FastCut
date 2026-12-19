@@ -1,8 +1,14 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+@MainActor
+private final class MergeClipsDragModel: ObservableObject {
+    @Published var draggingClipID: UUID?
+}
+
 struct MergeClipsSheetView: View {
     let appState: AppState
+    @StateObject private var dragModel = MergeClipsDragModel()
 
     private static let byteFormatter: ByteCountFormatter = {
         let f = ByteCountFormatter()
@@ -71,6 +77,26 @@ struct MergeClipsSheetView: View {
             }
             Spacer()
             if !appState.merge.clips.isEmpty {
+                Menu("Sort") {
+                    Button("Name (A–Z)") {
+                        let sorted = appState.merge.clips.map(\.url).sorted {
+                            $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
+                        }
+                        appState.openMergeSheet(with: sorted)
+                    }
+                    Button("Recorded Date (Oldest)") {
+                        let sorted = appState.merge.clips.sorted { lhs, rhs in
+                            let ld = lhs.mediaInfo?.metadata.creationDate ?? FolderScanner.fallbackFileDate(for: lhs.url) ?? .distantFuture
+                            let rd = rhs.mediaInfo?.metadata.creationDate ?? FolderScanner.fallbackFileDate(for: rhs.url) ?? .distantFuture
+                            if ld != rd { return ld < rd }
+                            return lhs.url.lastPathComponent.localizedStandardCompare(rhs.url.lastPathComponent) == .orderedAscending
+                        }.map(\.url)
+                        appState.openMergeSheet(with: sorted)
+                    }
+                }
+                .controlSize(.small)
+                .disabled(appState.merge.isMerging)
+
                 Button("Clear") {
                     appState.merge.clearClips()
                 }
@@ -152,11 +178,23 @@ struct MergeClipsSheetView: View {
                         }
                         .padding(8)
                         .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
+                        .onDrag {
+                            dragModel.draggingClipID = clip.id
+                            return NSItemProvider(object: clip.id.uuidString as NSString)
+                        }
+                        .onDrop(
+                            of: [.text],
+                            delegate: MergeClipDropDelegate(
+                                targetClipID: clip.id,
+                                appState: appState,
+                                dragModel: dragModel
+                            )
+                        )
                     }
                 }
             }
         }
-        .frame(height: 190)
+        .frame(height: 230)
         .overlay(
             RoundedRectangle(cornerRadius: 6)
                 .strokeBorder(appState.merge.isDropTargeted ? Color.accentColor : Color.white.opacity(0.08), lineWidth: appState.merge.isDropTargeted ? 2 : 1)
@@ -233,6 +271,14 @@ struct MergeClipsSheetView: View {
             Spacer()
 
             if !appState.merge.isMerging {
+                if !appState.merge.clips.isEmpty {
+                    Button("Trim in Compilation…") {
+                        let urls = appState.merge.clips.map(\.url)
+                        appState.merge.dismissSheet()
+                        appState.openCompilation(urls: urls, folderURL: urls.first?.deletingLastPathComponent(), preserveOrder: true)
+                    }
+                }
+
                 Button("Queue in Background") {
                     appState.chooseDestinationAndMerge(runInBackground: true)
                 }
@@ -280,5 +326,30 @@ struct MergeClipsSheetView: View {
             appState.merge.addClips(urls: urls)
         }
         return true
+    }
+}
+
+private struct MergeClipDropDelegate: DropDelegate {
+    let targetClipID: UUID
+    let appState: AppState
+    let dragModel: MergeClipsDragModel
+
+    func dropEntered(info: DropInfo) {
+        guard let draggedID = dragModel.draggingClipID,
+              draggedID != targetClipID,
+              let fromIdx = appState.merge.clips.firstIndex(where: { $0.id == draggedID }),
+              let toIdx = appState.merge.clips.firstIndex(where: { $0.id == targetClipID }) else {
+            return
+        }
+        appState.merge.moveClips(fromOffsets: IndexSet(integer: fromIdx), toOffset: toIdx > fromIdx ? toIdx + 1 : toIdx)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        dragModel.draggingClipID = nil
+        return true
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
     }
 }

@@ -151,6 +151,7 @@ public struct MediaMetadata: Equatable, Sendable {
     public let date: String?
     public let genre: String?
     public let track: String?
+    public let creationDate: Date?
 
     public init(
         title: String? = nil,
@@ -159,7 +160,8 @@ public struct MediaMetadata: Equatable, Sendable {
         albumArtist: String? = nil,
         date: String? = nil,
         genre: String? = nil,
-        track: String? = nil
+        track: String? = nil,
+        creationDate: Date? = nil
     ) {
         self.title = title
         self.artist = artist
@@ -168,10 +170,11 @@ public struct MediaMetadata: Equatable, Sendable {
         self.date = date
         self.genre = genre
         self.track = track
+        self.creationDate = creationDate
     }
 
     public var isEmpty: Bool {
-        title == nil && artist == nil && album == nil && albumArtist == nil && date == nil && genre == nil && track == nil
+        title == nil && artist == nil && album == nil && albumArtist == nil && date == nil && genre == nil && track == nil && creationDate == nil
     }
 }
 

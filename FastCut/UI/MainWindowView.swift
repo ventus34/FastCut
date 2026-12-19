@@ -91,6 +91,14 @@ struct MainWindowView: View {
         }
         .sheet(
             isPresented: Binding(
+                get: { appState.compilation.isShowingExportSheet },
+                set: { if !$0 { appState.compilation.dismissExportSheet() } }
+            )
+        ) {
+            CompilationExportSheetView(appState: appState)
+        }
+        .sheet(
+            isPresented: Binding(
                 get: { appState.isShowingDetectionSheet },
                 set: { appState.isShowingDetectionSheet = $0 }
             )
@@ -154,60 +162,66 @@ struct MainWindowView: View {
         if appState.sourceURL == nil {
             emptyState
         } else {
-            VStack(spacing: 0) {
-                if let banner = appState.projectWarningBanner {
-                    HStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.orange)
-                        Text(banner)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.white.opacity(0.9))
-                            .lineLimit(2)
-                        Spacer()
-                        Button("Dismiss") {
-                            appState.projectWarningBanner = nil
-                        }
-                        .controlSize(.small)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(Color.orange.opacity(0.16))
+            HStack(spacing: 0) {
+                if appState.compilation.isActive && appState.compilation.isSidebarVisible {
+                    CompilationSidebarView(appState: appState)
                 }
-
-                if appState.mediaInfo?.isAudioOnly == true {
-                    AudioCanvasView(appState: appState)
-                } else {
-                    VideoCanvasView(
-                        player: appState.playbackController.player,
-                        playbackStatus: appState.playbackController.status,
-                        isPreviewOnly: appState.playbackController.isPreviewOnly,
-                        isRemuxingPreview: appState.isRemuxingPreview,
-                        previewFrameImage: appState.timeline.previewFrameImage,
-                        isLoadingPreviewFrame: appState.timeline.isLoadingPreviewFrame,
-                        containerName: appState.mediaInfo?.containerExtension ?? "",
-                        rotationDeltaDegrees: appState.session?.rotationDeltaDegrees ?? 0,
-                        previewProgram: appState.activePreviewProgram,
-                        backendKind: appState.playbackController.backendKind,
-                        continuousDisplayLayer: appState.playbackController.continuousEngine.displayLayer,
-                        activeSubtitleText: appState.playbackController.activeSubtitleText
-                    )
-                }
-
-                if appState.isShowingStoryboard && appState.mediaInfo?.isAudioOnly != true {
-                    StoryboardView(appState: appState)
-                }
-
-                Rectangle()
-                    .fill(Color.white.opacity(0.08))
-                    .frame(height: 1)
 
                 VStack(spacing: 0) {
-                    TransportBarView(appState: appState)
-                    TimelineView(appState: appState)
-                    actionBar
+                    if let banner = appState.projectWarningBanner {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.orange)
+                            Text(banner)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.white.opacity(0.9))
+                                .lineLimit(2)
+                            Spacer()
+                            Button("Dismiss") {
+                                appState.projectWarningBanner = nil
+                            }
+                            .controlSize(.small)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color.orange.opacity(0.16))
+                    }
+
+                    if appState.mediaInfo?.isAudioOnly == true {
+                        AudioCanvasView(appState: appState)
+                    } else {
+                        VideoCanvasView(
+                            player: appState.playbackController.player,
+                            playbackStatus: appState.playbackController.status,
+                            isPreviewOnly: appState.playbackController.isPreviewOnly,
+                            isRemuxingPreview: appState.isRemuxingPreview,
+                            previewFrameImage: appState.timeline.previewFrameImage,
+                            isLoadingPreviewFrame: appState.timeline.isLoadingPreviewFrame,
+                            containerName: appState.mediaInfo?.containerExtension ?? "",
+                            rotationDeltaDegrees: appState.session?.rotationDeltaDegrees ?? 0,
+                            previewProgram: appState.activePreviewProgram,
+                            backendKind: appState.playbackController.backendKind,
+                            continuousDisplayLayer: appState.playbackController.continuousEngine.displayLayer,
+                            activeSubtitleText: appState.playbackController.activeSubtitleText
+                        )
+                    }
+
+                    if appState.isShowingStoryboard && appState.mediaInfo?.isAudioOnly != true {
+                        StoryboardView(appState: appState)
+                    }
+
+                    Rectangle()
+                        .fill(Color.white.opacity(0.08))
+                        .frame(height: 1)
+
+                    VStack(spacing: 0) {
+                        TransportBarView(appState: appState)
+                        TimelineView(appState: appState)
+                        actionBar
+                    }
+                    .background(deckBackground)
                 }
-                .background(deckBackground)
             }
         }
     }
@@ -218,7 +232,7 @@ struct MainWindowView: View {
                 .font(.system(size: 38, weight: .light))
                 .foregroundStyle(.white.opacity(0.35))
 
-            Text("Drop video or audio files here or press ⌘O to open")
+            Text("Drop video, audio, or a folder here or press ⌘O to open")
                 .font(.system(size: 15, weight: .medium))
                 .foregroundStyle(.white.opacity(0.75))
 
@@ -231,6 +245,10 @@ struct MainWindowView: View {
                     appState.openVideoPicker()
                 }
                 .keyboardShortcut(.defaultAction)
+
+                Button("Open Folder…") {
+                    appState.openFolderPicker()
+                }
 
                 Button("Open Project…") {
                     appState.openProjectPicker()
@@ -436,6 +454,24 @@ struct MainWindowView: View {
 
             Spacer()
 
+            deckToggleIconButton(
+                systemName: "sidebar.left",
+                isActive: appState.compilation.isActive && appState.compilation.isSidebarVisible,
+                help: appState.compilation.isActive ? "Toggle Clips Sidebar (⌘1)" : "Browse Folder Clips & Build Compilation (⌘1)"
+            ) {
+                appState.toggleClipsSidebar()
+            }
+
+            if appState.mediaInfo?.isAudioOnly != true {
+                deckToggleIconButton(
+                    systemName: "rectangle.grid.2x2",
+                    isActive: appState.isShowingStoryboard,
+                    help: appState.isShowingStoryboard ? "Hide Storyboard (⌘B)" : "Show Storyboard (⌘B)"
+                ) {
+                    appState.toggleStoryboard()
+                }
+            }
+
             toolsMenu
 
             HStack(spacing: 4) {
@@ -455,12 +491,16 @@ struct MainWindowView: View {
                 }
             }
 
-            if appState.export.lastExportedURL != nil {
+            if appState.export.lastExportedURL != nil || appState.compilation.lastExportedURL != nil {
                 deckIconButton(
                     systemName: "arrow.up.forward.square",
                     help: "Reveal Last Export in Finder"
                 ) {
-                    appState.export.revealLastExportInFinder()
+                    if appState.compilation.isActive, let url = appState.compilation.lastExportedURL {
+                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                    } else {
+                        appState.export.revealLastExportInFinder()
+                    }
                 }
             }
 
@@ -470,7 +510,7 @@ struct MainWindowView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "square.and.arrow.down")
                         .font(.system(size: 11, weight: .medium))
-                    Text("Export")
+                    Text(appState.compilation.isActive ? "Export Compilation" : "Export")
                         .font(.system(size: 12, weight: .semibold))
                 }
                 .foregroundStyle(.white.opacity(appState.session != nil ? 0.95 : 0.4))
@@ -483,7 +523,7 @@ struct MainWindowView: View {
             }
             .buttonStyle(.plain)
             .disabled(appState.session == nil)
-            .help("Review Export Plan & Export (⌘S) · Quick Export (⇧⌘S)")
+            .help(appState.compilation.isActive ? "Export Compilation (⌘S)" : "Review Export Plan & Export (⌘S) · Quick Export (⇧⌘S)")
         }
         .padding(.horizontal, 16)
         .padding(.top, 8)
@@ -586,6 +626,30 @@ struct MainWindowView: View {
         }
         .buttonStyle(.plain)
         .disabled(disabled)
+        .help(help)
+    }
+
+    private func deckToggleIconButton(
+        systemName: String,
+        isActive: Bool,
+        help: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(isActive ? Color.cyan : .white.opacity(0.85))
+                .frame(width: 28, height: 28)
+                .background(
+                    isActive ? Color.cyan.opacity(0.16) : Color.white.opacity(0.06),
+                    in: RoundedRectangle(cornerRadius: 6)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .strokeBorder(isActive ? Color.cyan.opacity(0.55) : Color.white.opacity(0.14), lineWidth: 1)
+                )
+        }
+        .buttonStyle(.plain)
         .help(help)
     }
 

@@ -163,8 +163,113 @@ public struct ProjectExportSettingsDTO: Codable, Equatable, Sendable {
     }
 }
 
+public struct CompilationClipProjectDTO: Codable, Equatable, Sendable {
+    public let source: ProjectFileReference
+    public let isIncluded: Bool
+    public let sourceStart: RationalCMTimeDTO
+    public let sourceDuration: RationalCMTimeDTO
+    public let segments: [SavedSegmentDTO]
+    public let segmentOrderIndices: [Int]?
+    public let markA: RationalCMTimeDTO?
+    public let markB: RationalCMTimeDTO?
+    public let playheadTime: RationalCMTimeDTO
+    public let selectedAudioStreamIndices: [Int]?
+    public let includeCompatibleSubtitles: Bool
+    public let rotationDeltaDegrees: Int
+    public let stripMetadata: Bool
+    public let hasExplicitSegments: Bool?
+    public let externalAudio: ProjectFileReference?
+    public let replaceSourceAudioWithExternal: Bool?
+    public let externalSubtitle: ProjectFileReference?
+
+    public init(
+        source: ProjectFileReference,
+        isIncluded: Bool,
+        sourceStart: RationalCMTimeDTO,
+        sourceDuration: RationalCMTimeDTO,
+        segments: [SavedSegmentDTO],
+        segmentOrderIndices: [Int]?,
+        markA: RationalCMTimeDTO?,
+        markB: RationalCMTimeDTO?,
+        playheadTime: RationalCMTimeDTO,
+        selectedAudioStreamIndices: [Int]?,
+        includeCompatibleSubtitles: Bool,
+        rotationDeltaDegrees: Int,
+        stripMetadata: Bool,
+        hasExplicitSegments: Bool? = nil,
+        externalAudio: ProjectFileReference? = nil,
+        replaceSourceAudioWithExternal: Bool? = nil,
+        externalSubtitle: ProjectFileReference? = nil
+    ) {
+        self.source = source
+        self.isIncluded = isIncluded
+        self.sourceStart = sourceStart
+        self.sourceDuration = sourceDuration
+        self.segments = segments
+        self.segmentOrderIndices = segmentOrderIndices
+        self.markA = markA
+        self.markB = markB
+        self.playheadTime = playheadTime
+        self.selectedAudioStreamIndices = selectedAudioStreamIndices
+        self.includeCompatibleSubtitles = includeCompatibleSubtitles
+        self.rotationDeltaDegrees = rotationDeltaDegrees
+        self.stripMetadata = stripMetadata
+        self.hasExplicitSegments = hasExplicitSegments
+        self.externalAudio = externalAudio
+        self.replaceSourceAudioWithExternal = replaceSourceAudioWithExternal
+        self.externalSubtitle = externalSubtitle
+    }
+}
+
+public struct CompilationProjectDTO: Codable, Equatable, Sendable {
+    public let folderReference: ProjectFileReference?
+    public let clips: [CompilationClipProjectDTO]
+    public let activeClipIndex: Int
+    public let sortMode: String
+    public let exportMode: String
+    public let chapterMode: String
+    public let outputContainer: String
+    public let normalization: CompilationNormalizationSettings
+
+    public init(
+        folderReference: ProjectFileReference?,
+        clips: [CompilationClipProjectDTO],
+        activeClipIndex: Int,
+        sortMode: CompilationSortMode,
+        exportMode: CompilationExportMode,
+        chapterMode: CompilationChapterMode,
+        outputContainer: OutputContainer,
+        normalization: CompilationNormalizationSettings
+    ) {
+        self.folderReference = folderReference
+        self.clips = clips
+        self.activeClipIndex = activeClipIndex
+        self.sortMode = sortMode.rawValue
+        self.exportMode = exportMode.rawValue
+        self.chapterMode = chapterMode.rawValue
+        self.outputContainer = outputContainer.rawValue
+        self.normalization = normalization
+    }
+
+    public var resolvedSortMode: CompilationSortMode {
+        CompilationSortMode(rawValue: sortMode) ?? .manual
+    }
+
+    public var resolvedExportMode: CompilationExportMode {
+        CompilationExportMode(rawValue: exportMode) ?? .streamCopy
+    }
+
+    public var resolvedChapterMode: CompilationChapterMode {
+        CompilationChapterMode(rawValue: chapterMode) ?? .none
+    }
+
+    public var resolvedContainer: OutputContainer {
+        OutputContainer(rawValue: outputContainer) ?? .mp4
+    }
+}
+
 public struct FastCutProject: Codable, Equatable, Sendable {
-    public static let currentFormatVersion = 1
+    public static let currentFormatVersion = 2
 
     public let formatVersion: Int
     public let createdAt: Date
@@ -186,6 +291,7 @@ public struct FastCutProject: Codable, Equatable, Sendable {
     public let replaceSourceAudioWithExternal: Bool
     public let externalSubtitle: ProjectFileReference?
     public let exportSettings: ProjectExportSettingsDTO
+    public let compilation: CompilationProjectDTO?
 
     public init(
         formatVersion: Int = FastCutProject.currentFormatVersion,
@@ -207,7 +313,8 @@ public struct FastCutProject: Codable, Equatable, Sendable {
         externalAudio: ProjectFileReference?,
         replaceSourceAudioWithExternal: Bool,
         externalSubtitle: ProjectFileReference?,
-        exportSettings: ProjectExportSettingsDTO
+        exportSettings: ProjectExportSettingsDTO,
+        compilation: CompilationProjectDTO? = nil
     ) {
         self.formatVersion = formatVersion
         self.createdAt = createdAt
@@ -229,6 +336,7 @@ public struct FastCutProject: Codable, Equatable, Sendable {
         self.replaceSourceAudioWithExternal = replaceSourceAudioWithExternal
         self.externalSubtitle = externalSubtitle
         self.exportSettings = exportSettings
+        self.compilation = compilation
     }
 
     public static func from(
@@ -241,7 +349,8 @@ public struct FastCutProject: Codable, Equatable, Sendable {
         segmentFilenameTemplateOverride: String?,
         audioConversion: AudioConversionSettings? = nil,
         projectURL: URL,
-        createdAt: Date = Date()
+        createdAt: Date = Date(),
+        compilation: CompilationProjectDTO? = nil
     ) -> FastCutProject {
         let orderIndices: [Int]?
         if session.hasCustomOrder {
@@ -277,7 +386,146 @@ public struct FastCutProject: Codable, Equatable, Sendable {
                 outputContainer: outputContainer,
                 segmentFilenameTemplateOverride: segmentFilenameTemplateOverride,
                 audioConversion: audioConversion
+            ),
+            compilation: compilation
+        )
+    }
+
+    public static func fromCompilation(
+        clips: [CompilationClip],
+        activeClipID: UUID?,
+        sourceFolderURL: URL?,
+        sortMode: CompilationSortMode,
+        exportMode: CompilationExportMode,
+        chapterMode: CompilationChapterMode,
+        outputContainer: OutputContainer,
+        normalization: CompilationNormalizationSettings,
+        projectURL: URL,
+        createdAt: Date = Date()
+    ) -> FastCutProject {
+        let clipDTOs: [CompilationClipProjectDTO] = clips.map { clip in
+            let session = clip.session
+            let segments: [SavedSegmentDTO]
+            let orderIndices: [Int]?
+            if let session {
+                segments = session.segments.map(SavedSegmentDTO.init)
+                if session.hasCustomOrder {
+                    let indexMap = Dictionary(uniqueKeysWithValues: session.segments.enumerated().map { ($0.element.id, $0.offset) })
+                    orderIndices = session.orderedSegments.compactMap { indexMap[$0.id] }
+                } else {
+                    orderIndices = nil
+                }
+            } else if clip.originalDuration > .zero {
+                let start = clip.mediaInfo?.startTime ?? .zero
+                let seg = VideoSegment(sourceRange: CMTimeRange(start: start, duration: clip.originalDuration))
+                segments = [SavedSegmentDTO(seg)]
+                orderIndices = nil
+            } else {
+                segments = []
+                orderIndices = nil
+            }
+            let sourceRef: ProjectFileReference
+            if clip.isMissing, let offlineRef = clip.offlineSourceReference {
+                sourceRef = offlineRef
+            } else {
+                sourceRef = ProjectFileReference.make(for: clip.url, relativeTo: projectURL)
+            }
+            return CompilationClipProjectDTO(
+                source: sourceRef,
+                isIncluded: clip.isIncluded,
+                sourceStart: RationalCMTimeDTO(session?.sourceRange.start ?? .zero),
+                sourceDuration: RationalCMTimeDTO(session?.sourceRange.duration ?? clip.originalDuration),
+                segments: segments,
+                segmentOrderIndices: orderIndices,
+                markA: session?.markA.map(RationalCMTimeDTO.init),
+                markB: session?.markB.map(RationalCMTimeDTO.init),
+                playheadTime: RationalCMTimeDTO(clip.playheadTime),
+                selectedAudioStreamIndices: session?.selectedAudioStreamIndices.map { Array($0).sorted() },
+                includeCompatibleSubtitles: session?.includeCompatibleSubtitles ?? true,
+                rotationDeltaDegrees: session?.rotationDeltaDegrees ?? 0,
+                stripMetadata: session?.stripMetadata ?? false,
+                hasExplicitSegments: session != nil,
+                externalAudio: session?.externalAudioURL.map { ProjectFileReference.make(for: $0, relativeTo: projectURL) },
+                replaceSourceAudioWithExternal: session?.replaceSourceAudioWithExternal,
+                externalSubtitle: session?.externalSubtitleURL.map { ProjectFileReference.make(for: $0, relativeTo: projectURL) }
             )
+        }
+
+        let activeIdx = activeClipID.flatMap { id in clips.firstIndex(where: { $0.id == id }) } ?? 0
+        let clampedActiveIdx = clips.isEmpty ? 0 : min(max(0, activeIdx), clips.count - 1)
+        let activeClip = clips.isEmpty ? nil : clips[clampedActiveIdx]
+        let activeSession = activeClip?.session ?? activeClip.map {
+            EditSession(sourceURL: $0.url, duration: $0.originalDuration, startTime: $0.mediaInfo?.startTime ?? .zero)
+        } ?? EditSession(sourceURL: projectURL, duration: .zero)
+
+        let compDTO = CompilationProjectDTO(
+            folderReference: sourceFolderURL.map { ProjectFileReference.make(for: $0, relativeTo: projectURL) },
+            clips: clipDTOs,
+            activeClipIndex: clampedActiveIdx,
+            sortMode: sortMode,
+            exportMode: exportMode,
+            chapterMode: chapterMode,
+            outputContainer: outputContainer,
+            normalization: normalization
+        )
+
+        return from(
+            session: activeSession,
+            playheadTime: activeClip?.playheadTime ?? .zero,
+            activeAudioStreamIndex: nil,
+            exportOperation: .singleFile,
+            exportMode: .streamCopy,
+            outputContainer: outputContainer,
+            segmentFilenameTemplateOverride: nil,
+            audioConversion: nil,
+            projectURL: projectURL,
+            createdAt: createdAt,
+            compilation: compDTO
+        )
+    }
+
+    public static func restoreCompilationClip(
+        from dto: CompilationClipProjectDTO,
+        resolvedURL: URL,
+        resolvedExternalAudioURL: URL? = nil,
+        resolvedExternalSubtitleURL: URL? = nil,
+        isMissing: Bool = false,
+        offlineSourceReference: ProjectFileReference? = nil
+    ) -> CompilationClip {
+        let start = dto.sourceStart.cmTime
+        let duration = dto.sourceDuration.cmTime
+        var session = EditSession(sourceURL: resolvedURL, duration: duration, startTime: start)
+        let shouldRestoreSegments = duration > .zero && (dto.hasExplicitSegments ?? true)
+        if shouldRestoreSegments {
+            let restoredSegments = dto.segments.map { VideoSegment(sourceRange: $0.cmTimeRange, label: $0.label) }
+            session.segments = EditSession.normalize(restoredSegments, within: session.sourceRange, mergeAdjacent: false)
+            if let orderIndices = dto.segmentOrderIndices, !orderIndices.isEmpty, session.segments.count > 1 {
+                let reorderedIds = orderIndices.compactMap { idx in
+                    (idx >= 0 && idx < session.segments.count) ? session.segments[idx].id : nil
+                }
+                if !reorderedIds.isEmpty {
+                    session.reorderSegments(ids: reorderedIds)
+                }
+            }
+        }
+        session.markA = dto.markA?.cmTime.clamped(to: session.sourceRange)
+        session.markB = dto.markB?.cmTime.clamped(to: session.sourceRange)
+        session.selectedAudioStreamIndices = dto.selectedAudioStreamIndices.map(Set.init)
+        session.includeCompatibleSubtitles = dto.includeCompatibleSubtitles
+        session.rotationDeltaDegrees = EditSession.normalizeRotation(dto.rotationDeltaDegrees)
+        session.stripMetadata = dto.stripMetadata
+        session.externalAudioURL = resolvedExternalAudioURL
+        session.replaceSourceAudioWithExternal = resolvedExternalAudioURL != nil && (dto.replaceSourceAudioWithExternal ?? false)
+        session.externalSubtitleURL = resolvedExternalSubtitleURL
+        return CompilationClip(
+            url: resolvedURL,
+            isIncluded: dto.isIncluded,
+            probeError: isMissing ? "Source file unavailable (offline)" : nil,
+            session: duration > .zero ? session : nil,
+            playheadTime: dto.playheadTime.cmTime,
+            recordedDate: isMissing ? nil : FolderScanner.fallbackFileDate(for: resolvedURL),
+            isMissing: isMissing,
+            offlineSourceReference: offlineSourceReference
         )
     }
 

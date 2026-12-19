@@ -115,7 +115,9 @@ public final class AppManager {
             state.persistCurrentSession()
         }
 
-        let anyWindowExporting = states.contains { $0.export.isExporting || $0.merge.isMerging || $0.split.isExportingExactSplit }
+        let anyWindowExporting = states.contains {
+            $0.export.isExporting || $0.merge.isMerging || $0.compilation.isExporting || $0.split.isExportingExactSplit
+        }
         let queueBusy = exportQueue.hasActiveJobs
 
         guard anyWindowExporting || queueBusy else {
@@ -143,11 +145,13 @@ public final class AppManager {
 
         let exportTasks = states.compactMap { $0.export.cancelExport() }
         let mergeTasks = states.compactMap { $0.merge.cancelMerge() }
+        let compilationTasks = states.compactMap { $0.compilation.cancelExport() }
         let splitTasks = states.compactMap { $0.split.cancelExactSizeSplit() }
 
         Task { @MainActor in
             for t in exportTasks { await t.value }
             for t in mergeTasks { await t.value }
+            for t in compilationTasks { await t.value }
             for t in splitTasks { await t.value }
             if pauseQueue {
                 await exportQueue.pauseActiveForTermination()

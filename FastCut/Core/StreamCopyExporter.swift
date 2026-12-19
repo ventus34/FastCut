@@ -163,6 +163,10 @@ public final class StreamCopyExporter: Sendable {
         if containerExtension == "mp4" || containerExtension == "m4v" {
             args.append(contentsOf: ["-movflags", "+faststart"])
         }
+        if ["mp4", "mov", "m4v"].contains(targetContainer),
+           let tb = sourceVideo?.timeBase, tb.numerator == 1, tb.denominator > 0 {
+            args.append(contentsOf: ["-video_track_timescale", "\(tb.denominator)"])
+        }
 
         args += StreamCopyHDR.muxerArguments(container: targetContainer, video: sourceVideo)
         args.append(contentsOf: ["-progress", "pipe:1", "-nostats", outputURL.path])
@@ -276,6 +280,10 @@ public final class StreamCopyExporter: Sendable {
 
         if containerExtension == "mp4" || containerExtension == "m4v" || containerExtension == "m4a" {
             args.append(contentsOf: ["-movflags", "+faststart"])
+        }
+        if ["mp4", "mov", "m4v"].contains(containerExtension),
+           let tb = sourceVideo?.timeBase, tb.numerator == 1, tb.denominator > 0 {
+            args.append(contentsOf: ["-video_track_timescale", "\(tb.denominator)"])
         }
 
         args += StreamCopyHDR.muxerArguments(container: containerExtension, video: sourceVideo)

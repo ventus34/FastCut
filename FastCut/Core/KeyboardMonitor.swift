@@ -34,6 +34,13 @@ public final class KeyboardMonitor {
         public let saveProjectAs: () -> Void
         public let exportSnapshot: () -> Void
         public let openFile: () -> Void
+        public let openFolder: () -> Void
+        public let toggleClipsSidebar: () -> Void
+        public let previousClip: () -> Void
+        public let nextClip: () -> Void
+        public let toggleClipIncluded: () -> Void
+        public let moveClipEarlier: () -> Void
+        public let moveClipLater: () -> Void
         public let openMerge: () -> Void
         public let jumpStart: () -> Void
         public let jumpEnd: () -> Void
@@ -88,6 +95,13 @@ public final class KeyboardMonitor {
             saveProjectAs: @escaping () -> Void = {},
             exportSnapshot: @escaping () -> Void = {},
             openFile: @escaping () -> Void,
+            openFolder: @escaping () -> Void = {},
+            toggleClipsSidebar: @escaping () -> Void = {},
+            previousClip: @escaping () -> Void = {},
+            nextClip: @escaping () -> Void = {},
+            toggleClipIncluded: @escaping () -> Void = {},
+            moveClipEarlier: @escaping () -> Void = {},
+            moveClipLater: @escaping () -> Void = {},
             openMerge: @escaping () -> Void = {},
             jumpStart: @escaping () -> Void,
             jumpEnd: @escaping () -> Void,
@@ -141,6 +155,13 @@ public final class KeyboardMonitor {
             self.saveProjectAs = saveProjectAs
             self.exportSnapshot = exportSnapshot
             self.openFile = openFile
+            self.openFolder = openFolder
+            self.toggleClipsSidebar = toggleClipsSidebar
+            self.previousClip = previousClip
+            self.nextClip = nextClip
+            self.toggleClipIncluded = toggleClipIncluded
+            self.moveClipEarlier = moveClipEarlier
+            self.moveClipLater = moveClipLater
             self.openMerge = openMerge
             self.jumpStart = jumpStart
             self.jumpEnd = jumpEnd
@@ -222,6 +243,9 @@ public final class KeyboardMonitor {
             case "o":
                 if !event.isARepeat { actions.openFile() }
                 return nil
+            case "1":
+                if !event.isARepeat { actions.toggleClipsSidebar() }
+                return nil
             case "g":
                 if !event.isARepeat { actions.focusTimecodeJump() }
                 return nil
@@ -269,6 +293,9 @@ public final class KeyboardMonitor {
             case "b":
                 if !event.isARepeat { actions.openBatch() }
                 return nil
+            case "o":
+                if !event.isARepeat { actions.openFolder() }
+                return nil
             default:
                 return event
             }
@@ -282,6 +309,16 @@ public final class KeyboardMonitor {
                 return nil
             case "s":
                 if !event.isARepeat { actions.saveProject() }
+                return nil
+            default:
+                break
+            }
+            switch event.keyCode {
+            case 126: // Option + Command + Up Arrow
+                if !event.isARepeat { actions.moveClipEarlier() }
+                return nil
+            case 125: // Option + Command + Down Arrow
+                if !event.isARepeat { actions.moveClipLater() }
                 return nil
             default:
                 return event
@@ -306,6 +343,12 @@ public final class KeyboardMonitor {
                 return nil
             case 124: // Option + Right Arrow
                 actions.jumpShortForward()
+                return nil
+            case 126: // Option + Up Arrow
+                if !event.isARepeat { actions.previousClip() }
+                return nil
+            case 125: // Option + Down Arrow
+                if !event.isARepeat { actions.nextClip() }
                 return nil
             default:
                 return event
@@ -436,6 +479,9 @@ public final class KeyboardMonitor {
             return nil
         case "r":
             if !event.isARepeat { actions.rotateClockwise() }
+            return nil
+        case "v":
+            if !event.isARepeat { actions.toggleClipIncluded() }
             return nil
         case "f":
             if !event.isARepeat { actions.toggleFullScreen() }

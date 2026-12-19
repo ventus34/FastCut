@@ -21,6 +21,50 @@ public final class ProjectCoordinator {
         public let createdAt: Date
         public let warningBanner: String?
         public let toastMessage: String
+        public let loadedCompilation: LoadedCompilationOutcome?
+
+        public init(
+            sourceURL: URL,
+            restoredSession: EditSession,
+            playheadTime: CMTime,
+            activeAudioStreamIndex: Int?,
+            operation: ExportOperation,
+            mode: ExportMode,
+            outputContainer: OutputContainer?,
+            segmentFilenameTemplateOverride: String?,
+            audioConversion: AudioConversionSettings?,
+            projectURL: URL,
+            createdAt: Date,
+            warningBanner: String?,
+            toastMessage: String,
+            loadedCompilation: LoadedCompilationOutcome? = nil
+        ) {
+            self.sourceURL = sourceURL
+            self.restoredSession = restoredSession
+            self.playheadTime = playheadTime
+            self.activeAudioStreamIndex = activeAudioStreamIndex
+            self.operation = operation
+            self.mode = mode
+            self.outputContainer = outputContainer
+            self.segmentFilenameTemplateOverride = segmentFilenameTemplateOverride
+            self.audioConversion = audioConversion
+            self.projectURL = projectURL
+            self.createdAt = createdAt
+            self.warningBanner = warningBanner
+            self.toastMessage = toastMessage
+            self.loadedCompilation = loadedCompilation
+        }
+    }
+
+    public struct LoadedCompilationOutcome {
+        public let clips: [CompilationClip]
+        public let activeClipIndex: Int
+        public let folderURL: URL?
+        public let sortMode: CompilationSortMode
+        public let exportMode: CompilationExportMode
+        public let chapterMode: CompilationChapterMode
+        public let outputContainer: OutputContainer
+        public let normalization: CompilationNormalizationSettings
     }
 
     public private(set) var currentProjectURL: URL?
@@ -76,6 +120,59 @@ public final class ProjectCoordinator {
         return standardized
     }
 
+    public func saveCompilationProject(
+        clips: [CompilationClip],
+        activeClipID: UUID?,
+        sourceFolderURL: URL?,
+        sortMode: CompilationSortMode,
+        exportMode: CompilationExportMode,
+        chapterMode: CompilationChapterMode,
+        outputContainer: OutputContainer,
+        normalization: CompilationNormalizationSettings,
+        to url: URL
+    ) throws -> URL {
+        let standardized = url.standardizedFileURL
+        let preservedCreatedAt = (currentProjectURL?.standardizedFileURL == standardized ? currentProjectCreatedAt : nil) ?? Date()
+        let project = FastCutProject.fromCompilation(
+            clips: clips,
+            activeClipID: activeClipID,
+            sourceFolderURL: sourceFolderURL,
+            sortMode: sortMode,
+            exportMode: exportMode,
+            chapterMode: chapterMode,
+            outputContainer: outputContainer,
+            normalization: normalization,
+            projectURL: standardized,
+            createdAt: preservedCreatedAt
+        )
+        try FastCutProjectCodec.save(project, to: standardized)
+        currentProjectURL = standardized
+        currentProjectCreatedAt = preservedCreatedAt
+        return standardized
+    }
+
+    public func pickSaveCompilationProjectURL(folderURL: URL?, firstClipURL: URL?) -> URL? {
+        let stem = currentProjectURL?.deletingPathExtension().lastPathComponent
+            ?? folderURL?.lastPathComponent
+            ?? firstClipURL?.deletingPathExtension().lastPathComponent
+            ?? "compilation"
+        let panel = NSSavePanel()
+        panel.directoryURL = currentProjectURL?.deletingLastPathComponent()
+            ?? folderURL
+            ?? firstClipURL?.deletingLastPathComponent()
+        panel.nameFieldStringValue = "\(stem).fastcut"
+        if let ut = UTType(filenameExtension: "fastcut") {
+            panel.allowedContentTypes = [ut]
+        }
+        panel.canCreateDirectories = true
+        panel.prompt = "Save Project"
+        panel.message = "Save FastCut compilation project (.fastcut)"
+        guard panel.runModal() == .OK, let destURL = panel.url else { return nil }
+        return destURL.pathExtension.lowercased() == "fastcut"
+            ? destURL
+            : destURL.appendingPathExtension("fastcut")
+    }
+
     public func pickSaveProjectURL(session: EditSession) -> URL? {
         let stem = currentProjectURL?.deletingPathExtension().lastPathComponent
             ?? session.sourceURL.deletingPathExtension().lastPathComponent
@@ -126,6 +223,122 @@ public final class ProjectCoordinator {
         } catch {
             onErrorToast(error.localizedDescription)
             return nil
+        }
+
+        if let compDTO = project.compilation, !compDTO.clips.isEmpty {
+            var warnings: [String] = []
+            var restoredClips: [CompilationClip] = []
+            for clipDTO in compDTO.clips {
+                let resolvedClipURL: URL
+                var isMissing = false
+                var offlineRef: ProjectFileReference? = nil
+                switch clipDTO.source.resolve(relativeTo: standardizedProjectURL) {
+                case .available(let found):
+                    resolvedClipURL = found
+                case .modified(let found):
+                    resolvedClipURL = found
+                    warnings.append("“\(found.lastPathComponent)” changed since project save.")
+                case .missing(let expectedName, let originalPath):
+                    if let relinked = relinkSource?(expectedName) {
+                        resolvedClipURL = relinked.standardizedFileURL
+                        warnings.append("Relinked “\(expectedName)”.")
+                    } else {
+                        // Preserve offline clip and all its edits instead of silently dropping it on next save.
+                        resolvedClipURL = URL(fileURLWithPath: originalPath).standardizedFileURL
+                        isMissing = true
+                        offlineRef = clipDTO.source
+                        warnings.append("“\(expectedName)” is offline — locate or exclude it before exporting.")
+                    }
+                }
+
+                var resolvedExtAudio: URL? = nil
+                if let extAudioRef = clipDTO.externalAudio {
+                    switch extAudioRef.resolve(relativeTo: standardizedProjectURL) {
+                    case .available(let found):
+                        resolvedExtAudio = found
+                    case .modified(let found):
+                        resolvedExtAudio = found
+                        warnings.append("External audio “\(found.lastPathComponent)” changed since project save.")
+                    case .missing(let expectedName, _):
+                        if let relinked = relinkExternalAudio?(expectedName) {
+                            resolvedExtAudio = relinked.standardizedFileURL
+                        } else {
+                            warnings.append("External audio “\(expectedName)” for “\(resolvedClipURL.lastPathComponent)” was missing.")
+                        }
+                    }
+                }
+
+                var resolvedExtSub: URL? = nil
+                if let extSubRef = clipDTO.externalSubtitle {
+                    switch extSubRef.resolve(relativeTo: standardizedProjectURL) {
+                    case .available(let found):
+                        resolvedExtSub = found
+                    case .modified(let found):
+                        resolvedExtSub = found
+                        warnings.append("External subtitle “\(found.lastPathComponent)” changed since project save.")
+                    case .missing(let expectedName, _):
+                        if let relinked = relinkExternalSubtitle?(expectedName) {
+                            resolvedExtSub = relinked.standardizedFileURL
+                        } else {
+                            warnings.append("External subtitle “\(expectedName)” for “\(resolvedClipURL.lastPathComponent)” was missing.")
+                        }
+                    }
+                }
+
+                restoredClips.append(FastCutProject.restoreCompilationClip(
+                    from: clipDTO,
+                    resolvedURL: resolvedClipURL,
+                    resolvedExternalAudioURL: resolvedExtAudio,
+                    resolvedExternalSubtitleURL: resolvedExtSub,
+                    isMissing: isMissing,
+                    offlineSourceReference: offlineRef
+                ))
+            }
+            guard !restoredClips.isEmpty else {
+                onErrorToast("No clips found in this compilation project.")
+                return nil
+            }
+            let savedActiveIdx = min(max(0, compDTO.activeClipIndex), restoredClips.count - 1)
+            let clampedActiveIdx = restoredClips[savedActiveIdx].isMissing
+                ? (restoredClips.firstIndex(where: { !$0.isMissing }) ?? savedActiveIdx)
+                : savedActiveIdx
+            let activeClip = restoredClips[clampedActiveIdx]
+            let resolvedFolder: URL? = compDTO.folderReference.flatMap { ref in
+                switch ref.resolve(relativeTo: standardizedProjectURL) {
+                case .available(let u), .modified(let u): return u
+                case .missing: return nil
+                }
+            }
+            let banner = warnings.isEmpty ? nil : warnings.joined(separator: " ")
+            let compOutcome = LoadedCompilationOutcome(
+                clips: restoredClips,
+                activeClipIndex: clampedActiveIdx,
+                folderURL: resolvedFolder,
+                sortMode: compDTO.resolvedSortMode,
+                exportMode: compDTO.resolvedExportMode,
+                chapterMode: compDTO.resolvedChapterMode,
+                outputContainer: compDTO.resolvedContainer,
+                normalization: compDTO.normalization
+            )
+            let fallbackSession = activeClip.session ?? EditSession(sourceURL: activeClip.url, duration: .zero)
+            return LoadedProjectOutcome(
+                sourceURL: activeClip.url,
+                restoredSession: fallbackSession,
+                playheadTime: activeClip.playheadTime,
+                activeAudioStreamIndex: nil,
+                operation: .singleFile,
+                mode: .streamCopy,
+                outputContainer: compDTO.resolvedContainer,
+                segmentFilenameTemplateOverride: nil,
+                audioConversion: nil,
+                projectURL: standardizedProjectURL,
+                createdAt: project.createdAt,
+                warningBanner: banner,
+                toastMessage: warnings.isEmpty
+                    ? "Opened compilation: \(standardizedProjectURL.lastPathComponent) (\(restoredClips.count) clips)"
+                    : "Opened compilation with warnings",
+                loadedCompilation: compOutcome
+            )
         }
 
         var warnings: [String] = []

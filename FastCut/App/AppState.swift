@@ -40,6 +40,7 @@ public final class AppState {
     public let export: ExportCoordinator
     public let merge: MergeCoordinator
     public let batch: BatchCoordinator
+    public let compilation: CompilationCoordinator
     public let detection: DetectionCoordinator
     public let split: SplitCoordinator
     public let project: ProjectCoordinator
@@ -54,6 +55,16 @@ public final class AppState {
             recomputePreviewExportPlan()
             if isShowingStoryboard {
                 scheduleStoryboardThumbnailsIfNeeded()
+            }
+            if !isSwitchingCompilationClip, compilation.isActive, let activeID = compilation.activeClipID {
+                compilation.syncClip(
+                    id: activeID,
+                    session: session,
+                    history: history,
+                    mediaInfo: mediaInfo,
+                    keyframeIndex: keyframeIndex,
+                    playheadTime: currentTime
+                )
             }
         }
     }
@@ -94,6 +105,7 @@ public final class AppState {
     public var isStoryboardFocused: Bool = false
     public var isShowingSegmentsPopover: Bool = false
     public var isShowingQueuePopover: Bool = false
+    public var isCompilationPreviewActive: Bool = false
     public var isTimecodeJumpFocused: Bool = false
     public var timecodeJumpText: String = ""
     public var pendingMultiFileURLs: [URL]?
@@ -176,6 +188,8 @@ public final class AppState {
     private var coverArtTask: Task<Void, Never>?
     private var audioPacketTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
+    private var compilationAutoPlayTask: Task<Void, Never>?
+    private var isSwitchingCompilationClip: Bool = false
     private var tempPreviewURL: URL?
     private var keyboardMonitor: KeyboardMonitor?
     @ObservationIgnored private nonisolated(unsafe) var windowCloseObserver: NSObjectProtocol?
@@ -185,6 +199,7 @@ public final class AppState {
         exporter: StreamCopyExporter = StreamCopyExporter(),
         smartCutExporter: SmartCutExporter = SmartCutExporter(),
         merger: StreamCopyMerger = StreamCopyMerger(),
+        compilationExporter: CompilationExporter = CompilationExporter(),
         framePreviewExtractor: FramePreviewExtractor = FramePreviewExtractor(),
         joinFrameExtractor: JoinFrameExtractor = JoinFrameExtractor(),
         sessionStore: SessionPersistenceStore = SessionPersistenceStore(),
@@ -203,7 +218,8 @@ public final class AppState {
         let resolvedQueue = exportQueue ?? ExportJobQueue(
             exporter: exporter,
             smartCutExporter: smartCutExporter,
-            merger: merger
+            merger: merger,
+            compilationExporter: compilationExporter
         )
         let resolvedPresets = presetStore ?? PresetStore(storageURL: nil, seedDefaultsIfEmpty: true)
         self.mediaProbe = mediaProbe
@@ -237,6 +253,12 @@ public final class AppState {
             diskCache: diskCache,
             ffmpegAvailableProvider: ffmpegAvailableProvider
         )
+        self.compilation = CompilationCoordinator(
+            mediaProbe: mediaProbe,
+            exporter: compilationExporter,
+            diskCache: diskCache,
+            ffmpegAvailableProvider: ffmpegAvailableProvider
+        )
 
         self.resumeAvailability = sessionStore.loadAvailability()
         self.playbackController.keptSegmentsProvider = { [weak self] in
@@ -257,6 +279,9 @@ public final class AppState {
             self?.detection.auditioningHitID = nil
             self?.auditioningSegmentID = nil
         }
+        self.playbackController.onProgramEnded = { [weak self] in
+            self?.handleCompilationClipPlaybackEnded()
+        }
     }
 
     deinit {
@@ -268,6 +293,14 @@ public final class AppState {
     public var windowTitle: String {
         if let projectURL = currentProjectURL {
             return "FastCut — \(projectURL.deletingPathExtension().lastPathComponent)"
+        }
+        if compilation.isActive {
+            let base = compilation.sourceFolderURL?.lastPathComponent ?? "Compilation"
+            if let sourceURL {
+                let pos = compilation.activeClipIndex.map { "\($0 + 1)/\(compilation.clips.count) · " } ?? ""
+                return "FastCut — \(base) (\(pos)\(sourceURL.lastPathComponent))"
+            }
+            return "FastCut — \(base)"
         }
         if let sourceURL {
             return "FastCut — \(sourceURL.lastPathComponent)"
@@ -289,6 +322,7 @@ public final class AppState {
     public var isModalOrBusy: Bool {
         export.isShowingSheet || export.isExporting || export.pendingQuickExport != nil
             || merge.isShowingSheet || merge.isMerging
+            || compilation.isShowingExportSheet || compilation.isExporting
             || batch.isShowingSheet || pendingMultiFileURLs != nil || isShowingPresetsSheet
             || isShowingShortcutsSheet || isShowingDetectionSheet
             || isShowingSplitSheet || split.isExportingExactSplit
@@ -412,6 +446,13 @@ public final class AppState {
                 saveProjectAs: { [weak self] in self?.saveProjectAs() },
                 exportSnapshot: { [weak self] in self?.exportSnapshot() },
                 openFile: { [weak self] in self?.openVideoPicker() },
+                openFolder: { [weak self] in self?.openFolderPicker() },
+                toggleClipsSidebar: { [weak self] in self?.toggleClipsSidebar() },
+                previousClip: { [weak self] in self?.selectPreviousCompilationClip() },
+                nextClip: { [weak self] in self?.selectNextCompilationClip() },
+                toggleClipIncluded: { [weak self] in self?.toggleCurrentClipIncluded() },
+                moveClipEarlier: { [weak self] in self?.moveCurrentCompilationClip(by: -1) },
+                moveClipLater: { [weak self] in self?.moveCurrentCompilationClip(by: 1) },
                 openMerge: { [weak self] in self?.openMergeSheet() },
                 jumpStart: { [weak self] in self?.playbackController.jumpToStart() },
                 jumpEnd: { [weak self] in self?.playbackController.jumpToEnd() },
@@ -474,13 +515,43 @@ public final class AppState {
         }
     }
 
+    public func openFolderPicker() {
+        guard !export.isExporting && !merge.isMerging && !compilation.isExporting && !split.isExportingExactSplit else {
+            showToast("Finish or cancel active export before opening a folder", isError: true)
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.message = "Select a folder of clips to open as a Compilation"
+        panel.prompt = "Open Folder"
+        guard panel.runModal() == .OK, let folderURL = panel.url else { return }
+        openCompilation(urls: [folderURL], folderURL: folderURL)
+    }
+
     public func handleDroppedURLs(_ urls: [URL]) {
+        if FolderScanner.containsDirectory(urls) {
+            let folderURL = urls.first { url in
+                var isDir: ObjCBool = false
+                return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
+            }
+            let scanned = FolderScanner.scanMediaURLs(from: urls, includeSubdirectories: false)
+            if scanned.count >= 2 {
+                openCompilation(urls: scanned, folderURL: folderURL)
+            } else if let first = scanned.first {
+                openVideo(url: first)
+            } else {
+                showToast("No supported video or audio files found in folder", isError: true)
+            }
+            return
+        }
         let existingFiles = urls.filter { url in
             var isDir: ObjCBool = false
             return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && !isDir.boolValue
         }
         guard !existingFiles.isEmpty else {
-            showToast("Drop video files rather than folders", isError: true)
+            showToast("Drop media files or a folder", isError: true)
             return
         }
         if existingFiles.count >= 2 {
@@ -519,6 +590,15 @@ public final class AppState {
     }
 
     public func openVideo(url: URL, restoring savedSession: SavedSession? = nil) {
+        if compilation.isActive {
+            guard !compilation.isExporting else {
+                showToast("Finish or cancel active compilation export before opening another file", isError: true)
+                return
+            }
+            isCompilationPreviewActive = false
+            compilationAutoPlayTask?.cancel()
+            compilation.close()
+        }
         openVideo(
             url: url,
             restoredEditSession: savedSession?.toEditSession(),
@@ -723,6 +803,18 @@ public final class AppState {
     // MARK: - .fastcut Projects
 
     public func saveProject() {
+        if compilation.isActive {
+            if let url = currentProjectURL {
+                do {
+                    try saveProject(to: url)
+                } catch {
+                    showToast("Failed to save project: \(error.localizedDescription)", isError: true)
+                }
+            } else {
+                saveProjectAs()
+            }
+            return
+        }
         guard session != nil else {
             showToast("Open a video first", isError: true)
             return
@@ -739,6 +831,19 @@ public final class AppState {
     }
 
     public func saveProjectAs() {
+        if compilation.isActive {
+            syncCurrentClipToCompilation()
+            guard let targetURL = project.pickSaveCompilationProjectURL(
+                folderURL: compilation.sourceFolderURL,
+                firstClipURL: compilation.clips.first?.url
+            ) else { return }
+            do {
+                try saveProject(to: targetURL)
+            } catch {
+                showToast("Failed to save project: \(error.localizedDescription)", isError: true)
+            }
+            return
+        }
         guard let session else {
             showToast("Open a video first", isError: true)
             return
@@ -753,6 +858,22 @@ public final class AppState {
 
     public func saveProject(to url: URL) throws {
         ensureSessionReadyFromPlaybackIfNeeded()
+        if compilation.isActive {
+            syncCurrentClipToCompilation()
+            let savedURL = try project.saveCompilationProject(
+                clips: compilation.clips,
+                activeClipID: compilation.activeClipID,
+                sourceFolderURL: compilation.sourceFolderURL,
+                sortMode: compilation.sortMode,
+                exportMode: compilation.exportMode,
+                chapterMode: compilation.chapterMode,
+                outputContainer: compilation.outputContainer,
+                normalization: compilation.normalization,
+                to: url
+            )
+            showToast("Saved compilation: \(savedURL.lastPathComponent)")
+            return
+        }
         guard let session else {
             throw FastCutProjectError.invalidData("No active session to save.")
         }
@@ -801,6 +922,37 @@ public final class AppState {
         ) else {
             return false
         }
+
+        if let compOutcome = outcome.loadedCompilation {
+            isCompilationPreviewActive = false
+            compilationAutoPlayTask?.cancel()
+            if let activeID = compilation.restoreFromProject(
+                clips: compOutcome.clips,
+                activeClipIndex: compOutcome.activeClipIndex,
+                folderURL: compOutcome.folderURL,
+                sortMode: compOutcome.sortMode,
+                exportMode: compOutcome.exportMode,
+                chapterMode: compOutcome.chapterMode,
+                outputContainer: compOutcome.outputContainer,
+                normalization: compOutcome.normalization
+            ) {
+                loadCompilationClip(
+                    id: activeID,
+                    projectURL: outcome.projectURL,
+                    projectCreatedAt: outcome.createdAt,
+                    warningBanner: outcome.warningBanner,
+                    toastOnLoad: outcome.toastMessage,
+                    autoPlayFromFirstSegment: false
+                )
+            }
+            return true
+        }
+
+        if compilation.isActive {
+            compilation.close()
+        }
+        isCompilationPreviewActive = false
+        compilationAutoPlayTask?.cancel()
 
         export.operation = outcome.operation
         export.mode = outcome.mode
@@ -2246,9 +2398,327 @@ public final class AppState {
         }
     }
 
+    // MARK: - Compilation Workspace
+
+    public func openCompilation(urls: [URL], folderURL: URL? = nil, preserveOrder: Bool = false) {
+        guard !export.isExporting && !merge.isMerging && !compilation.isExporting && !split.isExportingExactSplit else {
+            showToast("Finish or cancel active operation before opening a compilation", isError: true)
+            return
+        }
+        isCompilationPreviewActive = false
+        compilationAutoPlayTask?.cancel()
+        let scanned = FolderScanner.scanMediaURLs(
+            from: urls,
+            includeSubdirectories: false,
+            preserveInputOrder: preserveOrder
+        )
+        guard !scanned.isEmpty else {
+            showToast("No supported video or audio files found", isError: true)
+            return
+        }
+        guard let firstID = compilation.start(urls: scanned, folderURL: folderURL, preserveOrder: preserveOrder) else { return }
+        loadCompilationClip(
+            id: firstID,
+            projectURL: nil,
+            projectCreatedAt: nil,
+            warningBanner: nil,
+            toastOnLoad: "Compilation loaded: \(scanned.count) clip(s)",
+            autoPlayFromFirstSegment: false
+        )
+    }
+
+    public func toggleClipsSidebar() {
+        if compilation.isActive {
+            compilation.isSidebarVisible.toggle()
+            return
+        }
+        guard let sourceURL else {
+            openFolderPicker()
+            return
+        }
+        let folderURL = sourceURL.deletingLastPathComponent()
+        let scanned = FolderScanner.scanMediaURLs(from: [folderURL], includeSubdirectories: false)
+        guard !scanned.isEmpty else { return }
+        if let activeID = compilation.start(
+            urls: scanned,
+            folderURL: folderURL,
+            initialActiveURL: sourceURL,
+            initialSession: session,
+            initialHistory: history,
+            initialMediaInfo: mediaInfo,
+            initialKeyframeIndex: keyframeIndex
+        ) {
+            compilation.activeClipID = activeID
+            showToast("Showing folder clips (\(scanned.count))")
+        }
+    }
+
+    public func closeCompilationWorkspace() {
+        guard !compilation.isExporting else { return }
+        isCompilationPreviewActive = false
+        compilationAutoPlayTask?.cancel()
+        compilation.close()
+        // Detach compilation .fastcut URL so a subsequent Save Project cannot overwrite the compilation with a single clip.
+        project.reset(projectURL: nil, createdAt: nil, warningBanner: nil)
+        if previewMode == .edited {
+            previewMode = .original
+        }
+        showToast("Exited compilation mode")
+    }
+
+    public func syncCurrentClipToCompilation() {
+        guard compilation.isActive, !isSwitchingCompilationClip, let activeID = compilation.activeClipID else { return }
+        compilation.syncClip(
+            id: activeID,
+            session: session,
+            history: history,
+            mediaInfo: mediaInfo,
+            keyframeIndex: keyframeIndex,
+            playheadTime: currentTime
+        )
+    }
+
+    public func selectCompilationClip(id: UUID, autoPlayFromFirstSegment: Bool = false) {
+        guard compilation.isActive else { return }
+        guard !export.isExporting && !merge.isMerging && !compilation.isExporting && !split.isExportingExactSplit else {
+            showToast("Finish or cancel active operation before switching clips", isError: true)
+            return
+        }
+        if compilation.activeClipID == id && !autoPlayFromFirstSegment {
+            return
+        }
+        syncCurrentClipToCompilation()
+        if !autoPlayFromFirstSegment {
+            isCompilationPreviewActive = false
+            compilationAutoPlayTask?.cancel()
+        }
+        loadCompilationClip(
+            id: id,
+            projectURL: currentProjectURL,
+            projectCreatedAt: project.currentProjectCreatedAt,
+            warningBanner: projectWarningBanner,
+            toastOnLoad: nil,
+            autoPlayFromFirstSegment: autoPlayFromFirstSegment
+        )
+    }
+
+    public func selectNextCompilationClip() {
+        guard compilation.isActive, let activeID = compilation.activeClipID,
+              let nextID = compilation.adjacentClipID(from: activeID, delta: 1) else { return }
+        selectCompilationClip(id: nextID)
+    }
+
+    public func selectPreviousCompilationClip() {
+        guard compilation.isActive, let activeID = compilation.activeClipID,
+              let prevID = compilation.adjacentClipID(from: activeID, delta: -1) else { return }
+        selectCompilationClip(id: prevID)
+    }
+
+    public func toggleCurrentClipIncluded() {
+        guard compilation.isActive, let activeID = compilation.activeClipID else { return }
+        compilation.toggleIncluded(id: activeID)
+        if let clip = compilation.activeClip {
+            showToast(clip.isIncluded ? "Included: \(clip.url.lastPathComponent)" : "Excluded: \(clip.url.lastPathComponent)")
+        }
+    }
+
+    public func moveCurrentCompilationClip(by delta: Int) {
+        guard compilation.isActive, let activeID = compilation.activeClipID else { return }
+        compilation.moveClip(id: activeID, by: delta)
+    }
+
+    public func removeCompilationClip(id: UUID) {
+        let wasActive = compilation.activeClipID == id
+        let nextID = compilation.removeClip(id: id)
+        if wasActive, let nextID {
+            loadCompilationClip(
+                id: nextID,
+                projectURL: currentProjectURL,
+                projectCreatedAt: project.currentProjectCreatedAt,
+                warningBanner: projectWarningBanner,
+                toastOnLoad: nil,
+                autoPlayFromFirstSegment: false
+            )
+        } else if compilation.clips.isEmpty {
+            closeCompilationWorkspace()
+        }
+    }
+
+    public func resetCompilationClipEdits(id: UUID) {
+        compilation.resetClipEdits(id: id)
+        if compilation.activeClipID == id, let clip = compilation.activeClip {
+            isSwitchingCompilationClip = true
+            session = clip.session
+            history = compilation.history(for: id)
+            isSwitchingCompilationClip = false
+            playbackController.seek(to: clip.session?.sourceRange.start ?? .zero)
+            showToast("Reset edits for \(clip.url.lastPathComponent)")
+        }
+    }
+
+    public func toggleCompilationPreview() {
+        guard compilation.isActive else { return }
+        if isCompilationPreviewActive {
+            isCompilationPreviewActive = false
+            compilationAutoPlayTask?.cancel()
+            playbackController.pause()
+            showToast("Compilation preview stopped")
+            return
+        }
+        syncCurrentClipToCompilation()
+        let startID: UUID?
+        if let active = compilation.activeClip, active.isIncluded, active.keptSegmentCount > 0 {
+            startID = active.id
+        } else {
+            startID = compilation.includedClips.first(where: { $0.keptSegmentCount > 0 })?.id
+        }
+        guard let targetID = startID else {
+            showToast("Include at least one clip to preview compilation", isError: true)
+            return
+        }
+        isCompilationPreviewActive = true
+        previewMode = .edited
+        if targetID != compilation.activeClipID {
+            loadCompilationClip(
+                id: targetID,
+                projectURL: currentProjectURL,
+                projectCreatedAt: project.currentProjectCreatedAt,
+                warningBanner: projectWarningBanner,
+                toastOnLoad: nil,
+                autoPlayFromFirstSegment: true
+            )
+        } else if let firstStart = session?.orderedSegments.first?.start {
+            playbackController.seek(to: firstStart)
+            playbackController.play()
+        } else {
+            playbackController.play()
+        }
+        showToast("Compilation preview")
+    }
+
+    private func handleCompilationClipPlaybackEnded() {
+        guard isCompilationPreviewActive, compilation.isActive, let activeID = compilation.activeClipID else { return }
+        syncCurrentClipToCompilation()
+        guard let nextID = compilation.nextIncludedClipID(after: activeID) else {
+            isCompilationPreviewActive = false
+            compilationAutoPlayTask?.cancel()
+            showToast("Compilation preview finished")
+            return
+        }
+        loadCompilationClip(
+            id: nextID,
+            projectURL: currentProjectURL,
+            projectCreatedAt: project.currentProjectCreatedAt,
+            warningBanner: projectWarningBanner,
+            toastOnLoad: nil,
+            autoPlayFromFirstSegment: true
+        )
+    }
+
+    private func loadCompilationClip(
+        id: UUID,
+        projectURL: URL?,
+        projectCreatedAt: Date?,
+        warningBanner: String?,
+        toastOnLoad: String?,
+        autoPlayFromFirstSegment: Bool
+    ) {
+        guard let clip = compilation.clips.first(where: { $0.id == id }) else { return }
+        isSwitchingCompilationClip = true
+        compilation.activeClipID = id
+        let savedHistory = compilation.history(for: id)
+        let targetPlayhead: CMTime
+        if autoPlayFromFirstSegment, let firstStart = clip.keptSegments.first?.start {
+            targetPlayhead = firstStart
+        } else {
+            targetPlayhead = clip.playheadTime
+        }
+        let targetPreviewMode: PlaybackPreviewMode = autoPlayFromFirstSegment ? .edited : .original
+
+        openVideo(
+            url: clip.url,
+            restoredEditSession: clip.session,
+            restoredPlayheadTime: targetPlayhead,
+            restoredActiveAudioStreamIndex: nil,
+            preserveExportSettings: false,
+            projectURL: projectURL,
+            projectCreatedAt: projectCreatedAt,
+            warningBanner: warningBanner,
+            toastOnLoad: toastOnLoad
+        )
+        history = savedHistory
+        previewMode = targetPreviewMode
+        isSwitchingCompilationClip = false
+
+        if autoPlayFromFirstSegment {
+            compilationAutoPlayTask?.cancel()
+            let gen = sessionGeneration
+            compilationAutoPlayTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                for _ in 0..<160 {
+                    guard !Task.isCancelled, self.sessionGeneration == gen, self.isCompilationPreviewActive else { return }
+                    if case .failed(let reason) = self.playbackController.status {
+                        self.isCompilationPreviewActive = false
+                        self.showToast("Compilation preview stopped: \(reason)", isError: true)
+                        return
+                    }
+                    if self.playbackController.isPreviewOnly {
+                        self.isCompilationPreviewActive = false
+                        self.showToast("Compilation preview stopped: clip requires preview-only mode", isError: true)
+                        return
+                    }
+                    if self.playbackController.status == .ready && !self.playbackController.isPreviewOnly {
+                        if let start = self.session?.orderedSegments.first?.start {
+                            self.playbackController.seek(to: start)
+                        }
+                        self.playbackController.play()
+                        return
+                    }
+                    try? await Task.sleep(for: .milliseconds(25))
+                }
+                guard !Task.isCancelled, self.sessionGeneration == gen, self.isCompilationPreviewActive else { return }
+                self.isCompilationPreviewActive = false
+                self.showToast("Compilation preview stopped: clip took too long to load", isError: true)
+            }
+        }
+    }
+
+    public func openCompilationExportSheet() {
+        syncCurrentClipToCompilation()
+        playbackController.pause()
+        isCompilationPreviewActive = false
+        compilationAutoPlayTask?.cancel()
+        compilation.openExportSheet()
+    }
+
+    public func chooseDestinationAndExportCompilation(runInBackground: Bool = false) {
+        syncCurrentClipToCompilation()
+        compilation.chooseDestinationAndExport(
+            exportQueue: exportQueue,
+            runInBackground: runInBackground,
+            onSuccess: { [weak self] outURL in
+                let msg = runInBackground
+                    ? "Queued compilation: \(outURL.lastPathComponent)"
+                    : "Exported compilation: \(outURL.lastPathComponent)"
+                self?.showToast(msg)
+            },
+            onCancel: { [weak self] in
+                self?.showToast("Compilation export cancelled")
+            }
+        )
+    }
+
     // MARK: - Export & Merge Delegation
 
     public func openExportSheet(initialOperation: ExportOperation? = nil) {
+        if initialOperation == nil && compilation.isActive {
+            openCompilationExportSheet()
+            return
+        }
+        openSingleClipExportSheet(initialOperation: initialOperation)
+    }
+
+    public func openSingleClipExportSheet(initialOperation: ExportOperation? = nil) {
         ensureSessionReadyFromPlaybackIfNeeded()
         guard let session else {
             showToast("Open a video first", isError: true)
@@ -2383,6 +2853,8 @@ public final class AppState {
         remuxTask?.cancel()
         coverArtTask?.cancel()
         audioPacketTask?.cancel()
+        compilationAutoPlayTask?.cancel()
+        compilation.shutdown()
         coverArtImage = nil
         detection.reset()
         split.reset()

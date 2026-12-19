@@ -68,6 +68,7 @@ public final class PlaybackController {
     public private(set) var auditionRangeWindow: CMTimeRange?
     public var onPreviewTimeChanged: ((CMTime) -> Void)?
     public var onAuditionEnded: (() -> Void)?
+    public var onProgramEnded: (() -> Void)?
 
     private enum JoinLoopPhase {
         case left
@@ -704,6 +705,7 @@ public final class PlaybackController {
                 lastSkipJumpDate = Date()
                 pause()
                 seek(to: endTime, exact: true, updatingProgramIndex: false)
+                onProgramEnded?()
             }
             return
         }
@@ -746,15 +748,23 @@ public final class PlaybackController {
             return
         }
         if let program = previewProgramProvider?(),
-           program.mode != .original,
-           activeProgramItemIndex + 1 < program.items.count {
-            let nextIdx = activeProgramItemIndex + 1
-            activeProgramItemIndex = nextIdx
-            lastSkipJumpDate = Date()
-            pendingPlayAfterSeek = true
-            isPlaying = true
-            seek(to: program.items[nextIdx].sourceRange.start, exact: true, updatingProgramIndex: false)
-            return
+           program.mode != .original {
+            if activeProgramItemIndex + 1 < program.items.count {
+                let nextIdx = activeProgramItemIndex + 1
+                activeProgramItemIndex = nextIdx
+                lastSkipJumpDate = Date()
+                pendingPlayAfterSeek = true
+                isPlaying = true
+                seek(to: program.items[nextIdx].sourceRange.start, exact: true, updatingProgramIndex: false)
+                return
+            } else {
+                isPlaying = false
+                if duration.isValidNumeric {
+                    currentTime = duration
+                }
+                onProgramEnded?()
+                return
+            }
         }
         isPlaying = false
         if duration.isValidNumeric {

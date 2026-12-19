@@ -246,6 +246,28 @@ struct TransportBarView: View {
                     previewModeSwitcher
                 }
 
+                if appState.compilation.isActive {
+                    Button {
+                        appState.toggleCompilationPreview()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: appState.isCompilationPreviewActive ? "stop.fill" : "play.rectangle.on.rectangle")
+                                .font(.system(size: 9, weight: .semibold))
+                            Text(appState.isCompilationPreviewActive ? "Stop Comp" : "Play Comp")
+                                .font(.system(size: 10, weight: .medium))
+                        }
+                        .foregroundStyle(appState.isCompilationPreviewActive ? .black : .cyan)
+                        .padding(.horizontal, 6)
+                        .frame(height: 20)
+                        .background(
+                            appState.isCompilationPreviewActive ? Color.cyan : Color.cyan.opacity(0.14),
+                            in: RoundedRectangle(cornerRadius: 4)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Play all included clips sequentially using their current trims")
+                }
+
                 if let program = appState.activePreviewProgram,
                    program.mode == .exportPreview,
                    program.isSeparateFiles,

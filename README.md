@@ -17,7 +17,8 @@ Minimalist, keyboard-first macOS 14.0+ native video trimmer for fast lossless cu
   - **Container Remuxing** across `MP4`, `MOV`, `M4V`, `MKV`, and `WebM` with explicit codec compatibility checks.
   - **Lossless Audio Extraction & Audio Conversion**: Extract audio losslessly (`M4A`, `MP3`, `Opus`, `FLAC`, `WAV`, `AC3`, `OGG`, `AIFF`, `MKA`) with multi-track selection, or explicitly opt in to **Convert Audio** (for audio-only files or extracted video audio) across `MP3`, `AAC (M4A)`, `FLAC`, `WAV`, `Opus`, `ALAC (M4A)`, `OGG (Vorbis)`, and `AIFF` with CBR/VBR quality, PCM bit depth (`16`/`24`/`32-bit float`), FLAC compression level (`0`–`8`), sample rate, mono/stereo downmix, cover art & metadata preservation, EBU R128 two-pass loudness normalization (`loudnorm`), and fade-in / fade-out.
   - **Audio-Only Editing & Merging**: Open, play (native `AVPlayer` for `MP3`/`M4A`/`AAC`/`WAV`/`FLAC`/`AIFF`/`AC3` and continuous FFmpeg playback for `OGG`/`OGA`/`Opus`/`MKA`), trim, split, reorder, silence-detect, batch-process, and losslessly merge audio-only files with a dedicated waveform & cover art studio view.
-  - **Merge Compatible Videos** (`⇧⌘M` or drop 2+ files) with pre-merge codec/resolution/rotation/pixel-format/audio/container validation.
+  - **Merge Compatible Videos** (`⇧⌘M` or drop 2+ files) with drag-and-drop reordering, sort by name/recorded date, pre-merge validation, and one-click handoff to Compilation Workspace.
+  - **Folder Compilation Workspace** (`⇧⌘O` or drop a folder, toggle sidebar with `⌘1`): Browse, filter (`All` / `In` / `Edited` / `Issues`), sort (Recorded Date, Name, Duration, Manual drag & drop), include/exclude clips (`V`), trim or multi-segment edit each clip non-destructively with full FastCut editing & per-clip Undo/Redo, preview continuously (`Play Comp`), save/reopen compilations in `.fastcut` v2 projects, and export either via **Lossless Stream Copy** (with optional per-clip or per-day chapters) or opt-in **Normalize & Encode (VideoToolbox)** with Fit/Fill aspect handling for mixed resolutions/orientations.
   - **Lossless Transforms & External Tracks**: Container rotation (`R` / `⇧R`), metadata stripping (GPS/camera tags), external audio mux/replace, and external `.srt`/`.vtt`/`.ass` subtitles.
   - **Selective Silence Removal & Exact Size-Limit Splitting**: FFmpeg `silencedetect` (`Podcast`, `Interview`, `Gameplay`, `Screen Recording` presets, adjustable pre/post speech margins, short-speech protection, unlimited hit list with per-hit checkboxes & audition, real Stream Copy savings preview, single-step Undo), `blackdetect`, `scdet` scene detection, plus splitting by chapters, duration, approximate size, or **Exact Byte-Limit Split** (per-GOP packet byte analysis + container overhead model + on-disk byte verification and automatic boundary rollback).
   - **Snapshots & Cut Lists**: Export current frame (`⇧⌘E`) to PNG/JPEG/HEIC, copy YouTube chapters, import JSON or CSV cut lists, and export JSON, CSV, or CMX 3600 EDL cut lists.
@@ -68,6 +69,11 @@ Minimalist, keyboard-first macOS 14.0+ native video trimmer for fast lossless cu
 | `Cmd + +` / `Cmd + -` / `Cmd + 0` | Zoom in / out / reset timeline |
 | `Cmd + Z` / `Cmd + Shift + Z` | Undo / Redo |
 | `Cmd + O` / `Cmd + N` | Open video file / New window |
+| `Cmd + Shift + O` | Open folder as Compilation |
+| `Cmd + 1` | Toggle Clips sidebar / browse current folder |
+| `Option + ↑` / `Option + ↓` | Previous / Next clip in compilation |
+| `V` | Include / Exclude current clip in compilation |
+| `Option + Cmd + ↑` / `↓` | Move current clip earlier / later in compilation |
 | `Option + Cmd + O` | Open `.fastcut` project |
 | `Option + Cmd + S` / `Shift + Option + Cmd + S` | Save / Save As `.fastcut` project |
 | `Cmd + S` / `Cmd + Shift + S` | Review plan & export / Quick Export to queue |

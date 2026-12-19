@@ -295,19 +295,173 @@ public struct PersistedMergeJobDescriptor: Codable, Equatable, Sendable {
     }
 }
 
+public struct PersistedCompilationClipDescriptor: Codable, Equatable, Sendable {
+    public let sourcePath: String
+    public let sourceIdentity: CacheFileIdentity?
+    public let sourceStart: RationalCMTimeDTO
+    public let sourceDuration: RationalCMTimeDTO
+    public let segments: [SavedSegmentDTO]
+    public let segmentOrderIndices: [Int]?
+    public let hasExplicitSegments: Bool
+    public let selectedAudioStreamIndices: [Int]?
+    public let includeCompatibleSubtitles: Bool
+    public let rotationDeltaDegrees: Int
+    public let stripMetadata: Bool
+    public let externalAudioPath: String?
+    public let replaceSourceAudioWithExternal: Bool
+    public let externalSubtitlePath: String?
+    public let recordedDate: Date?
+
+    public init(
+        sourcePath: String,
+        sourceIdentity: CacheFileIdentity?,
+        sourceStart: RationalCMTimeDTO,
+        sourceDuration: RationalCMTimeDTO,
+        segments: [SavedSegmentDTO],
+        segmentOrderIndices: [Int]?,
+        hasExplicitSegments: Bool,
+        selectedAudioStreamIndices: [Int]?,
+        includeCompatibleSubtitles: Bool,
+        rotationDeltaDegrees: Int,
+        stripMetadata: Bool,
+        externalAudioPath: String?,
+        replaceSourceAudioWithExternal: Bool,
+        externalSubtitlePath: String?,
+        recordedDate: Date?
+    ) {
+        self.sourcePath = sourcePath
+        self.sourceIdentity = sourceIdentity
+        self.sourceStart = sourceStart
+        self.sourceDuration = sourceDuration
+        self.segments = segments
+        self.segmentOrderIndices = segmentOrderIndices
+        self.hasExplicitSegments = hasExplicitSegments
+        self.selectedAudioStreamIndices = selectedAudioStreamIndices
+        self.includeCompatibleSubtitles = includeCompatibleSubtitles
+        self.rotationDeltaDegrees = rotationDeltaDegrees
+        self.stripMetadata = stripMetadata
+        self.externalAudioPath = externalAudioPath
+        self.replaceSourceAudioWithExternal = replaceSourceAudioWithExternal
+        self.externalSubtitlePath = externalSubtitlePath
+        self.recordedDate = recordedDate
+    }
+
+    public func toEditSession(resolvedURL: URL, fallbackDuration: CMTime) -> EditSession {
+        let start = sourceStart.cmTime.isValidNumeric ? sourceStart.cmTime : .zero
+        let duration = (sourceDuration.cmTime.isValidNumeric && sourceDuration.cmTime > .zero)
+            ? sourceDuration.cmTime
+            : fallbackDuration
+        var session = EditSession(sourceURL: resolvedURL, duration: duration, startTime: start)
+        if hasExplicitSegments {
+            let restoredSegments = segments.map { VideoSegment(sourceRange: $0.cmTimeRange, label: $0.label) }
+            session.segments = EditSession.normalize(restoredSegments, within: session.sourceRange, mergeAdjacent: false)
+            if let orderIndices = segmentOrderIndices, !orderIndices.isEmpty, session.segments.count > 1 {
+                let reorderedIds = orderIndices.compactMap { idx in
+                    (idx >= 0 && idx < session.segments.count) ? session.segments[idx].id : nil
+                }
+                if !reorderedIds.isEmpty {
+                    session.reorderSegments(ids: reorderedIds)
+                }
+            }
+        }
+        session.selectedAudioStreamIndices = selectedAudioStreamIndices.map(Set.init)
+        session.includeCompatibleSubtitles = includeCompatibleSubtitles
+        session.rotationDeltaDegrees = EditSession.normalizeRotation(rotationDeltaDegrees)
+        session.stripMetadata = stripMetadata
+        session.externalAudioURL = externalAudioPath.map { URL(fileURLWithPath: $0).standardizedFileURL }
+        session.replaceSourceAudioWithExternal = externalAudioPath != nil && replaceSourceAudioWithExternal
+        session.externalSubtitleURL = externalSubtitlePath.map { URL(fileURLWithPath: $0).standardizedFileURL }
+        return session
+    }
+}
+
+public struct PersistedCompilationJobDescriptor: Codable, Equatable, Sendable {
+    public let clips: [PersistedCompilationClipDescriptor]
+    public var outputPath: String
+    public let containerExtension: String
+    public let exportMode: CompilationExportMode
+    public let chapterMode: CompilationChapterMode
+    public let normalization: CompilationNormalizationSettings
+    public var protectExistingDestination: Bool
+
+    public init(
+        clips: [PersistedCompilationClipDescriptor],
+        outputPath: String,
+        containerExtension: String,
+        exportMode: CompilationExportMode,
+        chapterMode: CompilationChapterMode,
+        normalization: CompilationNormalizationSettings,
+        protectExistingDestination: Bool
+    ) {
+        self.clips = clips
+        self.outputPath = outputPath
+        self.containerExtension = containerExtension
+        self.exportMode = exportMode
+        self.chapterMode = chapterMode
+        self.normalization = normalization
+        self.protectExistingDestination = protectExistingDestination
+    }
+
+    public static func make(
+        plan: CompilationExportPlan,
+        protectExistingDestination: Bool
+    ) -> PersistedCompilationJobDescriptor {
+        let clipDescs: [PersistedCompilationClipDescriptor] = plan.clips.map { clip in
+            let url = clip.url.standardizedFileURL
+            let session = clip.session
+            let orderIndices: [Int]?
+            if let session, session.hasCustomOrder {
+                let indexMap = Dictionary(uniqueKeysWithValues: session.segments.enumerated().map { ($0.element.id, $0.offset) })
+                orderIndices = session.orderedSegments.compactMap { indexMap[$0.id] }
+            } else {
+                orderIndices = nil
+            }
+            return PersistedCompilationClipDescriptor(
+                sourcePath: url.path,
+                sourceIdentity: CacheFileIdentity.compute(for: url),
+                sourceStart: RationalCMTimeDTO(session?.sourceRange.start ?? .zero),
+                sourceDuration: RationalCMTimeDTO(session?.sourceRange.duration ?? clip.originalDuration),
+                segments: (session?.segments ?? clip.keptSegments).map(SavedSegmentDTO.init),
+                segmentOrderIndices: orderIndices,
+                hasExplicitSegments: session != nil,
+                selectedAudioStreamIndices: session?.selectedAudioStreamIndices.map { Array($0).sorted() },
+                includeCompatibleSubtitles: session?.includeCompatibleSubtitles ?? true,
+                rotationDeltaDegrees: session?.rotationDeltaDegrees ?? 0,
+                stripMetadata: session?.stripMetadata ?? false,
+                externalAudioPath: session?.externalAudioURL?.standardizedFileURL.path,
+                replaceSourceAudioWithExternal: session?.replaceSourceAudioWithExternal ?? false,
+                externalSubtitlePath: session?.externalSubtitleURL?.standardizedFileURL.path,
+                recordedDate: clip.displayDate
+            )
+        }
+        return PersistedCompilationJobDescriptor(
+            clips: clipDescs,
+            outputPath: plan.outputURL.standardizedFileURL.path,
+            containerExtension: plan.containerExtension,
+            exportMode: plan.exportMode,
+            chapterMode: plan.chapterMode,
+            normalization: plan.normalization,
+            protectExistingDestination: protectExistingDestination
+        )
+    }
+}
+
 public enum PersistedJobDescriptor: Codable, Equatable, Sendable {
     case export(PersistedExportJobDescriptor)
     case merge(PersistedMergeJobDescriptor)
+    case compilation(PersistedCompilationJobDescriptor)
 
     private enum CodingKeys: String, CodingKey {
         case kind
         case exportDescriptor
         case mergeDescriptor
+        case compilationDescriptor
     }
 
     private enum Kind: String, Codable {
         case export
         case merge
+        case compilation
     }
 
     public init(from decoder: Decoder) throws {
@@ -318,6 +472,8 @@ public enum PersistedJobDescriptor: Codable, Equatable, Sendable {
             self = .export(try container.decode(PersistedExportJobDescriptor.self, forKey: .exportDescriptor))
         case .merge:
             self = .merge(try container.decode(PersistedMergeJobDescriptor.self, forKey: .mergeDescriptor))
+        case .compilation:
+            self = .compilation(try container.decode(PersistedCompilationJobDescriptor.self, forKey: .compilationDescriptor))
         }
     }
 
@@ -330,6 +486,9 @@ public enum PersistedJobDescriptor: Codable, Equatable, Sendable {
         case .merge(let descriptor):
             try container.encode(Kind.merge, forKey: .kind)
             try container.encode(descriptor, forKey: .mergeDescriptor)
+        case .compilation(let descriptor):
+            try container.encode(Kind.compilation, forKey: .kind)
+            try container.encode(descriptor, forKey: .compilationDescriptor)
         }
     }
 }
