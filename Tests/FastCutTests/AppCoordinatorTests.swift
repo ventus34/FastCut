@@ -134,11 +134,11 @@ struct AppCoordinatorTests {
         #expect(coordinator.isShowingSheet)
         #expect(coordinator.clips.count == 1)
 
-        // Probe task runs asynchronously and resolves either mediaInfo or probeError instead of hanging forever
-        for _ in 0..<40 {
-            if coordinator.clips[0].probeError != nil || coordinator.clips[0].mediaInfo != nil {
-                break
-            }
+        // Wait for the probe result even when other integration tests saturate the runner.
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
+        while coordinator.clips[0].probeError == nil,
+              coordinator.clips[0].mediaInfo == nil,
+              ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(25))
         }
         #expect(coordinator.clips[0].probeError != nil)

@@ -35,7 +35,9 @@ public final class MediaProbe: Sendable {
             throw MediaProbeError.ffprobeNotFound
         }
 
-        let before = CacheFileIdentity.compute(for: url)
+        guard let before = CacheFileIdentity.compute(for: url) else {
+            throw MediaProbeError.unreadableFile(url.path)
+        }
         let args = [
             "-v", "error",
             "-print_format", "json",
@@ -56,8 +58,7 @@ public final class MediaProbe: Sendable {
             }
             try Task.checkCancellation()
         }
-        let after = CacheFileIdentity.compute(for: url)
-        if let before, after != before {
+        guard let after = CacheFileIdentity.compute(for: url), after == before else {
             throw MediaProbeError.sourceChanged(url.path)
         }
         info.fileIdentity = after
