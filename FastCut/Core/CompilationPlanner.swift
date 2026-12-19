@@ -8,7 +8,8 @@ public struct CompilationPlanner: Sendable {
         exportMode: CompilationExportMode = .streamCopy,
         chapterMode: CompilationChapterMode = .none,
         normalization: CompilationNormalizationSettings = CompilationNormalizationSettings(),
-        ffmpegAvailable: Bool
+        ffmpegAvailable: Bool,
+        additionalProtectedInputURLs: [URL] = []
     ) -> CompilationExportPlan {
         let includedClips = clips.filter(\.isIncluded)
         var generalBlocking: [String] = []
@@ -24,10 +25,19 @@ public struct CompilationPlanner: Sendable {
 
         let resolvedExt = resolveExtension(outputURL: outputURL, firstClip: includedClips.first ?? clips.first)
         let targetContainer = OutputContainer(rawValue: resolvedExt)
+        let inputURLs = (clips.flatMap { [$0.url] + $0.externalTrackURLs } + additionalProtectedInputURLs)
+            .map(\.standardizedFileURL)
+        var seenInputs = Set<URL>()
+        let allInputURLs = inputURLs.filter { seenInputs.insert($0).inserted }
+        var inputIdentities: [URL: CacheFileIdentity] = [:]
 
+        for input in allInputURLs where OutputFiles.sameFile(input, outputURL) {
+            generalBlocking.append("Output path cannot overwrite “\(input.lastPathComponent)”.")
+        }
         for clip in includedClips {
-            if OutputFiles.sameFile(clip.url, outputURL) {
-                generalBlocking.append("Output path cannot overwrite “\(clip.url.lastPathComponent)”.")
+            let name = clip.url.lastPathComponent
+            if let info = clip.mediaInfo {
+                inputIdentities[clip.url] = info.fileIdentity ?? CacheFileIdentity.compute(for: clip.url)
             }
             if clip.isMissing {
                 generalBlocking.append("“\(clip.url.lastPathComponent)” is offline — locate or exclude it.")
@@ -37,6 +47,29 @@ public struct CompilationPlanner: Sendable {
                 generalBlocking.append("Waiting for “\(clip.url.lastPathComponent)” metadata to load…")
             } else if clip.keptSegmentCount == 0 {
                 generalBlocking.append("“\(clip.url.lastPathComponent)” has no kept segments — exclude it or restore a segment.")
+            }
+            if let session = clip.session, session.sourceURL.standardizedFileURL != clip.url {
+                generalBlocking.append("The edits for “\(name)” refer to another source file. Reopen or relink the clip.")
+            }
+            if let audio = clip.session?.externalAudioURL?.standardizedFileURL {
+                let identity = inputIdentities[audio] ?? CacheFileIdentity.compute(for: audio)
+                inputIdentities[audio] = identity
+                if identity == nil || clip.offlineExternalAudioReference != nil {
+                    generalBlocking.append("External audio “\(audio.lastPathComponent)” for “\(name)” is offline — locate or remove it.")
+                } else if exportMode == .streamCopy {
+                    issues.append(CompilationCompatibilityIssue(
+                        clipID: clip.id, clipName: name, shortBadge: "External audio",
+                        message: "External audio in a compilation requires Normalize & Encode, or export the clip individually.",
+                        isBlockingForStreamCopy: true
+                    ))
+                }
+            }
+            if let subtitle = clip.session?.externalSubtitleURL?.standardizedFileURL {
+                if !FileManager.default.fileExists(atPath: subtitle.path) || clip.offlineExternalSubtitleReference != nil {
+                    generalBlocking.append("External subtitles “\(subtitle.lastPathComponent)” for “\(name)” are offline — locate or remove them.")
+                } else {
+                    generalBlocking.append("“\(name)” has external subtitles. Compilation does not yet support those tracks. Export the clip individually, remove the attachment or exclude the clip.")
+                }
             }
         }
 
@@ -63,17 +96,27 @@ public struct CompilationPlanner: Sendable {
         var plannedDurationOverrides: [UUID: CMTime] = [:]
         if exportMode == .streamCopy && hasVideoClips {
             for (clip, info) in probedIncluded where clip.isEdited && !info.isAudioOnly && clip.keptSegmentCount > 0 {
-                if let kfIndex = clip.keyframeIndex, let session = clip.session {
-                    let singlePlan = ExportPlanner.makePlan(
-                        session: session,
-                        mediaInfo: info,
-                        keyframeIndex: kfIndex,
-                        outputURL: outputURL,
-                        ffmpegAvailable: ffmpegAvailable,
-                        operation: .singleFile,
-                        mode: .streamCopy,
-                        outputContainer: targetContainer
+                if clip.requiresKeyframeIndex && !clip.hasVerifiedKeyframeIndex {
+                    if let error = clip.keyframeIndexError {
+                        generalBlocking.append("Could not index “\(clip.url.lastPathComponent)”: \(error). Use Normalize & Encode or retry the index.")
+                    } else {
+                        generalBlocking.append("Waiting for verified keyframes for “\(clip.url.lastPathComponent)” before Stream Copy.")
+                    }
+                    continue
+                }
+                // Unsupported external tracks already have their own actionable issue above.
+                if clip.externalTrackURLs.isEmpty {
+                    let singlePlan = makeStreamCopyClipPlan(
+                        clip: clip, mediaInfo: info, outputURL: outputURL,
+                        outputContainer: targetContainer, ffmpegAvailable: ffmpegAvailable
                     )
+                    for blocking in singlePlan.blockingIssues {
+                        issues.append(CompilationCompatibilityIssue(
+                            clipID: clip.id, clipName: clip.url.lastPathComponent,
+                            shortBadge: "Cut plan", message: blocking.message,
+                            isBlockingForStreamCopy: true
+                        ))
+                    }
                     if singlePlan.plannedOutputDuration.isValidNumeric && singlePlan.plannedOutputDuration > .zero {
                         plannedDurationOverrides[clip.id] = singlePlan.plannedOutputDuration
                     }
@@ -103,14 +146,6 @@ public struct CompilationPlanner: Sendable {
                             isBlockingForStreamCopy: false
                         ))
                     }
-                } else if !info.isAudioOnly {
-                    issues.append(CompilationCompatibilityIssue(
-                        clipID: clip.id,
-                        clipName: clip.url.lastPathComponent,
-                        shortBadge: "Indexing",
-                        message: "Keyframe index is still loading — exact Stream Copy cut boundaries are pending.",
-                        isBlockingForStreamCopy: false
-                    ))
                 }
             }
         }
@@ -120,13 +155,15 @@ public struct CompilationPlanner: Sendable {
                 guard let v = info.primaryVideo else { continue }
                 let isHDR = v.hdrFormat != .sdr
                 let isHighBitDepth = (v.bitDepth ?? 8) > 8
-                if isHDR || isHighBitDepth {
+                if let reason = normalizationColorBlockingReason(for: v) {
+                    generalBlocking.append("“\(clip.url.lastPathComponent)”: \(reason)")
+                } else if isHDR || isHighBitDepth {
                     let label = isHDR ? (v.hdrFormat.badgeText ?? "HDR") : "\(v.bitDepth ?? 10)-bit"
                     issues.append(CompilationCompatibilityIssue(
                         clipID: clip.id,
                         clipName: clip.url.lastPathComponent,
                         shortBadge: "HDR→8-bit",
-                        message: "Normalize & Encode outputs 8-bit SDR (BT.709); \(label) metadata will be converted down. Use Stream Copy to preserve HDR.",
+                        message: "Normalize & Encode converts \(label) to 8-bit SDR (BT.709). HDR uses tone mapping. Use Stream Copy to retain the original HDR.",
                         isBlockingForStreamCopy: false
                     ))
                 }
@@ -155,6 +192,11 @@ public struct CompilationPlanner: Sendable {
         // Container check for video compilations
         if !isAudioOnlyCompilation, targetContainer == nil && !probedIncluded.isEmpty {
             generalBlocking.append("Output container “.\(resolvedExt)” is not supported for video compilation.")
+        }
+        if exportMode == .normalizeEncode, let targetContainer,
+           !targetContainer.supportedVideoCodecs.contains(normalization.codec.rawValue)
+                || !targetContainer.supportedAudioCodecs.contains("aac") {
+            generalBlocking.append("\(targetContainer.displayName) cannot contain \(normalization.codec.displayName) and AAC. Choose MP4, MOV or MKV for normalization.")
         }
 
         // Stream Copy compatibility checks
@@ -395,7 +437,7 @@ public struct CompilationPlanner: Sendable {
 
         return CompilationExportPlan(
             clips: includedClips,
-            allInputURLs: clips.map(\.url),
+            allInputURLs: allInputURLs,
             outputURL: outputURL,
             containerExtension: resolvedExt,
             exportMode: exportMode,
@@ -408,7 +450,8 @@ public struct CompilationPlanner: Sendable {
             totalSegmentCount: totalSegments,
             estimatedOutputBytes: hasAllSizes ? totalBytes : nil,
             issues: issues,
-            generalBlockingIssues: generalBlocking
+            generalBlockingIssues: generalBlocking,
+            inputIdentities: inputIdentities
         )
     }
 
@@ -417,6 +460,35 @@ public struct CompilationPlanner: Sendable {
             return info.audioStreams
         }
         return info.audioStreams.filter { selected.contains($0.index) }
+    }
+
+    static func makeStreamCopyClipPlan(
+        clip: CompilationClip,
+        mediaInfo: MediaInfo,
+        outputURL: URL,
+        outputContainer: OutputContainer?,
+        ffmpegAvailable: Bool = true
+    ) -> ExportPlan {
+        var session = clip.session ?? EditSession(sourceURL: clip.url, duration: mediaInfo.duration)
+        // A compilation contains one primary video and the selected audio streams.
+        // All pieces must have the same ordering for concat; embedded subtitles are omitted.
+        session.includeCompatibleSubtitles = false
+        return ExportPlanner.makePlan(
+            session: session, mediaInfo: mediaInfo, keyframeIndex: clip.keyframeIndex,
+            outputURL: outputURL, ffmpegAvailable: ffmpegAvailable,
+            operation: .singleFile, mode: .streamCopy, outputContainer: outputContainer
+        )
+    }
+
+    static func normalizationColorBlockingReason(for video: VideoStreamInfo) -> String? {
+        guard video.hdrFormat == .dolbyVision else { return nil }
+        // The base layer must have a known, compatible HDR signal. Dolby Vision
+        // profile 5 and enhancement-layer-only inputs cannot be tone mapped this way.
+        guard let config = video.dolbyVisionConfiguration, config.baseLayerPresent == 1,
+              [1, 4].contains(config.compatibilityID) else {
+            return "This Dolby Vision profile has no supported HDR base layer for SDR conversion. Use Stream Copy."
+        }
+        return nil
     }
 
     public static func resolveNormalizationTarget(

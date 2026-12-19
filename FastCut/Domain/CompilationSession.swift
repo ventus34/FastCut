@@ -178,12 +178,15 @@ public struct CompilationClip: Identifiable, Equatable, Sendable {
     public var isIncluded: Bool
     public var mediaInfo: MediaInfo?
     public var keyframeIndex: KeyframeIndex?
+    public var keyframeIndexError: String?
     public var probeError: String?
     public var session: EditSession?
     public var playheadTime: CMTime
     public var recordedDate: Date?
     public var isMissing: Bool
     public var offlineSourceReference: ProjectFileReference?
+    public var offlineExternalAudioReference: ProjectFileReference?
+    public var offlineExternalSubtitleReference: ProjectFileReference?
 
     public init(
         id: UUID = UUID(),
@@ -196,19 +199,24 @@ public struct CompilationClip: Identifiable, Equatable, Sendable {
         playheadTime: CMTime = .zero,
         recordedDate: Date? = nil,
         isMissing: Bool = false,
-        offlineSourceReference: ProjectFileReference? = nil
+        offlineSourceReference: ProjectFileReference? = nil,
+        offlineExternalAudioReference: ProjectFileReference? = nil,
+        offlineExternalSubtitleReference: ProjectFileReference? = nil
     ) {
         self.id = id
         self.url = url.standardizedFileURL
         self.isIncluded = isIncluded
         self.mediaInfo = mediaInfo
         self.keyframeIndex = keyframeIndex
+        self.keyframeIndexError = nil
         self.probeError = probeError
         self.session = session
         self.playheadTime = playheadTime
         self.recordedDate = recordedDate
         self.isMissing = isMissing
         self.offlineSourceReference = offlineSourceReference
+        self.offlineExternalAudioReference = offlineExternalAudioReference
+        self.offlineExternalSubtitleReference = offlineExternalSubtitleReference
     }
 
     public var originalDuration: CMTime {
@@ -239,6 +247,29 @@ public struct CompilationClip: Identifiable, Equatable, Sendable {
     public var hasTimeEdits: Bool {
         guard let session else { return false }
         return session.hasEdits || session.hasCustomOrder
+    }
+
+    /// Full-file rotation, remux and audio selection do not need video cut boundaries.
+    public var requiresKeyframeIndex: Bool {
+        guard !isAudioOnly, let session else { return false }
+        return session.orderedSegments.contains {
+            !$0.start.isApproximatelyEqual(to: session.sourceRange.start)
+                || !$0.end.isApproximatelyEqual(to: session.sourceRange.end)
+        }
+    }
+
+    public var hasVerifiedKeyframeIndex: Bool {
+        guard let index = keyframeIndex, !index.isEmpty, index.isVerifiedForExport, index.isComplete else {
+            return false
+        }
+        if let source = mediaInfo?.fileIdentity, let indexed = index.sourceFileIdentity {
+            return source == indexed
+        }
+        return true
+    }
+
+    public var externalTrackURLs: [URL] {
+        [session?.externalAudioURL, session?.externalSubtitleURL].compactMap { $0?.standardizedFileURL }
     }
 
     public var keptSegments: [VideoSegment] {
@@ -278,12 +309,15 @@ public struct CompilationClip: Identifiable, Equatable, Sendable {
             && lhs.isIncluded == rhs.isIncluded
             && lhs.mediaInfo == rhs.mediaInfo
             && lhs.keyframeIndex == rhs.keyframeIndex
+            && lhs.keyframeIndexError == rhs.keyframeIndexError
             && lhs.probeError == rhs.probeError
             && lhs.session == rhs.session
             && CMTimeCompare(lhs.playheadTime, rhs.playheadTime) == 0
             && lhs.recordedDate == rhs.recordedDate
             && lhs.isMissing == rhs.isMissing
             && lhs.offlineSourceReference == rhs.offlineSourceReference
+            && lhs.offlineExternalAudioReference == rhs.offlineExternalAudioReference
+            && lhs.offlineExternalSubtitleReference == rhs.offlineExternalSubtitleReference
     }
 }
 
@@ -315,6 +349,7 @@ public struct CompilationCompatibilityIssue: Identifiable, Equatable, Sendable {
 public struct CompilationExportPlan: Equatable, Sendable {
     public let clips: [CompilationClip]
     public let allInputURLs: [URL]
+    public let inputIdentities: [URL: CacheFileIdentity]
     public let outputURL: URL
     public let containerExtension: String
     public let exportMode: CompilationExportMode
@@ -344,10 +379,12 @@ public struct CompilationExportPlan: Equatable, Sendable {
         totalSegmentCount: Int,
         estimatedOutputBytes: Int64?,
         issues: [CompilationCompatibilityIssue],
-        generalBlockingIssues: [String]
+        generalBlockingIssues: [String],
+        inputIdentities: [URL: CacheFileIdentity] = [:]
     ) {
         self.clips = clips
         self.allInputURLs = allInputURLs
+        self.inputIdentities = inputIdentities
         self.outputURL = outputURL
         self.containerExtension = containerExtension
         self.exportMode = exportMode

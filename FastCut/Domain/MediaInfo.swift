@@ -257,6 +257,7 @@ public struct VideoStreamInfo: Equatable, Sendable {
     public let rotationDegrees: Int
     public let isVFR: Bool
     public let hasBFrames: Bool
+    public let extradataHash: String?
 
     public init(
         index: Int,
@@ -284,7 +285,8 @@ public struct VideoStreamInfo: Equatable, Sendable {
         ambientViewingEnvironment: AmbientViewingEnvironment? = nil,
         rotationDegrees: Int = 0,
         isVFR: Bool = false,
-        hasBFrames: Bool = false
+        hasBFrames: Bool = false,
+        extradataHash: String? = nil
     ) {
         self.index = index
         self.codecName = codecName
@@ -312,6 +314,7 @@ public struct VideoStreamInfo: Equatable, Sendable {
         self.rotationDegrees = rotationDegrees
         self.isVFR = isVFR
         self.hasBFrames = hasBFrames
+        self.extradataHash = extradataHash
     }
 
     public var nominalFPS: Double? {
@@ -541,6 +544,7 @@ public struct MediaInfo: Equatable, Sendable {
     public let chapters: [ChapterInfo]
     public let metadata: MediaMetadata
     public private(set) var audioPacketIndex: AudioPacketIndex?
+    public internal(set) var fileIdentity: CacheFileIdentity?
 
     public init(
         url: URL,
@@ -555,7 +559,8 @@ public struct MediaInfo: Equatable, Sendable {
         auxiliaryStreams: [AuxiliaryStreamInfo] = [],
         chapters: [ChapterInfo] = [],
         metadata: MediaMetadata = .empty,
-        audioPacketIndex: AudioPacketIndex? = nil
+        audioPacketIndex: AudioPacketIndex? = nil,
+        fileIdentity: CacheFileIdentity? = nil
     ) {
         self.url = url
         self.formatName = formatName
@@ -570,6 +575,7 @@ public struct MediaInfo: Equatable, Sendable {
         self.chapters = chapters
         self.metadata = metadata
         self.audioPacketIndex = audioPacketIndex
+        self.fileIdentity = fileIdentity
     }
 
     public var primaryVideo: VideoStreamInfo? { videoStreams.first }
@@ -596,7 +602,8 @@ public struct MediaInfo: Equatable, Sendable {
             url: url, formatName: formatName, formatLongName: formatLongName,
             fileSize: fileSize, startTime: startTime, duration: duration, bitRate: bitRate,
             videoStreams: videoStreams, audioStreams: audioStreams, auxiliaryStreams: auxiliaryStreams,
-            chapters: chapters, metadata: metadata, audioPacketIndex: audioPacketIndex
+            chapters: chapters, metadata: metadata, audioPacketIndex: audioPacketIndex,
+            fileIdentity: CacheFileIdentity.compute(for: url)
         )
     }
 

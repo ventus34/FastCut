@@ -36,6 +36,13 @@ struct CompilationExportSheetView: View {
                 if !plan.generalBlockingIssues.isEmpty {
                     generalBlockingBox(plan.generalBlockingIssues)
                 }
+                if comp.exportMode == .streamCopy && plan.clips.contains(where: { $0.keyframeIndexError != nil }) {
+                    Button("Retry Keyframe Indexing") {
+                        comp.prepareStreamCopyIndexes()
+                    }
+                    .controlSize(.small)
+                    .disabled(comp.isExporting)
+                }
 
                 if !plan.blockingStreamCopyIssues.isEmpty && comp.exportMode == .streamCopy {
                     streamCopyIssuesBox(plan.blockingStreamCopyIssues)
@@ -104,7 +111,7 @@ struct CompilationExportSheetView: View {
                     get: { comp.outputContainer },
                     set: { comp.outputContainer = $0 }
                 )) {
-                    ForEach([OutputContainer.mp4, .mov, .mkv], id: \.self) { container in
+                    ForEach(OutputContainer.allCases.filter { comp.exportMode == .streamCopy || $0 != .webm }, id: \.self) { container in
                         Text(container.displayName).tag(container)
                     }
                 }
@@ -261,21 +268,21 @@ struct CompilationExportSheetView: View {
     private func warningsBox(_ warnings: [CompilationCompatibilityIssue]) -> some View {
         let hasGOPCollapse = warnings.contains { $0.shortBadge == "GOP Collapse" }
         return VStack(alignment: .leading, spacing: 5) {
-            ForEach(warnings.prefix(4)) { warning in
-                HStack(spacing: 6) {
-                    Image(systemName: warning.shortBadge == "GOP Collapse" ? "exclamationmark.triangle.fill" : "info.circle.fill")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.orange.opacity(0.95))
-                    Text("\(warning.clipName): \(warning.message)")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.white.opacity(0.85))
+            ScrollView {
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(warnings) { warning in
+                        HStack(spacing: 6) {
+                            Image(systemName: warning.shortBadge == "GOP Collapse" ? "exclamationmark.triangle.fill" : "info.circle.fill")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.orange.opacity(0.95))
+                            Text("\(warning.clipName): \(warning.message)")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.white.opacity(0.85))
+                        }
+                    }
                 }
             }
-            if warnings.count > 4 {
-                Text("… and \(warnings.count - 4) more note(s).")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-            }
+            .frame(maxHeight: 140)
             if hasGOPCollapse && comp.exportMode == .streamCopy {
                 Button("Switch to Normalize & Encode (Exact Cuts)") {
                     comp.exportMode = .normalizeEncode

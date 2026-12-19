@@ -493,7 +493,7 @@ public final class AppState {
     // MARK: - File Opening, Resume & Drop
 
     public func openVideoPicker() {
-        guard !export.isExporting && !merge.isMerging && !split.isExportingExactSplit else {
+        guard !export.isExporting && !merge.isMerging && !compilation.isExporting && !split.isExportingExactSplit else {
             showToast("Finish or cancel active export before opening another file", isError: true)
             return
         }
@@ -590,11 +590,11 @@ public final class AppState {
     }
 
     public func openVideo(url: URL, restoring savedSession: SavedSession? = nil) {
+        guard !export.isExporting && !merge.isMerging && !compilation.isExporting && !split.isExportingExactSplit else {
+            showToast("Finish or cancel active operation before opening another file", isError: true)
+            return
+        }
         if compilation.isActive {
-            guard !compilation.isExporting else {
-                showToast("Finish or cancel active compilation export before opening another file", isError: true)
-                return
-            }
             isCompilationPreviewActive = false
             compilationAutoPlayTask?.cancel()
             compilation.close()
@@ -623,7 +623,7 @@ public final class AppState {
         warningBanner: String?,
         toastOnLoad: String?
     ) {
-        guard !export.isExporting && !merge.isMerging && !split.isExportingExactSplit else {
+        guard !export.isExporting && !merge.isMerging && !compilation.isExporting && !split.isExportingExactSplit else {
             showToast("Finish or cancel active operation before switching videos", isError: true)
             return
         }
@@ -892,7 +892,7 @@ public final class AppState {
     }
 
     public func openProjectPicker() {
-        guard !export.isExporting && !merge.isMerging && !split.isExportingExactSplit else {
+        guard !export.isExporting && !merge.isMerging && !compilation.isExporting && !split.isExportingExactSplit else {
             showToast("Finish or cancel active export before opening a project", isError: true)
             return
         }
@@ -907,7 +907,7 @@ public final class AppState {
         relinkExternalAudio: ((String) -> URL?)? = nil,
         relinkExternalSubtitle: ((String) -> URL?)? = nil
     ) -> Bool {
-        guard !export.isExporting && !merge.isMerging && !split.isExportingExactSplit else {
+        guard !export.isExporting && !merge.isMerging && !compilation.isExporting && !split.isExportingExactSplit else {
             showToast("Finish or cancel active operation before opening a project", isError: true)
             return false
         }
@@ -2484,7 +2484,8 @@ public final class AppState {
             showToast("Finish or cancel active operation before switching clips", isError: true)
             return
         }
-        if compilation.activeClipID == id && !autoPlayFromFirstSegment {
+        if compilation.activeClipID == id && !autoPlayFromFirstSegment,
+           sourceURL == compilation.activeClip?.url {
             return
         }
         syncCurrentClipToCompilation()
@@ -2528,9 +2529,11 @@ public final class AppState {
     }
 
     public func removeCompilationClip(id: UUID) {
+        guard !compilation.isExporting else { return }
         let wasActive = compilation.activeClipID == id
         let nextID = compilation.removeClip(id: id)
         if wasActive, let nextID {
+            stopCompilationPreview()
             loadCompilationClip(
                 id: nextID,
                 projectURL: currentProjectURL,
@@ -2542,6 +2545,38 @@ public final class AppState {
         } else if compilation.clips.isEmpty {
             closeCompilationWorkspace()
         }
+    }
+
+    @discardableResult
+    public func relinkCompilationClip(id: UUID, to url: URL? = nil) -> Bool {
+        syncCurrentClipToCompilation()
+        guard compilation.relinkMissingClip(id: id, to: url) else { return false }
+        refreshRelinkedCompilationClip(id: id)
+        return true
+    }
+
+    @discardableResult
+    public func relinkCompilationExternalTrack(id: UUID, isAudio: Bool, to url: URL? = nil) -> Bool {
+        syncCurrentClipToCompilation()
+        guard compilation.relinkExternalTrack(id: id, isAudio: isAudio, to: url) else { return false }
+        refreshRelinkedCompilationClip(id: id)
+        return true
+    }
+
+    public func removeCompilationExternalTrack(id: UUID, isAudio: Bool) {
+        guard !compilation.isExporting else { return }
+        syncCurrentClipToCompilation()
+        compilation.removeExternalTrack(id: id, isAudio: isAudio)
+        refreshRelinkedCompilationClip(id: id)
+    }
+
+    private func refreshRelinkedCompilationClip(id: UUID) {
+        guard compilation.activeClipID == id else { return }
+        stopCompilationPreview()
+        loadCompilationClip(
+            id: id, projectURL: currentProjectURL, projectCreatedAt: project.currentProjectCreatedAt,
+            warningBanner: projectWarningBanner, toastOnLoad: nil, autoPlayFromFirstSegment: false
+        )
     }
 
     public func resetCompilationClipEdits(id: UUID) {
@@ -2559,24 +2594,28 @@ public final class AppState {
     public func toggleCompilationPreview() {
         guard compilation.isActive else { return }
         if isCompilationPreviewActive {
-            isCompilationPreviewActive = false
-            compilationAutoPlayTask?.cancel()
-            playbackController.pause()
+            stopCompilationPreview()
             showToast("Compilation preview stopped")
             return
         }
         syncCurrentClipToCompilation()
+        if let unavailable = compilation.includedClips.first(where: { $0.isMissing || $0.probeError != nil }) {
+            showToast("Compilation preview cannot play “\(unavailable.url.lastPathComponent)” — locate or exclude it.", isError: true)
+            return
+        }
         let startID: UUID?
-        if let active = compilation.activeClip, active.isIncluded, active.keptSegmentCount > 0 {
+        if let active = compilation.activeClip, active.isIncluded,
+           active.mediaInfo == nil || active.keptSegmentCount > 0 {
             startID = active.id
         } else {
-            startID = compilation.includedClips.first(where: { $0.keptSegmentCount > 0 })?.id
+            startID = compilation.includedClips.first(where: { $0.mediaInfo == nil || $0.keptSegmentCount > 0 })?.id
         }
         guard let targetID = startID else {
             showToast("Include at least one clip to preview compilation", isError: true)
             return
         }
         isCompilationPreviewActive = true
+        playbackController.pause()
         previewMode = .edited
         if targetID != compilation.activeClipID {
             loadCompilationClip(
@@ -2587,11 +2626,8 @@ public final class AppState {
                 toastOnLoad: nil,
                 autoPlayFromFirstSegment: true
             )
-        } else if let firstStart = session?.orderedSegments.first?.start {
-            playbackController.seek(to: firstStart)
-            playbackController.play()
         } else {
-            playbackController.play()
+            startCompilationPlaybackWhenReady()
         }
         showToast("Compilation preview")
     }
@@ -2600,9 +2636,13 @@ public final class AppState {
         guard isCompilationPreviewActive, compilation.isActive, let activeID = compilation.activeClipID else { return }
         syncCurrentClipToCompilation()
         guard let nextID = compilation.nextIncludedClipID(after: activeID) else {
-            isCompilationPreviewActive = false
-            compilationAutoPlayTask?.cancel()
+            stopCompilationPreview()
             showToast("Compilation preview finished")
+            return
+        }
+        if let next = compilation.clips.first(where: { $0.id == nextID }), next.isMissing || next.probeError != nil {
+            stopCompilationPreview()
+            showToast("Compilation preview stopped: “\(next.url.lastPathComponent)” is unavailable.", isError: true)
             return
         }
         loadCompilationClip(
@@ -2651,35 +2691,65 @@ public final class AppState {
         isSwitchingCompilationClip = false
 
         if autoPlayFromFirstSegment {
-            compilationAutoPlayTask?.cancel()
-            let gen = sessionGeneration
-            compilationAutoPlayTask = Task { @MainActor [weak self] in
-                guard let self else { return }
-                for _ in 0..<160 {
-                    guard !Task.isCancelled, self.sessionGeneration == gen, self.isCompilationPreviewActive else { return }
-                    if case .failed(let reason) = self.playbackController.status {
-                        self.isCompilationPreviewActive = false
-                        self.showToast("Compilation preview stopped: \(reason)", isError: true)
-                        return
-                    }
+            startCompilationPlaybackWhenReady()
+        }
+    }
+
+    private func stopCompilationPreview() {
+        isCompilationPreviewActive = false
+        compilationAutoPlayTask?.cancel()
+        compilationAutoPlayTask = nil
+        playbackController.pause()
+    }
+
+    /// The initial clip and every automatic transition share the same readiness
+    /// check. Calling play() on a loading AVPlayer simply does nothing.
+    private func startCompilationPlaybackWhenReady() {
+        compilationAutoPlayTask?.cancel()
+        let gen = sessionGeneration
+        compilationAutoPlayTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            for _ in 0..<160 {
+                guard !Task.isCancelled, self.sessionGeneration == gen, self.isCompilationPreviewActive else { return }
+                if let clip = self.compilation.activeClip, clip.isMissing {
+                    self.stopCompilationPreview()
+                    self.showToast("Compilation preview stopped: clip is offline", isError: true)
+                    return
+                }
+                if let error = self.probeError {
+                    self.stopCompilationPreview()
+                    self.showToast("Compilation preview stopped: \(error)", isError: true)
+                    return
+                }
+                // Allow metadata loading and native-to-FFmpeg playback fallback
+                // to finish before treating a transient status as an error.
+                if !self.isProbing && !self.isRemuxingPreview {
                     if self.playbackController.isPreviewOnly {
-                        self.isCompilationPreviewActive = false
+                        self.stopCompilationPreview()
                         self.showToast("Compilation preview stopped: clip requires preview-only mode", isError: true)
                         return
                     }
-                    if self.playbackController.status == .ready && !self.playbackController.isPreviewOnly {
-                        if let start = self.session?.orderedSegments.first?.start {
-                            self.playbackController.seek(to: start)
+                    if case .failed(let reason) = self.playbackController.status,
+                       self.mediaInfo?.isAVPlayerNativelyPlayable != false {
+                        self.stopCompilationPreview()
+                        self.showToast("Compilation preview stopped: \(reason)", isError: true)
+                        return
+                    }
+                    if self.playbackController.status == .ready, let session = self.session {
+                        guard let start = session.orderedSegments.first?.start else {
+                            self.handleCompilationClipPlaybackEnded()
+                            return
                         }
+                        self.playbackController.seek(to: start)
                         self.playbackController.play()
                         return
                     }
-                    try? await Task.sleep(for: .milliseconds(25))
                 }
-                guard !Task.isCancelled, self.sessionGeneration == gen, self.isCompilationPreviewActive else { return }
-                self.isCompilationPreviewActive = false
-                self.showToast("Compilation preview stopped: clip took too long to load", isError: true)
+                try? await Task.sleep(for: .milliseconds(25))
             }
+            guard !Task.isCancelled, self.sessionGeneration == gen, self.isCompilationPreviewActive else { return }
+            self.stopCompilationPreview()
+            self.showToast("Compilation preview stopped: clip took too long to load", isError: true)
         }
     }
 

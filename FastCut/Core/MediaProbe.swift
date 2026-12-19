@@ -5,6 +5,7 @@ public enum MediaProbeError: Error, LocalizedError, Sendable {
     case ffprobeNotFound
     case invalidJSON(String)
     case unreadableFile(String)
+    case sourceChanged(String)
 
     public var errorDescription: String? {
         switch self {
@@ -14,6 +15,8 @@ public enum MediaProbeError: Error, LocalizedError, Sendable {
             return "Failed to parse ffprobe metadata: \(detail)"
         case .unreadableFile(let path):
             return "Could not probe file: \(path)"
+        case .sourceChanged(let path):
+            return "Source changed while reading media metadata: \(path)"
         }
     }
 }
@@ -32,6 +35,7 @@ public final class MediaProbe: Sendable {
             throw MediaProbeError.ffprobeNotFound
         }
 
+        let before = CacheFileIdentity.compute(for: url)
         let args = [
             "-v", "error",
             "-print_format", "json",
@@ -52,6 +56,11 @@ public final class MediaProbe: Sendable {
             }
             try Task.checkCancellation()
         }
+        let after = CacheFileIdentity.compute(for: url)
+        if let before, after != before {
+            throw MediaProbeError.sourceChanged(url.path)
+        }
+        info.fileIdentity = after
         return info
     }
 
@@ -319,7 +328,8 @@ public final class MediaProbe: Sendable {
             ambientViewingEnvironment: raw.sideDataList?.compactMap(\.ambientViewingEnvironment).first,
             rotationDegrees: rotation,
             isVFR: isVFR,
-            hasBFrames: (raw.hasBFrames ?? 0) > 0
+            hasBFrames: (raw.hasBFrames ?? 0) > 0,
+            extradataHash: raw.extradataHash
         )
     }
 

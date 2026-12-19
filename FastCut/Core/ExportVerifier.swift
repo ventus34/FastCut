@@ -430,7 +430,7 @@ public struct ExportVerifier: Sendable {
         return (max(0.002, 2 * packet) + 0.001) * Double(max(1, segmentCount))
     }
 
-    private static func hdrIssues(source: VideoStreamInfo, output: VideoStreamInfo, container: String) -> [ExportVerificationIssue] {
+    static func hdrIssues(source: VideoStreamInfo, output: VideoStreamInfo, container: String) -> [ExportVerificationIssue] {
         guard source.hdrFormat != .sdr else { return [] }
         guard source.hdrFormat == output.hdrFormat else {
             return [ExportVerificationIssue(

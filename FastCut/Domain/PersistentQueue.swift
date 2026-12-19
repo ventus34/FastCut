@@ -308,6 +308,7 @@ public struct PersistedCompilationClipDescriptor: Codable, Equatable, Sendable {
     public let rotationDeltaDegrees: Int
     public let stripMetadata: Bool
     public let externalAudioPath: String?
+    public let externalAudioIdentity: CacheFileIdentity?
     public let replaceSourceAudioWithExternal: Bool
     public let externalSubtitlePath: String?
     public let recordedDate: Date?
@@ -327,7 +328,8 @@ public struct PersistedCompilationClipDescriptor: Codable, Equatable, Sendable {
         externalAudioPath: String?,
         replaceSourceAudioWithExternal: Bool,
         externalSubtitlePath: String?,
-        recordedDate: Date?
+        recordedDate: Date?,
+        externalAudioIdentity: CacheFileIdentity? = nil
     ) {
         self.sourcePath = sourcePath
         self.sourceIdentity = sourceIdentity
@@ -341,6 +343,7 @@ public struct PersistedCompilationClipDescriptor: Codable, Equatable, Sendable {
         self.rotationDeltaDegrees = rotationDeltaDegrees
         self.stripMetadata = stripMetadata
         self.externalAudioPath = externalAudioPath
+        self.externalAudioIdentity = externalAudioIdentity
         self.replaceSourceAudioWithExternal = replaceSourceAudioWithExternal
         self.externalSubtitlePath = externalSubtitlePath
         self.recordedDate = recordedDate
@@ -383,6 +386,8 @@ public struct PersistedCompilationJobDescriptor: Codable, Equatable, Sendable {
     public let chapterMode: CompilationChapterMode
     public let normalization: CompilationNormalizationSettings
     public var protectExistingDestination: Bool
+    // Optional for compatibility with jobs written before protecting excluded inputs.
+    public let protectedInputPaths: [String]?
 
     public init(
         clips: [PersistedCompilationClipDescriptor],
@@ -391,7 +396,8 @@ public struct PersistedCompilationJobDescriptor: Codable, Equatable, Sendable {
         exportMode: CompilationExportMode,
         chapterMode: CompilationChapterMode,
         normalization: CompilationNormalizationSettings,
-        protectExistingDestination: Bool
+        protectExistingDestination: Bool,
+        protectedInputPaths: [String]? = nil
     ) {
         self.clips = clips
         self.outputPath = outputPath
@@ -400,6 +406,7 @@ public struct PersistedCompilationJobDescriptor: Codable, Equatable, Sendable {
         self.chapterMode = chapterMode
         self.normalization = normalization
         self.protectExistingDestination = protectExistingDestination
+        self.protectedInputPaths = protectedInputPaths
     }
 
     public static func make(
@@ -418,7 +425,7 @@ public struct PersistedCompilationJobDescriptor: Codable, Equatable, Sendable {
             }
             return PersistedCompilationClipDescriptor(
                 sourcePath: url.path,
-                sourceIdentity: CacheFileIdentity.compute(for: url),
+                sourceIdentity: plan.inputIdentities[url] ?? clip.mediaInfo?.fileIdentity ?? CacheFileIdentity.compute(for: url),
                 sourceStart: RationalCMTimeDTO(session?.sourceRange.start ?? .zero),
                 sourceDuration: RationalCMTimeDTO(session?.sourceRange.duration ?? clip.originalDuration),
                 segments: (session?.segments ?? clip.keptSegments).map(SavedSegmentDTO.init),
@@ -431,7 +438,8 @@ public struct PersistedCompilationJobDescriptor: Codable, Equatable, Sendable {
                 externalAudioPath: session?.externalAudioURL?.standardizedFileURL.path,
                 replaceSourceAudioWithExternal: session?.replaceSourceAudioWithExternal ?? false,
                 externalSubtitlePath: session?.externalSubtitleURL?.standardizedFileURL.path,
-                recordedDate: clip.displayDate
+                recordedDate: clip.displayDate,
+                externalAudioIdentity: session?.externalAudioURL.flatMap { plan.inputIdentities[$0.standardizedFileURL] }
             )
         }
         return PersistedCompilationJobDescriptor(
@@ -441,7 +449,8 @@ public struct PersistedCompilationJobDescriptor: Codable, Equatable, Sendable {
             exportMode: plan.exportMode,
             chapterMode: plan.chapterMode,
             normalization: plan.normalization,
-            protectExistingDestination: protectExistingDestination
+            protectExistingDestination: protectExistingDestination,
+            protectedInputPaths: plan.allInputURLs.map(\.path)
         )
     }
 }

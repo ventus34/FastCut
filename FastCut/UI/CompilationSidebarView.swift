@@ -392,10 +392,31 @@ struct CompilationSidebarView: View {
         .contextMenu {
             if clip.isMissing {
                 Button("Locate Offline Clip…") {
-                    _ = comp.relinkMissingClip(id: clip.id)
+                    appState.relinkCompilationClip(id: clip.id)
                 }
                 Divider()
             }
+            if let audio = clip.session?.externalAudioURL {
+                if clip.offlineExternalAudioReference != nil || !FileManager.default.fileExists(atPath: audio.path) {
+                    Button("Locate Offline Audio…") {
+                        appState.relinkCompilationExternalTrack(id: clip.id, isAudio: true)
+                    }
+                }
+                Button("Remove External Audio") {
+                    appState.removeCompilationExternalTrack(id: clip.id, isAudio: true)
+                }
+            }
+            if let subtitle = clip.session?.externalSubtitleURL {
+                if clip.offlineExternalSubtitleReference != nil || !FileManager.default.fileExists(atPath: subtitle.path) {
+                    Button("Locate Offline Subtitles…") {
+                        appState.relinkCompilationExternalTrack(id: clip.id, isAudio: false)
+                    }
+                }
+                Button("Remove External Subtitles") {
+                    appState.removeCompilationExternalTrack(id: clip.id, isAudio: false)
+                }
+            }
+            if !clip.externalTrackURLs.isEmpty { Divider() }
             Button(clip.isIncluded ? "Exclude from Compilation (V)" : "Include in Compilation (V)") {
                 comp.toggleIncluded(id: clip.id)
             }
@@ -458,7 +479,7 @@ struct CompilationSidebarView: View {
     }
 
     private var footer: some View {
-        let totalDur = comp.totalOutputDuration
+        let totalDur = comp.plan?.totalDuration ?? comp.totalOutputDuration
         let estBytes = comp.plan?.estimatedOutputBytes
         let incompatible = comp.incompatibleCount
         return VStack(alignment: .leading, spacing: 7) {

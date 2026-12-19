@@ -252,6 +252,7 @@ public final class ProjectCoordinator {
                 }
 
                 var resolvedExtAudio: URL? = nil
+                var offlineExtAudio: ProjectFileReference?
                 if let extAudioRef = clipDTO.externalAudio {
                     switch extAudioRef.resolve(relativeTo: standardizedProjectURL) {
                     case .available(let found):
@@ -259,16 +260,19 @@ public final class ProjectCoordinator {
                     case .modified(let found):
                         resolvedExtAudio = found
                         warnings.append("External audio “\(found.lastPathComponent)” changed since project save.")
-                    case .missing(let expectedName, _):
+                    case .missing(let expectedName, let originalPath):
                         if let relinked = relinkExternalAudio?(expectedName) {
                             resolvedExtAudio = relinked.standardizedFileURL
                         } else {
-                            warnings.append("External audio “\(expectedName)” for “\(resolvedClipURL.lastPathComponent)” was missing.")
+                            resolvedExtAudio = URL(fileURLWithPath: originalPath).standardizedFileURL
+                            offlineExtAudio = extAudioRef
+                            warnings.append("External audio “\(expectedName)” for “\(resolvedClipURL.lastPathComponent)” is offline — locate or remove it.")
                         }
                     }
                 }
 
                 var resolvedExtSub: URL? = nil
+                var offlineExtSub: ProjectFileReference?
                 if let extSubRef = clipDTO.externalSubtitle {
                     switch extSubRef.resolve(relativeTo: standardizedProjectURL) {
                     case .available(let found):
@@ -276,11 +280,13 @@ public final class ProjectCoordinator {
                     case .modified(let found):
                         resolvedExtSub = found
                         warnings.append("External subtitle “\(found.lastPathComponent)” changed since project save.")
-                    case .missing(let expectedName, _):
+                    case .missing(let expectedName, let originalPath):
                         if let relinked = relinkExternalSubtitle?(expectedName) {
                             resolvedExtSub = relinked.standardizedFileURL
                         } else {
-                            warnings.append("External subtitle “\(expectedName)” for “\(resolvedClipURL.lastPathComponent)” was missing.")
+                            resolvedExtSub = URL(fileURLWithPath: originalPath).standardizedFileURL
+                            offlineExtSub = extSubRef
+                            warnings.append("External subtitles “\(expectedName)” for “\(resolvedClipURL.lastPathComponent)” are offline — locate or remove them.")
                         }
                     }
                 }
@@ -291,7 +297,9 @@ public final class ProjectCoordinator {
                     resolvedExternalAudioURL: resolvedExtAudio,
                     resolvedExternalSubtitleURL: resolvedExtSub,
                     isMissing: isMissing,
-                    offlineSourceReference: offlineRef
+                    offlineSourceReference: offlineRef,
+                    offlineExternalAudioReference: offlineExtAudio,
+                    offlineExternalSubtitleReference: offlineExtSub
                 ))
             }
             guard !restoredClips.isEmpty else {

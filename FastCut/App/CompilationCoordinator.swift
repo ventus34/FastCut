@@ -27,7 +27,14 @@ public final class CompilationCoordinator {
     // Export sheet state
     public var isShowingExportSheet: Bool = false
     public var exportMode: CompilationExportMode = .streamCopy {
-        didSet { if exportMode != oldValue { refreshPlan() } }
+        didSet {
+            guard exportMode != oldValue else { return }
+            if exportMode == .normalizeEncode && outputContainer == .webm {
+                outputContainer = .mp4
+            } else {
+                refreshPlan()
+            }
+        }
     }
     public var chapterMode: CompilationChapterMode = .none {
         didSet { if chapterMode != oldValue { refreshPlan() } }
@@ -146,8 +153,8 @@ public final class CompilationCoordinator {
         guard let idx = clips.firstIndex(where: { $0.id == id }) else { return nil }
         for i in (idx + 1)..<clips.count {
             let clip = clips[i]
-            guard clip.isIncluded && !clip.isMissing && clip.probeError == nil else { continue }
-            if clip.mediaInfo == nil || clip.keptSegmentCount > 0 {
+            guard clip.isIncluded else { continue }
+            if clip.isMissing || clip.probeError != nil || clip.mediaInfo == nil || clip.keptSegmentCount > 0 {
                 return clip.id
             }
         }
@@ -265,7 +272,7 @@ public final class CompilationCoordinator {
         self.sortMode = sortMode
         self.exportMode = exportMode
         self.chapterMode = chapterMode
-        self.outputContainer = outputContainer
+        self.outputContainer = exportMode == .normalizeEncode && outputContainer == .webm ? .mp4 : outputContainer
         self.normalization = normalization
         self.filter = .all
         self.error = nil
@@ -377,14 +384,22 @@ public final class CompilationCoordinator {
             return
         }
         if let session {
+            if session.externalAudioURL != clips[idx].session?.externalAudioURL {
+                clips[idx].offlineExternalAudioReference = nil
+            }
+            if session.externalSubtitleURL != clips[idx].session?.externalSubtitleURL {
+                clips[idx].offlineExternalSubtitleReference = nil
+            }
             clips[idx].session = session
         }
         clips[idx].playheadTime = playheadTime
         if let mediaInfo {
             clips[idx].mediaInfo = mediaInfo
+            clips[idx].probeError = nil
         }
         if let keyframeIndex {
             clips[idx].keyframeIndex = keyframeIndex
+            clips[idx].keyframeIndexError = nil
         }
         if let history {
             histories[id] = history
@@ -395,14 +410,14 @@ public final class CompilationCoordinator {
         if let prevSec = lastThumbnailTimes[id], abs(targetThumbSec - prevSec) > 0.25 {
             scheduleThumbnail(for: clips[idx], generation: generation)
         }
-        if clips[idx].isEdited && !clips[idx].isAudioOnly && clips[idx].keyframeIndex == nil && clips[idx].mediaInfo != nil {
+        if clips[idx].requiresKeyframeIndex && !clips[idx].hasVerifiedKeyframeIndex && clips[idx].keyframeIndexError == nil {
             scheduleKeyframeIndexIfNeeded(for: id)
         }
         refreshPlan()
     }
 
     public func relinkMissingClip(id: UUID, to newURL: URL? = nil) -> Bool {
-        guard let idx = clips.firstIndex(where: { $0.id == id }) else { return false }
+        guard !isExporting, let idx = clips.firstIndex(where: { $0.id == id && $0.isMissing }) else { return false }
         let resolvedURL: URL
         if let newURL {
             resolvedURL = newURL.standardizedFileURL
@@ -416,9 +431,16 @@ public final class CompilationCoordinator {
             guard panel.runModal() == .OK, let picked = panel.url else { return false }
             resolvedURL = picked.standardizedFileURL
         }
+        guard FileManager.default.isReadableFile(atPath: resolvedURL.path) else { return false }
+        thumbnailTasks.removeValue(forKey: id)?.cancel()
+        keyframeTasks.removeValue(forKey: id)?.cancel()
+        thumbnails.removeValue(forKey: id)
         clips[idx].url = resolvedURL
         clips[idx].isMissing = false
         clips[idx].offlineSourceReference = nil
+        clips[idx].mediaInfo = nil
+        clips[idx].keyframeIndex = nil
+        clips[idx].keyframeIndexError = nil
         clips[idx].probeError = nil
         if var existing = clips[idx].session {
             var updated = EditSession(sourceURL: resolvedURL, duration: existing.sourceRange.duration, startTime: existing.sourceRange.start)
@@ -439,6 +461,59 @@ public final class CompilationCoordinator {
         refreshPlan()
         startProbingAndThumbnails(for: [clips[idx]], generation: generation)
         return true
+    }
+
+    @discardableResult
+    public func relinkExternalTrack(id: UUID, isAudio: Bool, to newURL: URL? = nil) -> Bool {
+        guard !isExporting, let idx = clips.firstIndex(where: { $0.id == id }),
+              var session = clips[idx].session else { return false }
+        let currentURL = isAudio ? session.externalAudioURL : session.externalSubtitleURL
+        guard let currentURL else { return false }
+        let resolvedURL: URL
+        if let newURL {
+            resolvedURL = newURL.standardizedFileURL
+        } else {
+            let panel = NSOpenPanel()
+            panel.canChooseFiles = true
+            panel.canChooseDirectories = false
+            panel.allowsMultipleSelection = false
+            panel.message = "Locate “\(currentURL.lastPathComponent)”"
+            panel.prompt = "Relink"
+            if isAudio {
+                panel.allowedContentTypes = [.audio, .audiovisualContent]
+                    + MediaInfo.supportedAudioExtensions.compactMap { UTType(filenameExtension: $0) }
+            } else {
+                panel.allowedContentTypes = ["srt", "vtt", "ass", "ssa"].compactMap { UTType(filenameExtension: $0) }
+            }
+            guard panel.runModal() == .OK, let picked = panel.url else { return false }
+            resolvedURL = picked.standardizedFileURL
+        }
+        guard FileManager.default.isReadableFile(atPath: resolvedURL.path) else { return false }
+        if isAudio {
+            session.externalAudioURL = resolvedURL
+            clips[idx].offlineExternalAudioReference = nil
+        } else {
+            session.externalSubtitleURL = resolvedURL
+            clips[idx].offlineExternalSubtitleReference = nil
+        }
+        clips[idx].session = session
+        refreshPlan()
+        return true
+    }
+
+    public func removeExternalTrack(id: UUID, isAudio: Bool) {
+        guard !isExporting, let idx = clips.firstIndex(where: { $0.id == id }),
+              var session = clips[idx].session else { return }
+        if isAudio {
+            session.externalAudioURL = nil
+            session.replaceSourceAudioWithExternal = false
+            clips[idx].offlineExternalAudioReference = nil
+        } else {
+            session.externalSubtitleURL = nil
+            clips[idx].offlineExternalSubtitleReference = nil
+        }
+        clips[idx].session = session
+        refreshPlan()
     }
 
     public func history(for id: UUID) -> EditHistory {
@@ -472,6 +547,7 @@ public final class CompilationCoordinator {
     public func removeClip(id: UUID) -> UUID? {
         guard !isExporting, let idx = clips.firstIndex(where: { $0.id == id }) else { return activeClipID }
         thumbnailTasks.removeValue(forKey: id)?.cancel()
+        keyframeTasks.removeValue(forKey: id)?.cancel()
         thumbnails.removeValue(forKey: id)
         histories.removeValue(forKey: id)
         lastThumbnailTimes.removeValue(forKey: id)
@@ -490,6 +566,8 @@ public final class CompilationCoordinator {
     public func resetClipEdits(id: UUID) {
         guard let idx = clips.firstIndex(where: { $0.id == id }), let info = clips[idx].mediaInfo else { return }
         clips[idx].session = EditSession(sourceURL: clips[idx].url, duration: info.duration, startTime: .zero)
+        clips[idx].offlineExternalAudioReference = nil
+        clips[idx].offlineExternalSubtitleReference = nil
         clips[idx].playheadTime = .zero
         histories[id] = EditHistory(maxDepth: 100)
         scheduleThumbnail(for: clips[idx], generation: generation)
@@ -569,9 +647,7 @@ public final class CompilationCoordinator {
         guard !isExporting else { return }
         error = nil
         progress = nil
-        for clip in includedClips where clip.isEdited && !clip.isAudioOnly && !clip.isMissing && clip.keyframeIndex == nil && clip.mediaInfo != nil {
-            scheduleKeyframeIndexIfNeeded(for: clip.id)
-        }
+        prepareStreamCopyIndexes()
         refreshPlan()
         isShowingExportSheet = true
     }
@@ -616,7 +692,8 @@ public final class CompilationCoordinator {
         }
         if !hasAutoPickedContainer, let firstInfo = includedClips.first?.mediaInfo, !firstInfo.isAudioOnly {
             hasAutoPickedContainer = true
-            let preferred = firstInfo.defaultOutputContainer
+            let preferred = exportMode == .normalizeEncode && firstInfo.defaultOutputContainer == .webm
+                ? .mp4 : firstInfo.defaultOutputContainer
             if outputContainer != preferred {
                 outputContainer = preferred
                 return
@@ -645,6 +722,7 @@ public final class CompilationCoordinator {
         onCancel: @escaping @MainActor () -> Void
     ) {
         guard !isExporting else { return }
+        prepareStreamCopyIndexes()
         refreshPlan()
         guard let initialPlan = plan, initialPlan.canExport else {
             error = plan?.generalBlockingIssues.first ?? plan?.blockingStreamCopyIssues.first?.message
@@ -745,25 +823,53 @@ public final class CompilationCoordinator {
         guard keyframeTasks[id] == nil,
               let clip = clips.first(where: { $0.id == id }),
               !clip.isMissing,
-              !clip.isAudioOnly,
-              clip.keyframeIndex == nil,
+              clip.requiresKeyframeIndex,
+              !clip.hasVerifiedKeyframeIndex,
               let info = clip.mediaInfo else {
             return
         }
         let activeGen = generation
         let url = clip.url
-        keyframeTasks[id] = Task { [weak self] in
-            defer {
-                Task { @MainActor [weak self] in
-                    self?.keyframeTasks.removeValue(forKey: id)
+        if let idx = clips.firstIndex(where: { $0.id == id }) {
+            clips[idx].keyframeIndexError = nil
+        }
+        keyframeTasks[id] = Task { [weak self, diskCache = self.diskCache] in
+            let result: Result<KeyframeIndex, Error>
+            do {
+                let kf: KeyframeIndex
+                if let diskCache, let cached = await diskCache.loadKeyframeIndex(for: url, mediaInfo: info),
+                   cached.isComplete, cached.isVerifiedForExport, !cached.isEmpty {
+                    kf = cached
+                } else {
+                    kf = try await KeyframeIndex.build(for: url, mediaInfo: info)
+                    if let diskCache, kf.isComplete, kf.isVerifiedForExport {
+                        await diskCache.storeKeyframeIndex(kf, for: url, mediaInfo: info)
+                    }
                 }
+                result = .success(kf)
+            } catch {
+                result = .failure(error)
             }
-            guard let kf = try? await KeyframeIndex.build(for: url, mediaInfo: info) else { return }
-            guard !Task.isCancelled, let self, self.generation == activeGen else { return }
-            if let idx = self.clips.firstIndex(where: { $0.id == id }) {
+            guard !Task.isCancelled, let self, self.generation == activeGen,
+                  let idx = self.clips.firstIndex(where: { $0.id == id && $0.url == url }) else { return }
+            self.keyframeTasks.removeValue(forKey: id)
+            switch result {
+            case .success(let kf):
                 self.clips[idx].keyframeIndex = kf
-                self.refreshPlan()
+                if !self.clips[idx].hasVerifiedKeyframeIndex {
+                    self.clips[idx].keyframeIndexError = "No complete, verified access points are available"
+                }
+            case .failure(let error):
+                self.clips[idx].keyframeIndexError = error.localizedDescription
             }
+            self.refreshPlan()
+        }
+    }
+
+    public func prepareStreamCopyIndexes() {
+        guard exportMode == .streamCopy else { return }
+        for clip in includedClips where clip.requiresKeyframeIndex && !clip.hasVerifiedKeyframeIndex {
+            scheduleKeyframeIndexIfNeeded(for: clip.id)
         }
     }
 
@@ -816,7 +922,7 @@ public final class CompilationCoordinator {
                             if let created = info.metadata.creationDate {
                                 self.clips[idx].recordedDate = created
                             }
-                            if self.clips[idx].isEdited && !self.clips[idx].isAudioOnly && self.clips[idx].keyframeIndex == nil {
+                            if self.clips[idx].requiresKeyframeIndex && !self.clips[idx].hasVerifiedKeyframeIndex {
                                 self.scheduleKeyframeIndexIfNeeded(for: id)
                             }
                             self.scheduleThumbnail(for: self.clips[idx], generation: activeGen)

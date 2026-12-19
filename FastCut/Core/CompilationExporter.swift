@@ -122,7 +122,12 @@ public final class CompilationExporter: Sendable {
         stripMetadata: Bool = false,
         codec: NormalizationCodec,
         quality: Int,
-        useHardwareEncoder: Bool
+        useHardwareEncoder: Bool,
+        sourceVideo: VideoStreamInfo? = nil,
+        colorAwareScale: Bool = false,
+        externalAudioURL: URL? = nil,
+        externalAudioOffset: CMTime = .zero,
+        replaceSourceAudio: Bool = false
     ) -> [String] {
         let evenW = max(2, targetWidth & ~1)
         let evenH = max(2, targetHeight & ~1)
@@ -137,16 +142,25 @@ public final class CompilationExporter: Sendable {
         }
         args += ["-i", sourceURL.path]
 
-        let durationSec = max(0.01, segmentRange.duration.seconds)
-        if selectedAudioStreamIndices.isEmpty {
+        let durationString = TimeFormatting.formatFFmpegSeconds(segmentRange.duration)
+        var audioInputs = replaceSourceAudio ? [] : selectedAudioStreamIndices.map { "0:\($0)" }
+        if let externalAudioURL {
+            if externalAudioOffset > .zero {
+                args += ["-ss", TimeFormatting.formatFFmpegSeconds(externalAudioOffset)]
+            }
+            args += ["-i", externalAudioURL.path]
+            audioInputs.append("1:a:0")
+        }
+        if audioInputs.isEmpty {
             args += [
                 "-f", "lavfi",
-                "-t", String(format: "%.6f", durationSec),
+                "-t", durationString,
                 "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"
             ]
+            audioInputs.append("1:a:0")
         }
 
-        args += ["-t", String(format: "%.6f", durationSec)]
+        args += ["-t", durationString]
 
         var filters: [String] = []
         let normRot = EditSession.normalizeRotation(userRotationDeltaDegrees)
@@ -163,50 +177,57 @@ public final class CompilationExporter: Sendable {
             break
         }
 
+        // Establish the input color description before conversion. For untagged
+        // SDR, BT.709 is the default for this editing workflow. For HDR, use the
+        // signalled compatible base layer.
+        let color = Self.inputColorDescription(sourceVideo)
+        filters.append("setparams=range=\(color.range):color_primaries=\(color.primaries):color_trc=\(color.transfer):colorspace=\(color.matrix)")
+        var scalingColorOptions = ":out_color_matrix=bt709:out_range=tv"
+        if colorAwareScale {
+            // FFmpeg's color-aware scaler converts the transfer/gamut as well
+            // as the matrix. Perceptual intent tone maps HDR into SDR.
+            scalingColorOptions += ":out_primaries=bt709:out_transfer=bt709:intent=perceptual"
+        } else if color.primaries != "bt709" || color.transfer != "bt709" {
+            // Legacy FFmpeg builds can convert SDR with the colorspace filter.
+            // HDR is rejected before encoding if color-aware scale is unavailable.
+            filters.append("colorspace=all=bt709:range=tv:format=yuv420p")
+        }
+
         switch aspectPolicy {
         case .fit:
-            filters.append("scale=\(evenW):\(evenH):force_original_aspect_ratio=decrease")
+            filters.append("scale=\(evenW):\(evenH):force_original_aspect_ratio=decrease:force_divisible_by=2\(scalingColorOptions)")
             filters.append("pad=\(evenW):\(evenH):(ow-iw)/2:(oh-ih)/2:black")
         case .fill:
-            filters.append("scale=\(evenW):\(evenH):force_original_aspect_ratio=increase")
+            filters.append("scale=\(evenW):\(evenH):force_original_aspect_ratio=increase:force_divisible_by=2\(scalingColorOptions)")
             filters.append("crop=\(evenW):\(evenH)")
         }
         filters.append("fps=\(fpsString)")
         filters.append("setsar=1")
         filters.append("format=yuv420p")
+        filters.append("sidedata=mode=delete")
+        filters.append("setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709")
 
-        if selectedAudioStreamIndices.count > 1 {
-            let videoFilter = "[0:v:0]\(filters.joined(separator: ","))[vout]"
-            let audioInputs = selectedAudioStreamIndices.map { "[0:\($0)]" }.joined()
-            let audioFilter = "\(audioInputs)amix=inputs=\(selectedAudioStreamIndices.count):normalize=0,aresample=async=1:first_pts=0[aout]"
-            args += ["-filter_complex", "\(videoFilter);\(audioFilter)"]
-            args += ["-map", "[vout]", "-map", "[aout]"]
-            args += ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
-        } else {
-            args += ["-vf", filters.joined(separator: ",")]
-            args += ["-map", "0:v:0"]
-            if let onlyAudioIdx = selectedAudioStreamIndices.first {
-                args += [
-                    "-map", "0:\(onlyAudioIdx)",
-                    "-c:a", "aac",
-                    "-b:a", "192k",
-                    "-ar", "48000",
-                    "-ac", "2",
-                    "-af", "aresample=async=1:first_pts=0"
-                ]
-            } else {
-                args += [
-                    "-map", "1:a:0",
-                    "-c:a", "aac",
-                    "-b:a", "192k",
-                    "-ar", "48000",
-                    "-ac", "2"
-                ]
+        args += ["-vf", filters.joined(separator: ","), "-map", sourceVideo.map { "0:\($0.index)" } ?? "0:v:0"]
+        let audioFilter = "aresample=48000:async=1:first_pts=0,aformat=channel_layouts=stereo,apad,atrim=duration=\(durationString)"
+        if audioInputs.count > 1 {
+            // Keep each input on the output segment timeline and avoid clipping
+            // when multiple selected tracks are mixed into the stereo result.
+            let chains = audioInputs.enumerated().map { index, input in
+                "[\(input)]\(audioFilter)[amix\(index)]"
             }
+            let labels = audioInputs.indices.map { "[amix\($0)]" }.joined()
+            let mix = "\(labels)amix=inputs=\(audioInputs.count):duration=longest:normalize=1[aout]"
+            args += ["-filter_complex", (chains + [mix]).joined(separator: ";"), "-map", "[aout]"]
+        } else {
+            args += ["-map", audioInputs[0], "-af", audioFilter]
         }
+        args += ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
+        // Individual segments never carry old source chapters. The compilation
+        // chapter list is created from the verified output durations.
+        args += ["-map_chapters", "-1"]
 
         if stripMetadata {
-            args += ["-map_metadata", "-1", "-map_chapters", "-1", "-metadata", "location="]
+            args += ["-map_metadata", "-1", "-metadata", "location="]
         }
 
         if useHardwareEncoder {
@@ -247,17 +268,20 @@ public final class CompilationExporter: Sendable {
             }
         }
 
-        // Normalize always outputs 8-bit yuv420p SDR; tag explicitly as BT.709 so HDR sources are never mislabeled as 8-bit HDR10/PQ.
+        // The frames have already been converted above. Keep the bitstream VUI
+        // and container color description consistent with the new SDR pixels.
         args += [
             "-colorspace", "bt709",
             "-color_primaries", "bt709",
             "-color_trc", "bt709",
             "-color_range", "tv"
         ]
+        let metadataFilter = codec == .hevc ? "hevc_metadata" : "h264_metadata"
+        args += ["-bsf:v", "\(metadataFilter)=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0"]
 
         let ext = outputURL.pathExtension.lowercased()
         if ["mp4", "mov", "m4v"].contains(ext) {
-            args += ["-video_track_timescale", "90000", "-movflags", "+faststart"]
+            args += ["-video_track_timescale", "90000", "-movflags", "+faststart", "-write_tmcd", "0"]
         }
         args += ["-avoid_negative_ts", "make_zero"]
         args += ["-progress", "pipe:1", "-nostats", outputURL.path]
@@ -270,11 +294,15 @@ public final class CompilationExporter: Sendable {
         outputURL: URL,
         containerExtension: String,
         sourceVideo: VideoStreamInfo? = nil,
+        sourceAudio: [AudioStreamInfo] = [],
         isAudioOnly: Bool = false,
         stripMetadata: Bool = false
     ) -> [String] {
-        var args = [
-            "-nostdin", "-hide_banner", "-y",
+        let ext = containerExtension.lowercased()
+        let usesEditLists = !isAudioOnly && ["mp4", "mov", "m4v"].contains(ext)
+        var args = ["-nostdin", "-hide_banner", "-y", "-xerror"]
+        if usesEditLists { args.append("-copyts") }
+        args += [
             "-f", "concat",
             "-safe", "0",
             "-i", concatListURL.path
@@ -289,24 +317,38 @@ public final class CompilationExporter: Sendable {
             args += ["-map", "0:v:0", "-map", "0:a?"]
         }
         args += ["-c", "copy", "-map_metadata", stripMetadata ? "-1" : "0"]
+        if usesEditLists {
+            args += ["-avoid_negative_ts", "disabled", "-write_tmcd", "0"]
+        }
+        // Independently encoded AAC tracks contain a preroll packet. At a join
+        // it can overlap the last packet of the preceding piece by up to one
+        // packet. Apply only that bounded timestamp correction. Larger backward
+        // jumps remain errors under -xerror; audio packets are never re-encoded.
+        for (index, audio) in sourceAudio.enumerated() where audio.codecName.lowercased() == "aac" {
+            args += [
+                "-bsf:a:\(index)",
+                "setts=ts='if(isnan(PREV_OUTDTS),TS,if(between(TS,PREV_OUTDTS-DURATION,PREV_OUTDTS),PREV_OUTDTS+1,TS))'"
+            ]
+        }
         if stripMetadata {
             args += ["-metadata", "location="]
         }
         if chaptersMetadataURL != nil {
             args += ["-map_chapters", "1"]
+        } else {
+            args += ["-map_chapters", "-1"]
         }
 
-        let ext = containerExtension.lowercased()
         if ["mp4", "m4v", "m4a"].contains(ext) {
             args += ["-movflags", "+faststart"]
-            if !isAudioOnly, ["mp4", "m4v"].contains(ext),
-               let tb = sourceVideo?.timeBase, tb.numerator == 1, tb.denominator > 0 {
-                args += ["-video_track_timescale", "\(tb.denominator)"]
-            }
         } else if ext == "mp3" {
             args += ["-id3v2_version", "3"]
         } else if ext == "aiff" || ext == "aif" {
             args += ["-write_id3v2", "1"]
+        }
+        if !isAudioOnly, ["mp4", "mov", "m4v"].contains(ext),
+           let tb = sourceVideo?.timeBase, tb.numerator == 1, tb.denominator > 0 {
+            args += ["-video_track_timescale", "\(tb.denominator)"]
         }
 
         if !isAudioOnly {
@@ -317,6 +359,25 @@ public final class CompilationExporter: Sendable {
     }
 
     // MARK: - Main Export Entry Point
+
+    private struct PreparedPiece {
+        let url: URL
+        let info: MediaInfo
+        let clipIndex: Int
+    }
+
+    private struct PreparedCompilation {
+        let pieces: [PreparedPiece]
+        let requiresDecodeVerification: Bool
+
+        func clipDurations(count: Int) -> [Double] {
+            var durations = Array(repeating: 0.0, count: count)
+            for piece in pieces {
+                durations[piece.clipIndex] += piece.info.duration.seconds
+            }
+            return durations
+        }
+    }
 
     public func export(
         plan: CompilationExportPlan,
@@ -332,174 +393,134 @@ public final class CompilationExporter: Sendable {
             throw StreamCopyExportError.ffmpegNotFound
         }
 
+        let inputIdentities = try snapshotInputs(for: plan)
         let fm = FileManager.default
-        // Fail fast if any source clip disappeared or became unreadable between planning and export.
-        for clip in plan.clips {
-            if clip.isMissing || !fm.fileExists(atPath: clip.url.path) {
-                throw StreamCopyExportError.invalidPlan("Source clip “\(clip.url.lastPathComponent)” is missing or unavailable.")
-            }
-        }
-
         let destDir = plan.outputURL.deletingLastPathComponent()
         try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
-
         let tempDir = destDir.appendingPathComponent(".fastcut-compilation-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        defer {
-            try? fm.removeItem(at: tempDir)
-        }
+        defer { try? fm.removeItem(at: tempDir) }
 
-        let ext = plan.containerExtension.isEmpty ? "mp4" : plan.containerExtension.lowercased()
+        let ext = plan.containerExtension.lowercased()
         let isAudioOnly = plan.clips.first?.mediaInfo?.isAudioOnly == true
-
-        let outputURL: URL
-        let pieceDurations: [Double]
-        let pieceURLs: [URL]
-
+        let prepared: PreparedCompilation
         switch plan.exportMode {
         case .streamCopy:
-            (pieceURLs, pieceDurations) = try await prepareStreamCopyPieces(
-                plan: plan,
-                ffmpeg: ffmpeg,
-                tempDir: tempDir,
-                containerExtension: ext,
-                isAudioOnly: isAudioOnly,
-                onProgress: onProgress
+            prepared = try await prepareStreamCopyPieces(
+                plan: plan, ffmpeg: ffmpeg, tempDir: tempDir,
+                containerExtension: ext, isAudioOnly: isAudioOnly, onProgress: onProgress
             )
-            outputURL = try await finalizeConcatenation(
-                pieceURLs: pieceURLs,
-                pieceDurations: pieceDurations,
-                plan: plan,
-                ffmpeg: ffmpeg,
-                tempDir: tempDir,
-                containerExtension: ext,
-                isAudioOnly: isAudioOnly,
-                preserveHDRFromReference: true,
-                onProgress: onProgress
-            )
-
         case .normalizeEncode:
-            if isAudioOnly {
-                (pieceURLs, pieceDurations) = try await prepareStreamCopyPieces(
-                    plan: plan,
-                    ffmpeg: ffmpeg,
-                    tempDir: tempDir,
-                    containerExtension: ext,
-                    isAudioOnly: true,
-                    onProgress: onProgress
-                )
-            } else {
-                (pieceURLs, pieceDurations) = try await prepareNormalizedPieces(
-                    plan: plan,
-                    ffmpeg: ffmpeg,
-                    tempDir: tempDir,
-                    containerExtension: ext,
-                    onProgress: onProgress
-                )
-            }
-            outputURL = try await finalizeConcatenation(
-                pieceURLs: pieceURLs,
-                pieceDurations: pieceDurations,
-                plan: plan,
-                ffmpeg: ffmpeg,
-                tempDir: tempDir,
-                containerExtension: ext,
-                isAudioOnly: isAudioOnly,
-                preserveHDRFromReference: false,
-                onProgress: onProgress
+            prepared = try await prepareNormalizedPieces(
+                plan: plan, ffmpeg: ffmpeg, tempDir: tempDir,
+                containerExtension: ext, onProgress: onProgress
             )
         }
+
+        guard let reference = prepared.pieces.first?.info else {
+            throw StreamCopyExportError.verificationFailed("No prepared clips.")
+        }
+        try verifyPreparedStreams(prepared.pieces, isAudioOnly: isAudioOnly)
+        try requireUnchangedInputs(inputIdentities)
+        let pieceDurations = prepared.clipDurations(count: plan.clips.count)
+        let outputURL = try await finalizeConcatenation(
+            prepared: prepared, pieceDurations: pieceDurations, plan: plan,
+            ffmpeg: ffmpeg, tempDir: tempDir, containerExtension: ext,
+            isAudioOnly: isAudioOnly, onProgress: onProgress
+        )
 
         try Task.checkCancellation()
         onProgress(ExportProgress(
-            fractionCompleted: 0.96,
-            stageDescription: "Verifying compilation…",
-            currentSegment: plan.clips.count,
-            totalSegments: plan.clips.count
+            fractionCompleted: 0.96, stageDescription: "Verifying compilation…",
+            currentSegment: plan.clips.count, totalSegments: plan.clips.count
         ))
 
-        let anyStripMetadata = plan.clips.contains { $0.session?.stripMetadata == true }
-
-        let verified: MediaInfo
-        let fileSize: Int64
-        let expectedTotalDuration = pieceDurations.reduce(0.0, +)
-
-        if !isAudioOnly, plan.exportMode == .streamCopy, let refVideo = plan.clips.first?.mediaInfo?.primaryVideo {
-            try StreamCopyHDR.restoreMOVMetadata(in: outputURL, video: refVideo)
+        if !isAudioOnly, plan.exportMode == .streamCopy {
+            try StreamCopyHDR.restoreMOVMetadata(in: outputURL, video: reference.primaryVideo)
         }
-
         let attrs = try fm.attributesOfItem(atPath: outputURL.path)
-        fileSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        let fileSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
         guard fileSize > 0 else {
             throw StreamCopyExportError.verificationFailed("Compilation output file is empty.")
         }
 
-        verified = try await probe.probe(url: outputURL, includeAudioPackets: false)
-        if isAudioOnly {
-            guard verified.primaryAudio != nil else {
-                throw StreamCopyExportError.verificationFailed("Compilation output contains no readable audio stream.")
-            }
-        } else {
-            guard verified.primaryVideo != nil else {
-                throw StreamCopyExportError.verificationFailed("Compilation output contains no readable video stream.")
-            }
-            if plan.exportMode == .normalizeEncode, let tw = plan.resolvedTargetWidth, let th = plan.resolvedTargetHeight, let ov = verified.primaryVideo {
-                if ov.width != tw || ov.height != th {
-                    throw StreamCopyExportError.verificationFailed("Normalized output resolution mismatch (\(ov.width)×\(ov.height) vs \(tw)×\(th)).")
-                }
+        let verified = try await probe.probe(url: outputURL, includeAudioPackets: false)
+        try verifyStreamParameters(verified, against: reference, isAudioOnly: isAudioOnly)
+        if plan.exportMode == .normalizeEncode {
+            try verifyNormalizedFormat(verified, plan: plan)
+        }
+        try verifyFinalDuration(verified, prepared: prepared)
+        if plan.chapterMode != .none {
+            let entries = Self.buildChapterEntries(for: plan.clips, pieceDurations: pieceDurations, mode: plan.chapterMode)
+            guard verified.chapters.count == entries.count else {
+                throw StreamCopyExportError.verificationFailed("Compilation chapter count differs from the export plan.")
             }
         }
 
-        // Strict duration & A/V sync verification before publishing over any destination.
-        if expectedTotalDuration > 0.1 {
-            let fps = verified.primaryVideo?.nominalFPS ?? 25.0
-            let tolerance = max(0.35, 2.0 / fps) + 0.03 * Double(max(1, pieceURLs.count))
-            let actualContainerDur = verified.duration.seconds
-            if !verified.duration.isValidNumeric || actualContainerDur <= 0 || abs(actualContainerDur - expectedTotalDuration) > tolerance {
-                throw StreamCopyExportError.verificationFailed(
-                    String(format: "Compilation duration mismatch (expected %.2fs, got %.2fs).", expectedTotalDuration, actualContainerDur)
-                )
-            }
-            if let vDur = verified.primaryVideo?.duration, vDur.isValidNumeric, vDur.seconds > 0 {
-                if abs(vDur.seconds - expectedTotalDuration) > tolerance {
-                    throw StreamCopyExportError.verificationFailed(
-                        String(format: "Compilation video stream duration mismatch (expected %.2fs, got %.2fs).", expectedTotalDuration, vDur.seconds)
-                    )
-                }
-                if let aDur = verified.primaryAudio?.duration, aDur.isValidNumeric, aDur.seconds > 0 {
-                    if abs(vDur.seconds - aDur.seconds) > max(0.6, tolerance) {
-                        throw StreamCopyExportError.verificationFailed(
-                            String(format: "Compilation video/audio duration mismatch (video %.2fs vs audio %.2fs).", vDur.seconds, aDur.seconds)
-                        )
-                    }
-                }
-            }
-            if let aDur = verified.primaryAudio?.duration, aDur.isValidNumeric, aDur.seconds > 0 {
-                if abs(aDur.seconds - expectedTotalDuration) > tolerance {
-                    throw StreamCopyExportError.verificationFailed(
-                        String(format: "Compilation audio stream duration mismatch (expected %.2fs, got %.2fs).", expectedTotalDuration, aDur.seconds)
-                    )
-                }
-            }
+        // Stream copy stays fast for matching files. When the input stream layout
+        // or codec initialization differs, also decode the completed joins to
+        // catch a valid-looking container carrying undecodable packets.
+        let checkAACJoins = prepared.pieces.count > 1 && reference.audioStreams.contains { $0.codecName == "aac" }
+        if prepared.requiresDecodeVerification || checkAACJoins {
+            onProgress(ExportProgress(
+                fractionCompleted: 0.97, stageDescription: "Checking compilation playback…",
+                currentSegment: plan.clips.count, totalSegments: plan.clips.count
+            ))
+            var args = ["-nostdin", "-v", "error", "-xerror", "-i", outputURL.path]
+            if !isAudioOnly && prepared.requiresDecodeVerification { args += ["-map", "0:v:0"] }
+            args += ["-map", "0:a?", "-f", "null", "-"]
+            _ = try await runner.run(executableURL: ffmpeg, arguments: args, captureStdout: false)
         }
-        _ = anyStripMetadata
 
+        // A missing file may be reported by the concat demuxer as EOF. Check
+        // again immediately before publication, independent of FFmpeg's status.
+        try requireUnchangedInputs(inputIdentities)
         try OutputFiles.publish(outputURL, to: plan.outputURL, protecting: plan.allInputURLs)
 
         onProgress(ExportProgress(
-            fractionCompleted: 1.0,
-            stageDescription: "Done",
-            currentSegment: plan.clips.count,
-            totalSegments: plan.clips.count,
-            bytesWritten: fileSize
+            fractionCompleted: 1.0, stageDescription: "Done",
+            currentSegment: plan.clips.count, totalSegments: plan.clips.count, bytesWritten: fileSize
         ))
 
         return ExportResult(
-            outputURL: plan.outputURL,
-            outputURLs: [plan.outputURL],
-            verifiedMediaInfo: verified.withURL(plan.outputURL),
-            fileSize: fileSize
+            outputURL: plan.outputURL, outputURLs: [plan.outputURL],
+            verifiedMediaInfo: verified.withURL(plan.outputURL), fileSize: fileSize
         )
+    }
+
+    private func snapshotInputs(for plan: CompilationExportPlan) throws -> [URL: CacheFileIdentity] {
+        var identities = plan.inputIdentities
+        for clip in plan.clips {
+            guard !clip.isMissing, let info = clip.mediaInfo else {
+                throw StreamCopyExportError.invalidPlan("Source clip “\(clip.url.lastPathComponent)” is unavailable.")
+            }
+            if let session = clip.session, session.sourceURL.standardizedFileURL != clip.url {
+                throw StreamCopyExportError.invalidPlan("The clip's edits refer to a different source.")
+            }
+            if clip.requiresKeyframeIndex && plan.exportMode == .streamCopy && !clip.hasVerifiedKeyframeIndex {
+                throw StreamCopyExportError.invalidPlan("Verified keyframes are required for “\(clip.url.lastPathComponent)”.")
+            }
+            for url in [clip.url] + clip.externalTrackURLs {
+                guard let actual = CacheFileIdentity.compute(for: url) else {
+                    throw StreamCopyExportError.invalidPlan("Source “\(url.lastPathComponent)” is missing or unreadable.")
+                }
+                let expected = identities[url] ?? (url == clip.url ? info.fileIdentity : nil)
+                if let expected, expected != actual {
+                    throw StreamCopyExportError.invalidPlan("Source “\(url.lastPathComponent)” changed after it was inspected. Reload the clip and review its edits.")
+                }
+                identities[url] = actual
+            }
+        }
+        return identities
+    }
+
+    private func requireUnchangedInputs(_ identities: [URL: CacheFileIdentity]) throws {
+        try Task.checkCancellation()
+        for (url, expected) in identities {
+            guard CacheFileIdentity.compute(for: url) == expected else {
+                throw StreamCopyExportError.verificationFailed("Source “\(url.lastPathComponent)” was changed or removed during export.")
+            }
+        }
     }
 
     // MARK: - Stream Copy Preparation
@@ -511,12 +532,11 @@ public final class CompilationExporter: Sendable {
         containerExtension ext: String,
         isAudioOnly: Bool,
         onProgress: @escaping @Sendable (ExportProgress) -> Void
-    ) async throws -> ([URL], [Double]) {
-        var pieceURLs: [URL] = []
-        var pieceDurations: [Double] = []
-        var pieceInfos: [MediaInfo] = []
-        let totalClips = max(1, plan.clips.count)
-        let slicePerClip = 0.72 / Double(totalClips)
+    ) async throws -> PreparedCompilation {
+        var pieces: [PreparedPiece] = []
+        var requiresDecodeVerification = isAudioOnly
+        let totalClips = plan.clips.count
+        let slicePerClip = 0.72 / Double(max(1, totalClips))
         let refVideoTimeBase = plan.clips.first?.mediaInfo?.primaryVideo?.timeBase
 
         for (idx, clip) in plan.clips.enumerated() {
@@ -524,162 +544,173 @@ public final class CompilationExporter: Sendable {
             guard let info = clip.mediaInfo else {
                 throw StreamCopyExportError.invalidPlan("Missing metadata for “\(clip.url.lastPathComponent)”.")
             }
+            guard clip.externalTrackURLs.isEmpty else {
+                throw StreamCopyExportError.invalidPlan("External tracks cannot be copied losslessly in a compilation. Use Normalize & Encode for audio or export the clip individually.")
+            }
 
             let baseFraction = 0.03 + Double(idx) * slicePerClip
-            let needsCustomExport = clip.isEdited
-                || clip.url.pathExtension.lowercased() != ext
-                || (!isAudioOnly && !info.auxiliaryStreams.isEmpty)
-
-            if !needsCustomExport {
+            let selectedAudio = CompilationPlanner.selectedAudioStreams(for: clip, in: info)
+            let canonical = Self.hasCanonicalStreamLayout(info, audioCount: selectedAudio.count, isAudioOnly: isAudioOnly)
+            let needsRemux = !canonical || clip.url.pathExtension.lowercased() != ext
+            // Clip stream indices are positional in the concat demuxer, so
+            // non-canonical inputs must be explicitly mapped before joining.
+            requiresDecodeVerification = requiresDecodeVerification || !canonical
+            if !clip.isEdited && !needsRemux {
                 onProgress(ExportProgress(
                     fractionCompleted: baseFraction + slicePerClip * 0.5,
                     stageDescription: "Preparing clip \(idx + 1)/\(totalClips): \(clip.url.lastPathComponent)",
-                    currentSegment: idx + 1,
-                    totalSegments: totalClips
+                    currentSegment: idx + 1, totalSegments: totalClips
                 ))
-                pieceURLs.append(clip.url)
-                pieceDurations.append(max(0.01, info.duration.seconds))
-                pieceInfos.append(info)
+                pieces.append(PreparedPiece(url: clip.url, info: info, clipIndex: idx))
                 continue
             }
 
             let pieceURL = tempDir.appendingPathComponent("clip-\(String(format: "%04d", idx)).\(ext)")
-            if !clip.isEdited && (!isAudioOnly && !info.auxiliaryStreams.isEmpty || clip.url.pathExtension.lowercased() != ext) {
-                // Fast stream-copy strip of auxiliary/data streams (e.g. iPhone tmcd) so concat matches cleanly
+            var pieceInfo: MediaInfo
+            var preparedURL = pieceURL
+            if clip.isEdited {
+                let singlePlan = CompilationPlanner.makeStreamCopyClipPlan(
+                    clip: clip, mediaInfo: info, outputURL: pieceURL,
+                    outputContainer: OutputContainer(rawValue: ext)
+                )
+                guard singlePlan.canExport, let session = clip.session else {
+                    throw StreamCopyExportError.invalidPlan("\(clip.url.lastPathComponent): \(singlePlan.blockingIssues.first?.message ?? "No valid cut plan.")")
+                }
+
+                let result = try await streamCopyExporter.export(
+                    plan: singlePlan, sourceRange: session.sourceRange, sourceMediaInfo: info
+                ) { update in
+                    onProgress(ExportProgress(
+                        fractionCompleted: baseFraction + update.fractionCompleted * slicePerClip,
+                        stageDescription: "Trimming clip \(idx + 1)/\(totalClips): \(clip.url.lastPathComponent)",
+                        currentSegment: idx + 1, totalSegments: totalClips, bytesWritten: update.bytesWritten
+                    ))
+                }
+                pieceInfo = result.verifiedMediaInfo.withURL(result.outputURL)
+                preparedURL = result.outputURL
+            } else {
                 onProgress(ExportProgress(
                     fractionCompleted: baseFraction + slicePerClip * 0.3,
                     stageDescription: "Remuxing clip \(idx + 1)/\(totalClips): \(clip.url.lastPathComponent)",
-                    currentSegment: idx + 1,
-                    totalSegments: totalClips
+                    currentSegment: idx + 1, totalSegments: totalClips
                 ))
-                var args = [
-                    "-nostdin", "-hide_banner", "-y", "-xerror",
-                    "-i", clip.url.path
-                ]
-                if isAudioOnly {
-                    args += ["-vn", "-map", "0:a", "-c", "copy", "-map_metadata", "0"]
-                } else {
-                    args += ["-map", "0:v:0", "-map", "0:a?", "-c", "copy", "-map_metadata", "0"]
-                }
-                if ["mp4", "m4v", "m4a"].contains(ext) {
-                    args += ["-movflags", "+faststart"]
-                    if let tb = refVideoTimeBase, tb.numerator == 1, tb.denominator > 0 {
-                        args += ["-video_track_timescale", "\(tb.denominator)"]
-                    }
-                }
-                args.append(pieceURL.path)
-                _ = try await runner.run(executableURL: ffmpeg, arguments: args)
-                let pieceInfo = try await probe.probe(url: pieceURL, includeAudioPackets: false)
-                pieceURLs.append(pieceURL)
-                pieceDurations.append(max(0.01, pieceInfo.duration.seconds))
-                pieceInfos.append(pieceInfo)
-                continue
-            }
-
-            let session = clip.session ?? EditSession(sourceURL: clip.url, duration: info.duration, startTime: .zero)
-            let kfIndex: KeyframeIndex?
-            if isAudioOnly {
-                kfIndex = nil
-            } else if let cached = clip.keyframeIndex {
-                kfIndex = cached
-            } else {
-                onProgress(ExportProgress(
-                    fractionCompleted: baseFraction,
-                    stageDescription: "Indexing keyframes \(idx + 1)/\(totalClips): \(clip.url.lastPathComponent)",
-                    currentSegment: idx + 1,
-                    totalSegments: totalClips
-                ))
-                kfIndex = try? await KeyframeIndex.build(
-                    for: clip.url,
-                    mediaInfo: info,
-                    runner: runner,
-                    ffprobeURL: ffprobeURL
+                pieceInfo = try await remuxCanonicalPiece(
+                    source: info, outputURL: pieceURL, ffmpeg: ffmpeg,
+                    ext: ext, videoTimeBase: refVideoTimeBase, stripMetadata: false
                 )
             }
 
-            let singlePlan = ExportPlanner.makePlan(
-                session: session,
-                mediaInfo: info,
-                keyframeIndex: kfIndex,
-                outputURL: pieceURL,
-                ffmpegAvailable: true,
-                operation: .singleFile,
-                mode: .streamCopy,
-                outputContainer: OutputContainer(rawValue: ext)
-            )
-            guard singlePlan.blockingIssues.isEmpty else {
-                let msg = singlePlan.blockingIssues.first?.message ?? "Clip export plan invalid."
-                throw StreamCopyExportError.invalidPlan("\(clip.url.lastPathComponent): \(msg)")
+            // Even the single-clip exporter can create a QuickTime timecode
+            // or chapter track. Remove any auxiliary stream in the piece.
+            if !Self.hasCanonicalStreamLayout(pieceInfo, audioCount: selectedAudio.count, isAudioOnly: isAudioOnly) {
+                guard pieceInfo.audioStreams.count == selectedAudio.count else {
+                    throw StreamCopyExportError.verificationFailed("Prepared clip “\(clip.url.lastPathComponent)” has the wrong number of audio streams.")
+                }
+                let canonicalURL = tempDir.appendingPathComponent("canonical-\(String(format: "%04d", idx)).\(ext)")
+                pieceInfo = try await remuxCanonicalPiece(
+                    source: pieceInfo, outputURL: canonicalURL, ffmpeg: ffmpeg,
+                    ext: ext, videoTimeBase: refVideoTimeBase, stripMetadata: clip.session?.stripMetadata == true
+                )
+                preparedURL = canonicalURL
+                requiresDecodeVerification = true
             }
-
-            let result = try await streamCopyExporter.export(
-                plan: singlePlan,
-                sourceRange: session.sourceRange,
-                sourceMediaInfo: info
-            ) { update in
-                onProgress(ExportProgress(
-                    fractionCompleted: baseFraction + update.fractionCompleted * slicePerClip,
-                    stageDescription: "Trimming clip \(idx + 1)/\(totalClips): \(clip.url.lastPathComponent)",
-                    currentSegment: idx + 1,
-                    totalSegments: totalClips,
-                    bytesWritten: update.bytesWritten
-                ))
+            guard Self.hasCanonicalStreamLayout(pieceInfo, audioCount: selectedAudio.count, isAudioOnly: isAudioOnly) else {
+                throw StreamCopyExportError.verificationFailed("Could not normalize the stream order of “\(clip.url.lastPathComponent)”.")
             }
-            pieceURLs.append(result.outputURL)
-            pieceDurations.append(max(0.01, result.verifiedMediaInfo.duration.seconds))
-            pieceInfos.append(result.verifiedMediaInfo)
+            pieces.append(PreparedPiece(url: preparedURL, info: pieceInfo, clipIndex: idx))
         }
 
-        // Verify/align stream time bases across all prepared pieces before concatenating.
-        if !isAudioOnly && pieceInfos.count > 1, let expectedVideoTB = pieceInfos[0].primaryVideo?.timeBase {
-            for i in 1..<pieceInfos.count {
-                if let pieceVideoTB = pieceInfos[i].primaryVideo?.timeBase,
-                   pieceVideoTB.doubleValue != expectedVideoTB.doubleValue {
-                    if ["mp4", "mov", "m4v"].contains(ext), expectedVideoTB.numerator == 1, expectedVideoTB.denominator > 0 {
-                        let alignedURL = tempDir.appendingPathComponent("aligned-\(String(format: "%04d", i)).\(ext)")
-                        let alignArgs = [
-                            "-nostdin", "-hide_banner", "-y", "-xerror",
-                            "-i", pieceURLs[i].path,
-                            "-map", "0:v:0", "-map", "0:a?",
-                            "-c", "copy", "-map_metadata", "0",
-                            "-video_track_timescale", "\(expectedVideoTB.denominator)",
-                            "-movflags", "+faststart",
-                            alignedURL.path
-                        ]
-                        _ = try await runner.run(executableURL: ffmpeg, arguments: alignArgs)
-                        let alignedInfo = try await probe.probe(url: alignedURL, includeAudioPackets: false)
-                        pieceURLs[i] = alignedURL
-                        pieceDurations[i] = max(0.01, alignedInfo.duration.seconds)
-                        pieceInfos[i] = alignedInfo
-                    }
-                    if let updatedTB = pieceInfos[i].primaryVideo?.timeBase,
-                       updatedTB.doubleValue != expectedVideoTB.doubleValue {
-                        throw StreamCopyExportError.verificationFailed(
-                            "Prepared clips have mismatched video time bases (\(updatedTB) vs \(expectedVideoTB)). Use Normalize & Encode instead."
-                        )
-                    }
+        // Remuxed MOV-family files sometimes choose a new video track
+        // timescale even though the original clips had matching time bases.
+        if !isAudioOnly, let expectedTB = pieces.first?.info.primaryVideo?.timeBase {
+            for i in pieces.indices.dropFirst() where pieces[i].info.primaryVideo?.timeBase.doubleValue != expectedTB.doubleValue {
+                guard ["mp4", "mov", "m4v"].contains(ext), expectedTB.numerator == 1, expectedTB.denominator > 0 else {
+                    throw StreamCopyExportError.verificationFailed("Prepared clips have mismatched video time bases. Use Normalize & Encode.")
                 }
+                let piece = pieces[i]
+                let alignedURL = tempDir.appendingPathComponent("aligned-\(String(format: "%04d", i)).\(ext)")
+                let info = try await remuxCanonicalPiece(
+                    source: piece.info, outputURL: alignedURL, ffmpeg: ffmpeg, ext: ext,
+                    videoTimeBase: expectedTB, stripMetadata: plan.clips[piece.clipIndex].session?.stripMetadata == true
+                )
+                pieces[i] = PreparedPiece(url: alignedURL, info: info, clipIndex: piece.clipIndex)
+                requiresDecodeVerification = true
             }
         }
-        if pieceInfos.count > 1 {
-            let refAudioTBs = pieceInfos[0].audioStreams.map(\.timeBase)
-            for i in 1..<pieceInfos.count {
-                let pieceAudioTBs = pieceInfos[i].audioStreams.map(\.timeBase)
-                if pieceAudioTBs.count != refAudioTBs.count {
-                    throw StreamCopyExportError.verificationFailed("Prepared clips have mismatched audio stream counts.")
-                }
-                for (aTB, rTB) in zip(pieceAudioTBs, refAudioTBs) where aTB?.doubleValue != rTB?.doubleValue {
-                    throw StreamCopyExportError.verificationFailed(
-                        "Prepared clips have mismatched audio time bases (\(aTB?.description ?? "?") vs \(rTB?.description ?? "?")). Use Normalize & Encode instead."
-                    )
-                }
-            }
-        }
+        return PreparedCompilation(
+            pieces: pieces, requiresDecodeVerification: requiresDecodeVerification || Self.hasDifferentCodecConfiguration(pieces)
+        )
+    }
 
-        return (pieceURLs, pieceDurations)
+    private static func hasCanonicalStreamLayout(_ info: MediaInfo, audioCount: Int, isAudioOnly: Bool) -> Bool {
+        guard info.auxiliaryStreams.isEmpty, info.audioStreams.count == audioCount else { return false }
+        if isAudioOnly {
+            return info.videoStreams.isEmpty && info.audioStreams.map(\.index) == Array(0..<audioCount)
+        }
+        return info.videoStreams.count == 1 && info.primaryVideo?.index == 0
+            && info.audioStreams.map(\.index) == Array(1..<(audioCount + 1))
+    }
+
+    private func remuxCanonicalPiece(
+        source: MediaInfo,
+        outputURL: URL,
+        ffmpeg: URL,
+        ext: String,
+        videoTimeBase: Rational?,
+        stripMetadata: Bool
+    ) async throws -> MediaInfo {
+        var args = ["-nostdin", "-hide_banner", "-y", "-xerror", "-i", source.url.path]
+        if let video = source.primaryVideo {
+            args += ["-map", "0:\(video.index)"]
+        }
+        for audio in source.audioStreams {
+            args += ["-map", "0:\(audio.index)"]
+        }
+        args += ["-c", "copy", "-map_metadata", stripMetadata ? "-1" : "0", "-map_chapters", "-1"]
+        if stripMetadata { args += ["-metadata", "location="] }
+        if ["mp4", "m4v", "m4a"].contains(ext) {
+            args += ["-movflags", "+faststart"]
+        }
+        if let video = source.primaryVideo, ["mp4", "mov", "m4v"].contains(ext) {
+            let timeBase = videoTimeBase ?? video.timeBase
+            if timeBase.numerator == 1 && timeBase.denominator > 0 {
+                args += ["-video_track_timescale", "\(timeBase.denominator)"]
+            }
+            args += ["-write_tmcd", "0"]
+        }
+        args += StreamCopyHDR.muxerArguments(container: ext, video: source.primaryVideo)
+        args.append(outputURL.path)
+        _ = try await runner.run(executableURL: ffmpeg, arguments: args)
+        try StreamCopyHDR.restoreMOVMetadata(in: outputURL, video: source.primaryVideo)
+        let output = try await probe.probe(url: outputURL, includeAudioPackets: false)
+        let fps = max(1, source.primaryVideo?.nominalFPS ?? 25)
+        let packet = source.audioStreams.map(\.packetDurationEstimate).max() ?? 0
+        let tolerance = max(0.06, 2 / fps, 2 * packet)
+        guard output.duration.isValidNumeric, output.duration > .zero,
+              abs(output.duration.seconds - source.duration.seconds) <= tolerance else {
+            throw StreamCopyExportError.verificationFailed("Remuxing “\(source.url.lastPathComponent)” changed its duration.")
+        }
+        if let sourceVideo = source.primaryVideo {
+            guard let video = output.primaryVideo,
+                  (video.rotationDegrees - sourceVideo.rotationDegrees) % 360 == 0,
+                  video.hdrFormat == sourceVideo.hdrFormat,
+                  ExportVerifier.hdrIssues(source: sourceVideo, output: video, container: ext).isEmpty else {
+                throw StreamCopyExportError.verificationFailed("Remuxing “\(source.url.lastPathComponent)” could not preserve its orientation or HDR metadata.")
+            }
+        }
+        return output
     }
 
     // MARK: - Normalize & Encode Preparation
+
+    private struct NormalizationWorkItem {
+        let clipIndex: Int
+        let segmentIndex: Int
+        let clip: CompilationClip
+        let info: MediaInfo
+        let segment: VideoSegment
+        let externalAudioOffset: CMTime
+    }
 
     private func prepareNormalizedPieces(
         plan: CompilationExportPlan,
@@ -687,130 +718,283 @@ public final class CompilationExporter: Sendable {
         tempDir: URL,
         containerExtension ext: String,
         onProgress: @escaping @Sendable (ExportProgress) -> Void
-    ) async throws -> ([URL], [Double]) {
-        guard let targetW = plan.resolvedTargetWidth,
-              let targetH = plan.resolvedTargetHeight,
-              let targetFPS = plan.resolvedTargetFPS else {
+    ) async throws -> PreparedCompilation {
+        guard let targetW = plan.resolvedTargetWidth, let targetH = plan.resolvedTargetHeight,
+              let targetFPS = plan.resolvedTargetFPS, targetFPS.isFinite, targetFPS > 0 else {
             throw StreamCopyExportError.invalidPlan("Could not determine target normalization dimensions.")
         }
-
-        let hwEncoderName = plan.normalization.codec == .hevc ? "hevc_videotoolbox" : "h264_videotoolbox"
-        var useHardware = await isEncoderAvailable(name: hwEncoderName, ffmpeg: ffmpeg)
-
-        var workItems: [(clipIdx: Int, segIdx: Int, clip: CompilationClip, info: MediaInfo, segment: VideoSegment)] = []
+        guard let container = OutputContainer(rawValue: ext),
+              container.supportedVideoCodecs.contains(plan.normalization.codec.rawValue),
+              container.supportedAudioCodecs.contains("aac") else {
+            throw StreamCopyExportError.invalidPlan("This container cannot contain the normalized video and AAC audio.")
+        }
+        let colorAwareScale = try await supportsColorAwareScale(ffmpeg: ffmpeg)
+        var workItems: [NormalizationWorkItem] = []
+        var externalAudioDurations: [URL: CMTime] = [:]
         for (clipIdx, clip) in plan.clips.enumerated() {
-            guard let info = clip.mediaInfo else { continue }
-            for (segIdx, seg) in clip.keptSegments.enumerated() {
-                workItems.append((clipIdx, segIdx, clip, info, seg))
+            guard let info = clip.mediaInfo, let video = info.primaryVideo else {
+                throw StreamCopyExportError.invalidPlan("Missing video metadata for “\(clip.url.lastPathComponent)”.")
+            }
+            if let reason = CompilationPlanner.normalizationColorBlockingReason(for: video) {
+                throw StreamCopyExportError.invalidPlan(reason)
+            }
+            if video.hdrFormat != .sdr && !colorAwareScale {
+                throw StreamCopyExportError.invalidPlan("HDR to SDR tone mapping requires FFmpeg with color-aware scale and perceptual intent. Update FFmpeg or use Stream Copy.")
+            }
+            if clip.session?.externalSubtitleURL != nil {
+                throw StreamCopyExportError.invalidPlan("Compilation does not support external subtitle tracks. Export the clip individually or remove the attachment.")
+            }
+            if let audio = clip.session?.externalAudioURL, externalAudioDurations[audio] == nil {
+                let externalInfo = try await probe.probe(url: audio, includeAudioPackets: false)
+                guard let stream = externalInfo.primaryAudio else {
+                    throw StreamCopyExportError.invalidPlan("External file “\(audio.lastPathComponent)” has no audio stream.")
+                }
+                let duration = stream.duration ?? externalInfo.duration
+                guard duration.isValidNumeric && duration > .zero else {
+                    throw StreamCopyExportError.invalidPlan("External audio “\(audio.lastPathComponent)” has no readable duration.")
+                }
+                externalAudioDurations[audio] = duration
+            }
+
+            var offset = CMTime.zero
+            for (segIdx, segment) in clip.keptSegments.enumerated() {
+                workItems.append(NormalizationWorkItem(
+                    clipIndex: clipIdx, segmentIndex: segIdx, clip: clip,
+                    info: info, segment: segment, externalAudioOffset: offset
+                ))
+                offset = CMTimeAdd(offset, segment.duration)
             }
         }
         guard !workItems.isEmpty else {
             throw StreamCopyExportError.invalidPlan("No segments available to normalize.")
         }
-
-        var pieceURLs: [URL] = []
-        var pieceDurations: [Double] = []
-        var clipAccumulatedDurations = Array(repeating: 0.0, count: plan.clips.count)
+        let hwEncoder = plan.normalization.codec == .hevc ? "hevc_videotoolbox" : "h264_videotoolbox"
+        let hardwareAvailable = await isEncoderAvailable(name: hwEncoder, ffmpeg: ffmpeg)
         let totalItems = workItems.count
-        let slicePerItem = 0.80 / Double(totalItems)
 
-        for (itemIdx, item) in workItems.enumerated() {
-            try Task.checkCancellation()
-            let pieceURL = tempDir.appendingPathComponent(
-                "norm-\(String(format: "%04d", item.clipIdx))-\(String(format: "%03d", item.segIdx)).\(ext)"
-            )
-            let baseFraction = 0.04 + Double(itemIdx) * slicePerItem
-            let selectedAudioIndices = CompilationPlanner.selectedAudioStreams(for: item.clip, in: item.info).map(\.index)
-            let sourceStartTime = item.clip.session?.sourceRange.start ?? item.info.startTime
-            let stripMetadata = item.clip.session?.stripMetadata == true
-            let durSec = max(0.01, item.segment.duration.seconds)
-            let durUs = durSec * 1_000_000.0
-            let label = "Encoding \(itemIdx + 1)/\(totalItems): \(item.clip.url.lastPathComponent)"
-
-            func runEncode(hardware: Bool) async throws {
+        // All pieces of one normalized movie use the same encoder. If the
+        // hardware path fails or emits invalid color/stream parameters, restart
+        // the pass using software rather than concatenating unlike bitstreams.
+        func encodePass(hardware: Bool) async throws -> PreparedCompilation {
+            var pieces: [PreparedPiece] = []
+            let slicePerItem = 0.80 / Double(totalItems)
+            for (itemIdx, item) in workItems.enumerated() {
+                try Task.checkCancellation()
+                // Use a single intermediate container that records precise
+                // stream durations and a shared track timescale. The final
+                // concatenation then muxes into the user's chosen container.
+                let pieceURL = tempDir.appendingPathComponent(
+                    "norm-\(String(format: "%04d", item.clipIndex))-\(String(format: "%03d", item.segmentIndex)).mp4"
+                )
+                let selectedAudio = CompilationPlanner.selectedAudioStreams(for: item.clip, in: item.info).map(\.index)
+                let externalAudio = item.clip.session?.externalAudioURL.flatMap { url -> URL? in
+                    guard let duration = externalAudioDurations[url], item.externalAudioOffset < duration else { return nil }
+                    return url
+                }
                 let args = Self.normalizeSegmentArguments(
-                    sourceURL: item.clip.url,
-                    outputURL: pieceURL,
+                    sourceURL: item.clip.url, outputURL: pieceURL,
                     segmentRange: item.segment.sourceRange,
-                    sourceStartTime: sourceStartTime,
-                    targetWidth: targetW,
-                    targetHeight: targetH,
-                    targetFPS: targetFPS,
+                    sourceStartTime: item.clip.session?.sourceRange.start ?? .zero,
+                    targetWidth: targetW, targetHeight: targetH, targetFPS: targetFPS,
                     aspectPolicy: plan.normalization.aspectPolicy,
                     userRotationDeltaDegrees: item.clip.session?.rotationDeltaDegrees ?? 0,
-                    selectedAudioStreamIndices: selectedAudioIndices,
-                    stripMetadata: stripMetadata,
-                    codec: plan.normalization.codec,
-                    quality: plan.normalization.quality,
-                    useHardwareEncoder: hardware
+                    selectedAudioStreamIndices: selectedAudio,
+                    stripMetadata: item.clip.session?.stripMetadata == true,
+                    codec: plan.normalization.codec, quality: plan.normalization.quality,
+                    useHardwareEncoder: hardware, sourceVideo: item.info.primaryVideo,
+                    colorAwareScale: colorAwareScale, externalAudioURL: externalAudio,
+                    externalAudioOffset: item.externalAudioOffset,
+                    replaceSourceAudio: item.clip.session?.replaceSourceAudioWithExternal == true
                 )
                 let tracker = FFmpegProgressParser()
+                let label = "Encoding \(itemIdx + 1)/\(totalItems): \(item.clip.url.lastPathComponent)"
+                let baseFraction = 0.04 + Double(itemIdx) * slicePerItem
+                let durUs = item.segment.duration.seconds * 1_000_000.0
                 _ = try await runner.run(executableURL: ffmpeg, arguments: args, captureStdout: false) { line in
                     if let progress = tracker.parseLine(
-                        line,
-                        durationMicros: durUs,
-                        baseFraction: baseFraction,
-                        sliceFraction: slicePerItem,
-                        stage: label,
-                        current: itemIdx + 1,
-                        total: totalItems
+                        line, durationMicros: durUs, baseFraction: baseFraction,
+                        sliceFraction: slicePerItem, stage: label, current: itemIdx + 1, total: totalItems
                     ) {
                         onProgress(progress)
                     }
                 }
+                let info = try await probe.probe(url: pieceURL, includeAudioPackets: false)
+                try verifyNormalizedFormat(info, plan: plan)
+                try verifyNormalizedPieceDuration(info, expected: item.segment.duration, fps: targetFPS, clipName: item.clip.url.lastPathComponent)
+                pieces.append(PreparedPiece(url: pieceURL, info: info, clipIndex: item.clipIndex))
             }
-
-            if useHardware {
-                do {
-                    try await runEncode(hardware: true)
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch {
-                    if case ProcessError.cancelled = error {
-                        throw error
-                    }
-                    // Fallback to software encoder if VideoToolbox session fails (e.g. headless/sandbox)
-                    try? FileManager.default.removeItem(at: pieceURL)
-                    useHardware = false
-                    try await runEncode(hardware: false)
-                }
-            } else {
-                try await runEncode(hardware: false)
-            }
-
-            let probedDur = (try? await probe.probe(url: pieceURL, includeAudioPackets: false).duration.seconds) ?? durSec
-            pieceURLs.append(pieceURL)
-            clipAccumulatedDurations[item.clipIdx] += max(0.01, probedDur)
+            return PreparedCompilation(
+                pieces: pieces, requiresDecodeVerification: Self.hasDifferentCodecConfiguration(pieces)
+            )
         }
 
-        pieceDurations = clipAccumulatedDurations
-        return (pieceURLs, pieceDurations)
+        if hardwareAvailable {
+            do {
+                return try await encodePass(hardware: true)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch ProcessError.cancelled {
+                throw ProcessError.cancelled
+            } catch {
+                onProgress(ExportProgress(
+                    fractionCompleted: 0.04, stageDescription: "Retrying normalization with software encoder…",
+                    currentSegment: 1, totalSegments: totalItems
+                ))
+                return try await encodePass(hardware: false)
+            }
+        }
+        return try await encodePass(hardware: false)
+    }
+
+    // MARK: - Verification
+
+    private static func hasDifferentCodecConfiguration(_ pieces: [PreparedPiece]) -> Bool {
+        guard let first = pieces.first?.info else { return false }
+        return pieces.dropFirst().contains { piece in
+            piece.info.primaryVideo?.extradataHash != first.primaryVideo?.extradataHash
+                || piece.info.primaryVideo?.profile != first.primaryVideo?.profile
+                || piece.info.audioStreams.map(\.extradataHash) != first.audioStreams.map(\.extradataHash)
+        }
+    }
+
+    private func verifyPreparedStreams(_ pieces: [PreparedPiece], isAudioOnly: Bool) throws {
+        guard let reference = pieces.first?.info else {
+            throw StreamCopyExportError.verificationFailed("No streams to concatenate.")
+        }
+        for piece in pieces {
+            guard Self.hasCanonicalStreamLayout(piece.info, audioCount: reference.audioStreams.count, isAudioOnly: isAudioOnly),
+                  piece.info.duration.isValidNumeric, piece.info.duration > .zero else {
+                throw StreamCopyExportError.verificationFailed("A prepared clip has a mismatched stream layout or invalid duration.")
+            }
+            try verifyStreamParameters(piece.info, against: reference, isAudioOnly: isAudioOnly)
+            if piece.info.primaryVideo?.timeBase.doubleValue != reference.primaryVideo?.timeBase.doubleValue
+                || piece.info.audioStreams.map({ $0.timeBase?.doubleValue }) != reference.audioStreams.map({ $0.timeBase?.doubleValue }) {
+                throw StreamCopyExportError.verificationFailed("Prepared clips have mismatched stream time bases. Use Normalize & Encode.")
+            }
+        }
+    }
+
+    private func verifyStreamParameters(_ info: MediaInfo, against reference: MediaInfo, isAudioOnly: Bool) throws {
+        if !isAudioOnly {
+            guard let video = info.primaryVideo, let expected = reference.primaryVideo,
+                  info.videoStreams.count == 1,
+                  video.codecName == expected.codecName,
+                  video.width == expected.width, video.height == expected.height,
+                  video.pixelFormat == expected.pixelFormat, video.bitDepth == expected.bitDepth,
+                  (video.rotationDegrees - expected.rotationDegrees) % 360 == 0,
+                  video.hdrFormat == expected.hdrFormat,
+                  video.dolbyVisionConfiguration == expected.dolbyVisionConfiguration,
+                  ExportVerifier.hdrIssues(source: expected, output: video, container: info.containerExtension).isEmpty else {
+                throw StreamCopyExportError.verificationFailed("Compilation video parameters differ from the prepared streams.")
+            }
+        } else if !info.videoStreams.isEmpty {
+            throw StreamCopyExportError.verificationFailed("Audio compilation unexpectedly contains video.")
+        }
+        guard info.audioStreams.count == reference.audioStreams.count else {
+            throw StreamCopyExportError.verificationFailed("Compilation audio track count differs from the prepared streams.")
+        }
+        for (audio, expected) in zip(info.audioStreams, reference.audioStreams) {
+            let needsMatchingConfig = ["aac", "alac", "opus", "vorbis"].contains(audio.codecName.lowercased())
+            guard audio.codecName == expected.codecName,
+                  audio.channels == expected.channels,
+                  audio.sampleRate == expected.sampleRate,
+                  audio.channelLayout == expected.channelLayout,
+                  audio.bitDepth == expected.bitDepth,
+                  audio.sampleFormat == expected.sampleFormat,
+                  audio.profile == expected.profile,
+                  !needsMatchingConfig || audio.extradataHash == expected.extradataHash else {
+                throw StreamCopyExportError.verificationFailed("Compilation audio parameters differ from the prepared streams. Use Normalize & Encode.")
+            }
+        }
+    }
+
+    private func verifyNormalizedFormat(_ info: MediaInfo, plan: CompilationExportPlan) throws {
+        guard let video = info.primaryVideo, video.width == plan.resolvedTargetWidth,
+              video.height == plan.resolvedTargetHeight,
+              video.codecName == plan.normalization.codec.rawValue,
+              video.pixelFormat == "yuv420p", video.bitDepth == 8,
+              video.rotationDegrees == 0,
+              video.hdrFormat == .sdr, video.dolbyVisionConfiguration == nil,
+              video.colorSpace == "bt709", video.colorTransfer == "bt709",
+              video.colorPrimaries == "bt709", video.colorRange == "tv" else {
+            throw StreamCopyExportError.verificationFailed("Normalized video does not match the requested 8-bit SDR BT.709 format.")
+        }
+        guard info.audioStreams.count == 1, let audio = info.primaryAudio,
+              audio.codecName == "aac", audio.sampleRate == 48_000, audio.channels == 2 else {
+            throw StreamCopyExportError.verificationFailed("Normalized audio does not match the requested AAC stereo format.")
+        }
+    }
+
+    private func verifyNormalizedPieceDuration(_ info: MediaInfo, expected: CMTime, fps: Double, clipName: String) throws {
+        let wanted = expected.seconds
+        let frameTolerance = max(0.05, 2 / fps + 0.005)
+        let containerTolerance = max(frameTolerance, 4 / fps + 0.03)
+        guard wanted > 0, info.duration.isValidNumeric,
+              abs(info.duration.seconds - wanted) <= containerTolerance,
+              let videoDuration = info.primaryVideo?.duration,
+              videoDuration.isValidNumeric, videoDuration > .zero,
+              abs(videoDuration.seconds - wanted) <= frameTolerance,
+              let audioDuration = info.primaryAudio?.duration,
+              audioDuration.isValidNumeric, audioDuration > .zero,
+              abs(audioDuration.seconds - wanted) <= containerTolerance else {
+            throw StreamCopyExportError.verificationFailed(
+                String(format: "Normalized clip “%@” duration differs from the requested range (%.3fs expected, %.3fs produced).", clipName, wanted, info.duration.seconds)
+            )
+        }
+    }
+
+    private func verifyFinalDuration(_ info: MediaInfo, prepared: PreparedCompilation) throws {
+        let expected = prepared.pieces.reduce(0.0) { $0 + $1.info.duration.seconds }
+        let fps = max(1.0, info.primaryVideo?.nominalFPS ?? 25.0)
+        let packetDuration = info.audioStreams.map(\.packetDurationEstimate).max() ?? 0
+        let tolerance = max(0.1, 2 / fps) + Double(prepared.pieces.count) * max(0.005, packetDuration)
+        guard expected > 0, info.duration.isValidNumeric, info.duration > .zero,
+              abs(info.duration.seconds - expected) <= tolerance else {
+            throw StreamCopyExportError.verificationFailed(
+                String(format: "Compilation duration mismatch (expected %.3fs, got %.3fs).", expected, info.duration.seconds)
+            )
+        }
+
+        // The concat demuxer offsets each piece by the preceding container
+        // duration. Account for shorter/later streams in the last piece instead
+        // of rejecting source material with intentionally differing track ends.
+        guard let last = prepared.pieces.last else { return }
+        let priorDuration = expected - last.info.duration.seconds
+        func verifyTrack(_ actual: CMTime?, lastDuration: CMTime?, label: String) throws {
+            guard let actual, let lastDuration, actual.isValidNumeric, lastDuration.isValidNumeric,
+                  actual > .zero, lastDuration > .zero else { return }
+            let expectedTrack = priorDuration + lastDuration.seconds
+            if abs(actual.seconds - expectedTrack) > tolerance {
+                throw StreamCopyExportError.verificationFailed(
+                    String(format: "Compilation %@ duration mismatch (expected %.3fs, got %.3fs).", label, expectedTrack, actual.seconds)
+                )
+            }
+        }
+        try verifyTrack(info.primaryVideo?.duration, lastDuration: last.info.primaryVideo?.duration, label: "video")
+        for (index, audio) in info.audioStreams.enumerated() {
+            let lastAudio = last.info.audioStreams[index]
+            try verifyTrack(audio.duration, lastDuration: lastAudio.duration, label: "audio #\(index + 1)")
+        }
     }
 
     // MARK: - Final Concatenation & Chapters
 
     private func finalizeConcatenation(
-        pieceURLs: [URL],
+        prepared: PreparedCompilation,
         pieceDurations: [Double],
         plan: CompilationExportPlan,
         ffmpeg: URL,
         tempDir: URL,
         containerExtension ext: String,
         isAudioOnly: Bool,
-        preserveHDRFromReference: Bool,
         onProgress: @escaping @Sendable (ExportProgress) -> Void
     ) async throws -> URL {
         let chaptersURL: URL?
         if plan.chapterMode != .none {
-            let entries = Self.buildChapterEntries(
-                for: plan.clips,
-                pieceDurations: pieceDurations,
-                mode: plan.chapterMode
-            )
+            let entries = Self.buildChapterEntries(for: plan.clips, pieceDurations: pieceDurations, mode: plan.chapterMode)
             if !entries.isEmpty {
                 let metaURL = tempDir.appendingPathComponent("chapters.txt")
-                let text = Self.buildFFMetadataChapters(entries: entries)
-                try text.write(to: metaURL, atomically: true, encoding: .utf8)
+                try Self.buildFFMetadataChapters(entries: entries).write(to: metaURL, atomically: true, encoding: .utf8)
                 chaptersURL = metaURL
             } else {
                 chaptersURL = nil
@@ -819,61 +1003,95 @@ public final class CompilationExporter: Sendable {
             chaptersURL = nil
         }
 
+        if prepared.pieces.count == 1, let piece = prepared.pieces.first,
+           chaptersURL == nil, piece.info.chapters.isEmpty,
+           piece.url.pathExtension.lowercased() == ext,
+           piece.url.deletingLastPathComponent() == tempDir {
+            return piece.url
+        }
+
         let tempFinalURL = tempDir.appendingPathComponent("compilation.\(ext)")
-
-        if pieceURLs.count == 1 && chaptersURL == nil && pieceURLs[0].path.hasPrefix(tempDir.path) {
-            return pieceURLs[0]
-        }
-
-        for pieceURL in pieceURLs {
-            guard FileManager.default.fileExists(atPath: pieceURL.path) else {
-                throw StreamCopyExportError.invalidPlan("Prepared clip “\(pieceURL.lastPathComponent)” is missing or unavailable.")
-            }
-        }
-
         let concatListURL = tempDir.appendingPathComponent("concat.txt")
-        let concatContent = pieceURLs
-            .map { "file '\(FFmpegConcatEscaper.escapePath($0.path))'" }
+        let concatContent = prepared.pieces
+            .map { "file '\(FFmpegConcatEscaper.escapePath($0.url.path))'" }
             .joined(separator: "\n") + "\n"
         try concatContent.write(to: concatListURL, atomically: true, encoding: .utf8)
 
         onProgress(ExportProgress(
-            fractionCompleted: 0.85,
-            stageDescription: "Assembling \(pieceURLs.count) piece(s)…",
-            currentSegment: plan.clips.count,
-            totalSegments: plan.clips.count
+            fractionCompleted: 0.85, stageDescription: "Assembling \(prepared.pieces.count) piece(s)…",
+            currentSegment: plan.clips.count, totalSegments: plan.clips.count
         ))
 
-        let totalUs = max(1.0, plan.totalDuration.seconds * 1_000_000.0)
+        // Check the actual inputs after notifying the UI, which may take a
+        // noticeable amount of time, and again after reading them.
+        func verifyPiecesExist() throws {
+            for piece in prepared.pieces {
+                guard FileManager.default.fileExists(atPath: piece.url.path),
+                      piece.info.fileIdentity.map({ CacheFileIdentity.compute(for: piece.url) == $0 }) ?? true else {
+                    throw StreamCopyExportError.verificationFailed("Prepared clip “\(piece.url.lastPathComponent)” is missing or changed.")
+                }
+            }
+        }
+        try verifyPiecesExist()
+        let totalUs = max(1.0, pieceDurations.reduce(0, +) * 1_000_000.0)
         let tracker = FFmpegProgressParser()
-        let anyStripMetadata = plan.clips.contains { $0.session?.stripMetadata == true }
         let args = Self.concatCompilationArguments(
-            concatListURL: concatListURL,
-            chaptersMetadataURL: chaptersURL,
-            outputURL: tempFinalURL,
-            containerExtension: ext,
-            sourceVideo: preserveHDRFromReference ? plan.clips.first?.mediaInfo?.primaryVideo : nil,
-            isAudioOnly: isAudioOnly,
-            stripMetadata: anyStripMetadata
+            concatListURL: concatListURL, chaptersMetadataURL: chaptersURL,
+            outputURL: tempFinalURL, containerExtension: ext,
+            sourceVideo: prepared.pieces.first?.info.primaryVideo,
+            sourceAudio: prepared.pieces.first?.info.audioStreams ?? [], isAudioOnly: isAudioOnly,
+            stripMetadata: plan.clips.contains { $0.session?.stripMetadata == true }
         )
-
         _ = try await runner.run(executableURL: ffmpeg, arguments: args, captureStdout: false) { line in
             if let progress = tracker.parseLine(
-                line,
-                durationMicros: totalUs,
-                baseFraction: 0.85,
-                sliceFraction: 0.10,
-                stage: "Assembling compilation…",
-                current: plan.clips.count,
-                total: plan.clips.count
+                line, durationMicros: totalUs, baseFraction: 0.85, sliceFraction: 0.10,
+                stage: "Assembling compilation…", current: plan.clips.count, total: plan.clips.count
             ) {
                 onProgress(progress)
             }
         }
+        try verifyPiecesExist()
         return tempFinalURL
     }
 
     // MARK: - Encoder Detection Helpers
+
+    private static func inputColorDescription(_ video: VideoStreamInfo?) -> (primaries: String, transfer: String, matrix: String, range: String) {
+        let pixelFormat = video?.pixelFormat ?? ""
+        let isRGB = ["rgb", "bgr", "gbr", "argb", "abgr"].contains { pixelFormat.hasPrefix($0) }
+        func known(_ value: String?, fallback: String) -> String {
+            guard let value, !["unknown", "unspecified", "reserved"].contains(value.lowercased()) else {
+                return fallback
+            }
+            return value
+        }
+        let unspecifiedRange = video?.colorRange == nil || video?.colorRange == "unknown"
+        let fullRange = video?.colorRange == "pc" || video?.colorRange == "jpeg"
+            || (unspecifiedRange && (isRGB || pixelFormat.hasPrefix("yuvj")))
+        let range = fullRange ? "full" : "limited"
+        switch video?.hdrFormat ?? .sdr {
+        case .hdr10:
+            return ("bt2020", "smpte2084", known(video?.colorSpace, fallback: "bt2020nc"), range)
+        case .hlg:
+            return ("bt2020", "arib-std-b67", known(video?.colorSpace, fallback: "bt2020nc"), range)
+        case .dolbyVision:
+            let transfer = video?.dolbyVisionConfiguration?.compatibilityID == 4 ? "arib-std-b67" : "smpte2084"
+            return ("bt2020", transfer, known(video?.colorSpace, fallback: "bt2020nc"), range)
+        case .sdr:
+            return (
+                known(video?.colorPrimaries, fallback: "bt709"),
+                known(video?.colorTransfer, fallback: isRGB ? "iec61966-2-1" : "bt709"),
+                known(video?.colorSpace, fallback: isRGB ? "gbr" : "bt709"),
+                range
+            )
+        }
+    }
+
+    private func supportsColorAwareScale(ffmpeg: URL) async throws -> Bool {
+        let output = try await runner.run(executableURL: ffmpeg, arguments: ["-hide_banner", "-h", "filter=scale"])
+        let help = String(decoding: output.stdout, as: UTF8.self) + output.stderr
+        return help.contains("out_primaries") && help.contains("out_transfer") && help.contains("perceptual")
+    }
 
     private func isEncoderAvailable(name: String, ffmpeg: URL) async -> Bool {
         let key = "\(ffmpeg.path)|\(name)"

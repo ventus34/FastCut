@@ -131,7 +131,16 @@ final class CompilationTests {
         let clip1 = makeMockClip(name: "a.mp4", width: 1920, height: 1080, fps: 30, durationSec: 10, fileSize: 10_000)
         var s2 = EditSession(sourceURL: tempDir.appendingPathComponent("b.mp4"), duration: t(10))
         s2.removeRange(CMTimeRange(start: t(5), end: t(10)))
-        let clip2 = makeMockClip(name: "b.mp4", width: 1920, height: 1080, fps: 30, durationSec: 10, fileSize: 10_000, session: s2)
+        var clip2 = makeMockClip(name: "b.mp4", width: 1920, height: 1080, fps: 30, durationSec: 10, fileSize: 10_000, session: s2)
+        let pending = CompilationPlanner.makePlan(
+            clips: [clip1, clip2], outputURL: tempDir.appendingPathComponent("out.mp4"),
+            exportMode: .streamCopy, ffmpegAvailable: true
+        )
+        #expect(!pending.canExportStreamCopy)
+        clip2.keyframeIndex = KeyframeIndex(
+            points: [AccessPoint(pts: .zero), AccessPoint(pts: t(5))],
+            timeBase: Rational(numerator: 1, denominator: 90_000)
+        )
 
         let okPlan = CompilationPlanner.makePlan(
             clips: [clip1, clip2],
@@ -311,7 +320,8 @@ final class CompilationTests {
         // Clip B: keep [0..2] and [4..6] (4s total)
         var sessionB = EditSession(sourceURL: clipBURL, duration: infoB.duration, startTime: infoB.startTime)
         sessionB.removeRange(CMTimeRange(start: t(2), end: t(4)))
-        let clipB = CompilationClip(url: clipBURL, isIncluded: true, mediaInfo: infoB, session: sessionB)
+        let indexB = try await KeyframeIndex.build(for: clipBURL, mediaInfo: infoB, runner: runner, ffprobeURL: ffprobe)
+        let clipB = CompilationClip(url: clipBURL, isIncluded: true, mediaInfo: infoB, keyframeIndex: indexB, session: sessionB)
 
         let outputURL = tempDir.appendingPathComponent("vacation_streamcopy.mp4")
         let plan = CompilationPlanner.makePlan(
@@ -509,12 +519,13 @@ final class CompilationTests {
         let infoB = try await probe.probe(url: b, includeAudioPackets: false)
         var sB = EditSession(sourceURL: b, duration: infoB.duration, startTime: .zero)
         sB.removeRange(CMTimeRange(start: t(2), end: infoB.duration))
+        let indexB = try await KeyframeIndex.build(for: b, mediaInfo: infoB, runner: runner, ffprobeURL: ffprobe)
 
         let out = tempDir.appendingPathComponent("tb_out.mp4")
         let plan = CompilationPlanner.makePlan(
             clips: [
                 CompilationClip(url: a, mediaInfo: infoA),
-                CompilationClip(url: b, mediaInfo: infoB, session: sB)
+                CompilationClip(url: b, mediaInfo: infoB, keyframeIndex: indexB, session: sB)
             ],
             outputURL: out,
             exportMode: .streamCopy,
@@ -596,12 +607,13 @@ final class CompilationTests {
         let infoB = try await probe.probe(url: b, includeAudioPackets: false)
         var sB = EditSession(sourceURL: b, duration: infoB.duration, startTime: .zero)
         sB.removeRange(CMTimeRange(start: t(2), end: infoB.duration))
+        let indexB = try await KeyframeIndex.build(for: b, mediaInfo: infoB, runner: runner, ffprobeURL: ffprobe)
 
         let out = tempDir.appendingPathComponent("q_out.mp4")
         let plan = CompilationPlanner.makePlan(
             clips: [
                 CompilationClip(url: a, mediaInfo: infoA),
-                CompilationClip(url: b, mediaInfo: infoB, session: sB)
+                CompilationClip(url: b, mediaInfo: infoB, keyframeIndex: indexB, session: sB)
             ],
             outputURL: out,
             exportMode: .streamCopy,

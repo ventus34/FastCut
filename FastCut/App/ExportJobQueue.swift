@@ -1054,13 +1054,36 @@ public final class ExportJobQueue {
             }
             let info = try await mediaProbe.probe(url: url, includeAudioPackets: false)
             let session = clipDesc.toEditSession(resolvedURL: url, fallbackDuration: info.duration)
-            clips.append(CompilationClip(
+            if let audio = session.externalAudioURL {
+                try checkFileAvailable(url: audio, role: "External compilation audio")
+                if !allowModifiedSource, let expected = clipDesc.externalAudioIdentity,
+                   CacheFileIdentity.compute(for: audio) != expected {
+                    throw PreflightError.validationFailed(
+                        "External audio “\(audio.lastPathComponent)” changed since this job was queued.",
+                        reason: .sourceModified
+                    )
+                }
+            }
+            var clip = CompilationClip(
                 url: url,
                 isIncluded: true,
                 mediaInfo: info,
                 session: session,
                 recordedDate: clipDesc.recordedDate ?? info.metadata.creationDate
-            ))
+            )
+            if descriptor.exportMode == .streamCopy && clip.requiresKeyframeIndex {
+                if let diskCache, let cached = await diskCache.loadKeyframeIndex(for: url, mediaInfo: info),
+                   cached.isVerifiedForExport, cached.isComplete, !cached.isEmpty {
+                    clip.keyframeIndex = cached
+                } else {
+                    let index = try await KeyframeIndex.build(for: url, mediaInfo: info)
+                    clip.keyframeIndex = index
+                    if let diskCache, index.isComplete, index.isVerifiedForExport {
+                        await diskCache.storeKeyframeIndex(index, for: url, mediaInfo: info)
+                    }
+                }
+            }
+            clips.append(clip)
         }
 
         var outputURL = URL(fileURLWithPath: descriptor.outputPath)
@@ -1083,7 +1106,8 @@ public final class ExportJobQueue {
             exportMode: descriptor.exportMode,
             chapterMode: descriptor.chapterMode,
             normalization: descriptor.normalization,
-            ffmpegAvailable: true
+            ffmpegAvailable: true,
+            additionalProtectedInputURLs: (descriptor.protectedInputPaths ?? []).map { URL(fileURLWithPath: $0) }
         )
         if !plan.canExport {
             let reason = plan.generalBlockingIssues.first

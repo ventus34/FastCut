@@ -332,6 +332,10 @@ public struct KeyframeIndex: Equatable, Sendable {
         guard let video = mediaInfo.primaryVideo else {
             return KeyframeIndex(points: [], timeBase: Rational(numerator: 1, denominator: 90_000), isComplete: true)
         }
+        let before = CacheFileIdentity.compute(for: url)
+        if let expected = mediaInfo.fileIdentity, before != expected {
+            throw MediaProbeError.sourceChanged(url.path)
+        }
 
         let args = [
             "-v", "error",
@@ -352,6 +356,9 @@ public struct KeyframeIndex: Equatable, Sendable {
         }
         let parsed = parser.finish()
         let identity = CacheFileIdentity.compute(for: url)
+        if let before, identity != before {
+            throw MediaProbeError.sourceChanged(url.path)
+        }
         return KeyframeIndex(
             points: parsed.points,
             timeBase: parsed.timeBase,

@@ -82,6 +82,16 @@ public struct ProjectFileReference: Codable, Equatable, Sendable {
         )
     }
 
+    /// Keep a missing file's original identity when moving the project document.
+    func rebased(relativeTo projectURL: URL) -> ProjectFileReference {
+        let target = URL(fileURLWithPath: absolutePath)
+        return ProjectFileReference(
+            relativePath: Self.computeRelativePath(from: projectURL.deletingLastPathComponent(), to: target),
+            absolutePath: absolutePath, fileSize: fileSize,
+            modificationTimeInterval: modificationTimeInterval
+        )
+    }
+
     private func verifyAttributes(at url: URL) -> ProjectFileResolution {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else {
             return .available(url)
@@ -416,8 +426,7 @@ public struct FastCutProject: Codable, Equatable, Sendable {
                     orderIndices = nil
                 }
             } else if clip.originalDuration > .zero {
-                let start = clip.mediaInfo?.startTime ?? .zero
-                let seg = VideoSegment(sourceRange: CMTimeRange(start: start, duration: clip.originalDuration))
+                let seg = VideoSegment(sourceRange: CMTimeRange(start: .zero, duration: clip.originalDuration))
                 segments = [SavedSegmentDTO(seg)]
                 orderIndices = nil
             } else {
@@ -426,9 +435,16 @@ public struct FastCutProject: Codable, Equatable, Sendable {
             }
             let sourceRef: ProjectFileReference
             if clip.isMissing, let offlineRef = clip.offlineSourceReference {
-                sourceRef = offlineRef
+                sourceRef = offlineRef.rebased(relativeTo: projectURL)
             } else {
                 sourceRef = ProjectFileReference.make(for: clip.url, relativeTo: projectURL)
+            }
+            func trackReference(_ url: URL?, offline: ProjectFileReference?) -> ProjectFileReference? {
+                guard let url else { return nil }
+                if let offline, URL(fileURLWithPath: offline.absolutePath).standardizedFileURL == url.standardizedFileURL {
+                    return offline.rebased(relativeTo: projectURL)
+                }
+                return ProjectFileReference.make(for: url, relativeTo: projectURL)
             }
             return CompilationClipProjectDTO(
                 source: sourceRef,
@@ -445,9 +461,9 @@ public struct FastCutProject: Codable, Equatable, Sendable {
                 rotationDeltaDegrees: session?.rotationDeltaDegrees ?? 0,
                 stripMetadata: session?.stripMetadata ?? false,
                 hasExplicitSegments: session != nil,
-                externalAudio: session?.externalAudioURL.map { ProjectFileReference.make(for: $0, relativeTo: projectURL) },
+                externalAudio: trackReference(session?.externalAudioURL, offline: clip.offlineExternalAudioReference),
                 replaceSourceAudioWithExternal: session?.replaceSourceAudioWithExternal,
-                externalSubtitle: session?.externalSubtitleURL.map { ProjectFileReference.make(for: $0, relativeTo: projectURL) }
+                externalSubtitle: trackReference(session?.externalSubtitleURL, offline: clip.offlineExternalSubtitleReference)
             )
         }
 
@@ -455,7 +471,7 @@ public struct FastCutProject: Codable, Equatable, Sendable {
         let clampedActiveIdx = clips.isEmpty ? 0 : min(max(0, activeIdx), clips.count - 1)
         let activeClip = clips.isEmpty ? nil : clips[clampedActiveIdx]
         let activeSession = activeClip?.session ?? activeClip.map {
-            EditSession(sourceURL: $0.url, duration: $0.originalDuration, startTime: $0.mediaInfo?.startTime ?? .zero)
+            EditSession(sourceURL: $0.url, duration: $0.originalDuration)
         } ?? EditSession(sourceURL: projectURL, duration: .zero)
 
         let compDTO = CompilationProjectDTO(
@@ -490,7 +506,9 @@ public struct FastCutProject: Codable, Equatable, Sendable {
         resolvedExternalAudioURL: URL? = nil,
         resolvedExternalSubtitleURL: URL? = nil,
         isMissing: Bool = false,
-        offlineSourceReference: ProjectFileReference? = nil
+        offlineSourceReference: ProjectFileReference? = nil,
+        offlineExternalAudioReference: ProjectFileReference? = nil,
+        offlineExternalSubtitleReference: ProjectFileReference? = nil
     ) -> CompilationClip {
         let start = dto.sourceStart.cmTime
         let duration = dto.sourceDuration.cmTime
@@ -514,18 +532,25 @@ public struct FastCutProject: Codable, Equatable, Sendable {
         session.includeCompatibleSubtitles = dto.includeCompatibleSubtitles
         session.rotationDeltaDegrees = EditSession.normalizeRotation(dto.rotationDeltaDegrees)
         session.stripMetadata = dto.stripMetadata
-        session.externalAudioURL = resolvedExternalAudioURL
-        session.replaceSourceAudioWithExternal = resolvedExternalAudioURL != nil && (dto.replaceSourceAudioWithExternal ?? false)
-        session.externalSubtitleURL = resolvedExternalSubtitleURL
+        session.externalAudioURL = resolvedExternalAudioURL ?? dto.externalAudio.map {
+            URL(fileURLWithPath: $0.absolutePath).standardizedFileURL
+        }
+        session.replaceSourceAudioWithExternal = session.externalAudioURL != nil && (dto.replaceSourceAudioWithExternal ?? false)
+        session.externalSubtitleURL = resolvedExternalSubtitleURL ?? dto.externalSubtitle.map {
+            URL(fileURLWithPath: $0.absolutePath).standardizedFileURL
+        }
         return CompilationClip(
             url: resolvedURL,
             isIncluded: dto.isIncluded,
             probeError: isMissing ? "Source file unavailable (offline)" : nil,
-            session: duration > .zero ? session : nil,
+            session: duration > .zero || dto.hasExplicitSegments == true
+                || session.externalAudioURL != nil || session.externalSubtitleURL != nil ? session : nil,
             playheadTime: dto.playheadTime.cmTime,
             recordedDate: isMissing ? nil : FolderScanner.fallbackFileDate(for: resolvedURL),
             isMissing: isMissing,
-            offlineSourceReference: offlineSourceReference
+            offlineSourceReference: offlineSourceReference,
+            offlineExternalAudioReference: offlineExternalAudioReference,
+            offlineExternalSubtitleReference: offlineExternalSubtitleReference
         )
     }
 
