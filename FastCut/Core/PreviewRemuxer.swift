@@ -36,10 +36,10 @@ public final class PreviewRemuxer: Sendable {
         if let v = info.primaryVideo, (v.codecName.lowercased() == "hevc" || v.codecName.lowercased() == "h265") {
             args += ["-tag:v", "hvc1"]
         }
-        args.append(tempURL.path)
+        args += ["-progress", "pipe:1", "-nostats", tempURL.path]
 
         do {
-            _ = try await runner.run(executableURL: ffmpeg, arguments: args)
+            _ = try await runner.run(executableURL: ffmpeg, arguments: args, captureStdout: false)
             return tempURL
         } catch {
             try? FileManager.default.removeItem(at: tempURL)

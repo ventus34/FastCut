@@ -195,6 +195,35 @@ public struct KeyframeIndex: Equatable, Sendable {
         points.contains { $0.safety == .openGOPWithLeadingFrames }
     }
 
+    /// Only the visible access points that are far enough apart to draw.
+    /// Dense runs of points are skipped using their sorted timestamps.
+    func pointsForDisplay(in range: CMTimeRange, minimumSpacing: CMTime) -> [AccessPoint] {
+        guard !points.isEmpty, range.isValid, range.duration > .zero else { return [] }
+
+        func firstIndex(atOrAfter time: CMTime, startingAt start: Int) -> Int {
+            var low = start
+            var high = points.count
+            while low < high {
+                let mid = low + (high - low) / 2
+                if points[mid].pts < time { low = mid + 1 } else { high = mid }
+            }
+            return low
+        }
+
+        var index = firstIndex(atOrAfter: range.start, startingAt: 0)
+        var visible: [AccessPoint] = []
+        while index < points.count, points[index].pts <= range.end {
+            let point = points[index]
+            visible.append(point)
+            let nextTime = CMTimeAdd(point.pts, minimumSpacing)
+            index += 1
+            if index < points.count, points[index].pts < nextTime {
+                index = firstIndex(atOrAfter: nextTime, startingAt: index)
+            }
+        }
+        return visible
+    }
+
     public func accessPoint(near time: CMTime, tolerance: CMTime = .fastCutTolerance) -> AccessPoint? {
         guard let candidate = nearestAtOrBefore(time, tolerance: tolerance) else { return nil }
         return candidate.pts.isApproximatelyEqual(to: time, tolerance: tolerance) ? candidate : nil

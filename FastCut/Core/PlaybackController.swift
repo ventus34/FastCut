@@ -69,6 +69,7 @@ public final class PlaybackController {
     public var onPreviewTimeChanged: ((CMTime) -> Void)?
     public var onAuditionEnded: (() -> Void)?
     public var onProgramEnded: (() -> Void)?
+    public var onDecodeWarning: ((String) -> Void)?
 
     private enum JoinLoopPhase {
         case left
@@ -102,6 +103,15 @@ public final class PlaybackController {
     }
 
     private func wireContinuousEngineCallbacks() {
+        continuousEngine.onStatusChanged = { [weak self] status in
+            guard let self, self.backendKind == .ffmpegContinuous else { return }
+            self.status = status
+            if case .failed = status { self.isPlaying = false }
+        }
+        continuousEngine.onDecodeWarning = { [weak self] message in
+            guard let self, self.backendKind == .ffmpegContinuous else { return }
+            self.onDecodeWarning?(message)
+        }
         continuousEngine.onTimeUpdate = { [weak self] time in
             guard let self, self.backendKind == .ffmpegContinuous else { return }
             self.currentTime = time
@@ -351,6 +361,7 @@ public final class PlaybackController {
                 guard !Task.isCancelled else { return }
                 self.avPlayerSubtitleCues = []
                 self.activeSubtitleText = nil
+                self.onDecodeWarning?("Could not load subtitles: \(error.localizedDescription)")
             }
         }
     }
@@ -533,11 +544,17 @@ public final class PlaybackController {
         selectedPreviewAudioIndex = index
     }
 
-    public func seek(to time: CMTime, exact: Bool = true) {
-        seek(to: time, exact: exact, updatingProgramIndex: true)
+    public func seek(to time: CMTime, exact: Bool = true, coalescing: Bool = false) {
+        seek(to: time, exact: exact, updatingProgramIndex: true, coalescing: coalescing)
     }
 
-    private func seek(to time: CMTime, exact: Bool, updatingProgramIndex: Bool) {
+    public func finishPendingScrub() {
+        if backendKind == .ffmpegContinuous {
+            continuousEngine.finishPendingSeek()
+        }
+    }
+
+    private func seek(to time: CMTime, exact: Bool, updatingProgramIndex: Bool, coalescing: Bool = false) {
         guard time.isValidNumeric else { return }
         let clamped = clampToDuration(time)
         currentTime = clamped
@@ -549,7 +566,11 @@ public final class PlaybackController {
         }
 
         if backendKind == .ffmpegContinuous {
-            continuousEngine.seek(to: clamped, exact: exact)
+            if coalescing {
+                continuousEngine.scrub(to: clamped)
+            } else {
+                continuousEngine.seek(to: clamped, exact: exact)
+            }
             activeSubtitleText = continuousEngine.activeSubtitleText
             return
         }

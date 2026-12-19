@@ -33,7 +33,8 @@ public final class FramePreviewExtractor: Sendable {
         }
         let output = try await runner.run(
             executableURL: ffmpeg,
-            arguments: Self.arguments(for: url, at: time)
+            arguments: Self.arguments(for: url, at: time),
+            timeout: 60
         )
         return output.stdout
     }

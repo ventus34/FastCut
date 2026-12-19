@@ -2,8 +2,8 @@ import CoreMedia
 import Foundation
 
 public struct EditSession: Equatable, Sendable {
-    public let sourceURL: URL
-    public let sourceRange: CMTimeRange
+    public private(set) var sourceURL: URL
+    public private(set) var sourceRange: CMTimeRange
     public var segments: [VideoSegment]
     public var segmentOrder: [UUID]? = nil
     public var markA: CMTime?
@@ -70,23 +70,26 @@ public struct EditSession: Equatable, Sendable {
         return orderedIds != chronoIds
     }
 
+    func rebindingSourceURL(to url: URL) -> EditSession {
+        var updated = self
+        updated.sourceURL = url
+        return updated
+    }
+
     func withSourceDuration(_ duration: CMTime) -> EditSession {
         guard duration.isValidNumeric, duration > .zero, duration != sourceRange.duration else { return self }
-        var updated = EditSession(sourceURL: sourceURL, duration: duration, startTime: sourceRange.start)
+        var updated = self
+        updated.sourceRange = CMTimeRange(start: sourceRange.start, duration: duration)
         if hasEdits {
             updated.segments = Self.normalize(segments, within: updated.sourceRange, mergeAdjacent: false)
+        } else if let segment = segments.first {
+            updated.segments = [VideoSegment(id: segment.id, sourceRange: updated.sourceRange, label: segment.label)]
+        } else {
+            updated.segments = [VideoSegment(sourceRange: updated.sourceRange)]
         }
-        updated.segmentOrder = segmentOrder
         updated.reconcileSegmentOrder()
         updated.markA = markA?.clamped(to: updated.sourceRange)
         updated.markB = markB?.clamped(to: updated.sourceRange)
-        updated.selectedAudioStreamIndices = selectedAudioStreamIndices
-        updated.includeCompatibleSubtitles = includeCompatibleSubtitles
-        updated.rotationDeltaDegrees = rotationDeltaDegrees
-        updated.stripMetadata = stripMetadata
-        updated.externalAudioURL = externalAudioURL
-        updated.replaceSourceAudioWithExternal = replaceSourceAudioWithExternal
-        updated.externalSubtitleURL = externalSubtitleURL
         return updated
     }
 

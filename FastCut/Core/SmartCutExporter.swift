@@ -25,11 +25,11 @@ public final class SmartCutExporter: Sendable {
         mediaInfo: MediaInfo,
         keyframeIndex: KeyframeIndex?,
         sourceRange: CMTimeRange,
+        allowOverwrite: Bool = true,
         onProgress: @escaping @Sendable (ExportProgress) -> Void
     ) async throws -> ExportResult {
         guard plan.canExport else {
-            let reason = plan.blockingIssues.first?.message ?? "Smart Cut plan is invalid."
-            throw StreamCopyExportError.invalidPlan(reason)
+            throw StreamCopyExportError.invalidPlan(issue: plan.blockingIssues.first, fallback: "Smart Cut plan is invalid.")
         }
         guard plan.mode == .smartCutExperimental else {
             throw StreamCopyExportError.invalidPlan("SmartCutExporter only handles experimental Smart Cut plans.")
@@ -244,7 +244,7 @@ public final class SmartCutExporter: Sendable {
         let verified = report.verifiedMediaInfo
         let fileSize = report.fileSize
 
-        try OutputFiles.publish(tempFinalURL, to: plan.outputURL, protecting: [plan.sourceURL])
+        try OutputFiles.publish(tempFinalURL, to: plan.outputURL, protecting: [plan.sourceURL], allowOverwrite: allowOverwrite)
 
         onProgress(ExportProgress(
             fractionCompleted: 1.0,

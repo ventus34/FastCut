@@ -53,7 +53,7 @@ enum AudioMuxerArguments {
         _ = try await runner.run(
             executableURL: ffmpeg,
             arguments: ["-nostdin", "-hide_banner", "-v", "error", "-xerror", "-i", url.path,
-                        "-map", "0:a", "-f", "null", "-"],
+                        "-map", "0:a", "-progress", "pipe:1", "-nostats", "-f", "null", "-"],
             captureStdout: false
         )
     }

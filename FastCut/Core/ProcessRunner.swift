@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct ToolLocator: Sendable {
@@ -72,6 +73,10 @@ public enum ProcessError: Error, LocalizedError, Sendable {
     case executableNotFound(String)
     case launchFailed(String)
     case nonZeroExit(code: Int32, stderr: String)
+    case timedOut(seconds: TimeInterval)
+    case inactive(seconds: TimeInterval)
+    case stdoutLimitExceeded(bytes: Int)
+    case ioFailed(String)
     case cancelled
 
     public var errorDescription: String? {
@@ -87,6 +92,14 @@ public enum ProcessError: Error, LocalizedError, Sendable {
             }
             let lastLine = trimmed.split(whereSeparator: \.isNewline).last.map(String.init) ?? trimmed
             return "Process exited with status \(code): \(lastLine)"
+        case .timedOut(let seconds):
+            return "The process did not finish within \(Int(seconds.rounded(.up))) seconds."
+        case .inactive(let seconds):
+            return "The process made no observable output or file I/O progress for \(Int(seconds.rounded(.up))) seconds."
+        case .stdoutLimitExceeded(let bytes):
+            return "The process produced more than \(ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .memory)) of output."
+        case .ioFailed(let detail):
+            return "Could not read process output: \(detail)"
         case .cancelled:
             return "Operation was cancelled."
         }
@@ -95,268 +108,241 @@ public enum ProcessError: Error, LocalizedError, Sendable {
 
 private final class ProcessExecutionState: @unchecked Sendable {
     private let lock = NSLock()
-    private var process: Process?
-    private var didLaunch = false
-    private var didTerminate = false
-    private var cancelled = false
-    private var resumed = false
-    private var stdoutData = Data()
-    private var stderrTail = Data()
-    private var stdoutLineBuffer = Data()
-    private let captureStdout: Bool
-    private let maxStderrBytes: Int
-    private let onStdoutLine: (@Sendable (String) -> Void)?
-    private let onStdoutChunk: (@Sendable (Data) -> Void)?
+    private var process: ChildProcess?
+    private var failure: ProcessError?
 
-    init(
-        captureStdout: Bool,
-        maxStderrBytes: Int,
-        onStdoutLine: (@Sendable (String) -> Void)?,
-        onStdoutChunk: (@Sendable (Data) -> Void)? = nil
-    ) {
-        self.captureStdout = captureStdout
-        self.maxStderrBytes = max(1024, maxStderrBytes)
-        self.onStdoutLine = onStdoutLine
-        self.onStdoutChunk = onStdoutChunk
+    var error: ProcessError? {
+        lock.withLock { failure }
     }
 
-    func setProcess(_ process: Process) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        self.process = process
-        return cancelled
-    }
-
-    func processDidLaunch() {
-        lock.lock()
-        didLaunch = true
-        let procToKill = (cancelled && !didTerminate) ? process : nil
-        lock.unlock()
-        stop(procToKill)
-    }
-
-    func markTerminated() {
-        lock.lock()
-        didTerminate = true
-        lock.unlock()
-    }
-
-    var hasTerminated: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return didTerminate
-    }
-
-    func markCancelled() {
-        lock.lock()
-        let procToKill = !cancelled && didLaunch && !didTerminate ? process : nil
-        cancelled = true
-        lock.unlock()
-        stop(procToKill)
-    }
-
-    private func stop(_ procToKill: Process?) {
-        guard let procToKill, !hasTerminated else { return }
-        procToKill.terminate()
-        let pid = procToKill.processIdentifier
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5) { [weak self] in
-            guard let self, !self.hasTerminated, pid > 0 else { return }
-            kill(pid, SIGKILL)
+    func attach(_ process: ChildProcess) {
+        let shouldStop = lock.withLock {
+            self.process = process
+            return failure != nil
         }
+        if shouldStop { process.terminate() }
     }
 
-    var isCancelled: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return cancelled
-    }
-
-    func appendStdout(_ chunk: Data) {
-        guard !chunk.isEmpty else { return }
-        if let onStdoutChunk {
-            onStdoutChunk(chunk)
+    func stop(_ error: ProcessError) {
+        let child = lock.withLock {
+            if failure == nil { failure = error }
+            return process
         }
-        var linesToEmit: [String] = []
-
-        lock.lock()
-        if captureStdout {
-            stdoutData.append(chunk)
-        }
-        if onStdoutLine != nil {
-            stdoutLineBuffer.append(chunk)
-            while let newlineRange = stdoutLineBuffer.firstRange(of: Data([0x0A])) {
-                let lineData = stdoutLineBuffer.subdata(in: 0..<newlineRange.lowerBound)
-                stdoutLineBuffer.removeSubrange(0..<newlineRange.upperBound)
-                if let line = String(data: lineData, encoding: .utf8) {
-                    linesToEmit.append(line.trimmingCharacters(in: CharacterSet(charactersIn: "\r")))
-                }
-            }
-        }
-        lock.unlock()
-
-        if let onStdoutLine {
-            for line in linesToEmit {
-                onStdoutLine(line)
-            }
-        }
-    }
-
-    func flushRemainingStdoutLine() {
-        var remainingLine: String?
-        lock.lock()
-        if onStdoutLine != nil, !stdoutLineBuffer.isEmpty {
-            remainingLine = String(data: stdoutLineBuffer, encoding: .utf8)?
-                .trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
-            stdoutLineBuffer.removeAll(keepingCapacity: false)
-        }
-        lock.unlock()
-
-        if let onStdoutLine, let remainingLine, !remainingLine.isEmpty {
-            onStdoutLine(remainingLine)
-        }
-    }
-
-    func appendStderr(_ chunk: Data) {
-        guard !chunk.isEmpty else { return }
-        lock.lock()
-        stderrTail.append(chunk)
-        if stderrTail.count > maxStderrBytes {
-            let excess = stderrTail.count - maxStderrBytes
-            stderrTail.removeFirst(excess)
-        }
-        lock.unlock()
-    }
-
-    func takeResult(exitCode: Int32) -> (shouldResume: Bool, output: ProcessOutput) {
-        lock.lock()
-        defer { lock.unlock() }
-        if resumed {
-            return (false, ProcessOutput(exitCode: exitCode, stdout: Data(), stderr: "", wasCancelled: cancelled))
-        }
-        resumed = true
-        let stderrString = String(data: stderrTail, encoding: .utf8)
-            ?? String(decoding: stderrTail, as: UTF8.self)
-        let output = ProcessOutput(
-            exitCode: exitCode,
-            stdout: stdoutData,
-            stderr: stderrString,
-            wasCancelled: cancelled
-        )
-        return (true, output)
-    }
-
-    func tryClaimResume() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        if resumed { return false }
-        resumed = true
-        return true
+        child?.terminate()
     }
 }
 
 public final class ProcessRunner: Sendable {
     public init() {}
 
+    /// The inactivity deadline applies to a stalled process, even for an export
+    /// that legitimately runs for hours. Short probes can also set a total runtime deadline.
     public func run(
         executableURL: URL,
         arguments: [String],
         currentDirectoryURL: URL? = nil,
         captureStdout: Bool = true,
         maxStderrBytes: Int = 262_144,
+        maxStdoutBytes: Int = 64 * 1024 * 1024,
+        timeout: TimeInterval? = nil,
+        inactivityTimeout: TimeInterval? = 300,
         onStdoutLine: (@Sendable (String) -> Void)? = nil,
         onStdoutChunk: (@Sendable (Data) -> Void)? = nil
     ) async throws -> ProcessOutput {
         try Task.checkCancellation()
-
-        let state = ProcessExecutionState(
-            captureStdout: captureStdout,
-            maxStderrBytes: maxStderrBytes,
-            onStdoutLine: onStdoutLine,
-            onStdoutChunk: onStdoutChunk
-        )
-
+        let state = ProcessExecutionState()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                let process = Process()
-                process.executableURL = executableURL
-                process.arguments = arguments
-                if let currentDirectoryURL {
-                    process.currentDirectoryURL = currentDirectoryURL
-                }
-
-                let stdoutPipe = Pipe()
-                let stderrPipe = Pipe()
-                process.standardOutput = stdoutPipe
-                process.standardError = stderrPipe
-                process.standardInput = FileHandle.nullDevice
-
-                if state.setProcess(process) {
-                    if state.tryClaimResume() {
-                        continuation.resume(throwing: ProcessError.cancelled)
-                    }
-                    return
-                }
-
-                let ioGroup = DispatchGroup()
-                let stdoutHandle = stdoutPipe.fileHandleForReading
-                let stderrHandle = stderrPipe.fileHandleForReading
-
-                process.terminationHandler = { terminatedProcess in
-                    state.markTerminated()
-                    ioGroup.notify(queue: .global(qos: .userInitiated)) {
-                        try? stdoutHandle.close()
-                        try? stderrHandle.close()
-
-                        let (shouldResume, output) = state.takeResult(exitCode: terminatedProcess.terminationStatus)
-                        guard shouldResume else { return }
-
-                        if output.wasCancelled {
-                            continuation.resume(throwing: ProcessError.cancelled)
-                        } else if output.exitCode != 0 {
-                            continuation.resume(throwing: ProcessError.nonZeroExit(code: output.exitCode, stderr: output.stderr))
-                        } else {
-                            continuation.resume(returning: output)
-                        }
-                    }
-                }
-
-                do {
-                    try process.run()
-                } catch {
-                    try? stdoutHandle.close()
-                    try? stderrHandle.close()
-                    if state.tryClaimResume() {
-                        continuation.resume(throwing: ProcessError.launchFailed(error.localizedDescription))
-                    }
-                    return
-                }
-
-                ioGroup.enter()
                 DispatchQueue.global(qos: .userInitiated).async {
                     do {
-                        while let data = try stdoutHandle.read(upToCount: 65_536), !data.isEmpty {
-                            state.appendStdout(data)
-                        }
-                    } catch {}
-                    state.flushRemainingStdoutLine()
-                    ioGroup.leave()
+                        continuation.resume(returning: try Self.execute(
+                            executableURL: executableURL,
+                            arguments: arguments,
+                            currentDirectoryURL: currentDirectoryURL,
+                            captureStdout: captureStdout,
+                            maxStderrBytes: maxStderrBytes,
+                            maxStdoutBytes: maxStdoutBytes,
+                            timeout: timeout,
+                            inactivityTimeout: inactivityTimeout,
+                            onStdoutLine: onStdoutLine,
+                            onStdoutChunk: onStdoutChunk,
+                            state: state
+                        ))
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
                 }
-
-                ioGroup.enter()
-                DispatchQueue.global(qos: .userInitiated).async {
-                    do {
-                        while let data = try stderrHandle.read(upToCount: 65_536), !data.isEmpty {
-                            state.appendStderr(data)
-                        }
-                    } catch {}
-                    ioGroup.leave()
-                }
-
-                state.processDidLaunch()
             }
         } onCancel: {
-            state.markCancelled()
+            state.stop(.cancelled)
         }
+    }
+
+    /// The synchronous encoder capability lookup is used by existing planners.
+    /// It shares the same bounded collection and process ownership as async calls.
+    func runSynchronously(executableURL: URL, arguments: [String], timeout: TimeInterval) throws -> ProcessOutput {
+        try Self.execute(
+            executableURL: executableURL,
+            arguments: arguments,
+            currentDirectoryURL: nil,
+            captureStdout: true,
+            maxStderrBytes: 262_144,
+            maxStdoutBytes: 4 * 1024 * 1024,
+            timeout: timeout,
+            inactivityTimeout: nil,
+            onStdoutLine: nil,
+            onStdoutChunk: nil,
+            state: ProcessExecutionState()
+        )
+    }
+
+    private static func execute(
+        executableURL: URL,
+        arguments: [String],
+        currentDirectoryURL: URL?,
+        captureStdout: Bool,
+        maxStderrBytes: Int,
+        maxStdoutBytes: Int,
+        timeout: TimeInterval?,
+        inactivityTimeout: TimeInterval?,
+        onStdoutLine: (@Sendable (String) -> Void)?,
+        onStdoutChunk: (@Sendable (Data) -> Void)?,
+        state: ProcessExecutionState
+    ) throws -> ProcessOutput {
+        if let error = state.error { throw error }
+        let process = try ChildProcess(
+            executableURL: executableURL, arguments: arguments, currentDirectoryURL: currentDirectoryURL
+        )
+        state.attach(process)
+
+        let clock = SuspendingClock()
+        let started = clock.now
+        var lastActivity = started
+        var lastIOCheck = started
+        var lastFileIO = inactivityTimeout == nil ? nil : process.fileIOActivity()
+        var drainDeadline: SuspendingClock.Instant?
+        let stderrLimit = max(1024, maxStderrBytes)
+        let stdoutLimit = max(1, maxStdoutBytes)
+        let lineLimit = min(stdoutLimit, 4 * 1024 * 1024)
+        var stdout = Data()
+        var stderr = Data()
+        var partialLine = Data()
+
+        func emitLine(_ line: Data) {
+            if let text = String(data: line, encoding: .utf8) {
+                onStdoutLine?(text.trimmingCharacters(in: CharacterSet(charactersIn: "\r")))
+            }
+        }
+
+        func appendStdout(_ chunk: Data) throws {
+            if captureStdout {
+                guard chunk.count <= stdoutLimit - stdout.count else {
+                    throw ProcessError.stdoutLimitExceeded(bytes: stdoutLimit)
+                }
+                stdout.append(chunk)
+            }
+            onStdoutChunk?(chunk)
+            guard onStdoutLine != nil else { return }
+
+            // Scan each chunk once, only retaining the incomplete line between reads.
+            var start = chunk.startIndex
+            while let newline = chunk[start...].firstIndex(of: 0x0A) {
+                let piece = chunk[start..<newline]
+                guard piece.count <= lineLimit - partialLine.count else {
+                    throw ProcessError.stdoutLimitExceeded(bytes: lineLimit)
+                }
+                partialLine.append(piece)
+                emitLine(partialLine)
+                partialLine.removeAll(keepingCapacity: true)
+                start = chunk.index(after: newline)
+            }
+            let remainder = chunk[start...]
+            guard remainder.count <= lineLimit - partialLine.count else {
+                throw ProcessError.stdoutLimitExceeded(bytes: lineLimit)
+            }
+            partialLine.append(remainder)
+        }
+
+        // Register both pipe readers before observing completion, including very
+        // short-lived commands. poll drains stdout and stderr fairly.
+        var descriptors = [
+            pollfd(fd: process.stdout.fileDescriptor, events: Int16(POLLIN), revents: 0),
+            pollfd(fd: process.stderr.fileDescriptor, events: Int16(POLLIN), revents: 0)
+        ]
+        do {
+            while state.error == nil {
+                let now = clock.now
+                let running = process.isRunning
+                if descriptors.allSatisfy({ $0.fd < 0 }), !running { break }
+                if !running {
+                    if let drainDeadline, now >= drainDeadline {
+                        throw ProcessError.ioFailed("Output pipes stayed open after the process exited.")
+                    }
+                    if drainDeadline == nil { drainDeadline = now.advanced(by: .seconds(2)) }
+                }
+                if let timeout, timeout.isFinite, timeout > 0,
+                   started.duration(to: now) >= .seconds(timeout), running {
+                    state.stop(.timedOut(seconds: timeout))
+                    break
+                }
+                if let inactivityTimeout, inactivityTimeout.isFinite, inactivityTimeout > 0, running {
+                    // FFmpeg can become quiet during a valid long operation such
+                    // as moving MP4 metadata to the beginning of a large file.
+                    if lastIOCheck.duration(to: now) >= .seconds(min(1, inactivityTimeout / 4)) {
+                        if let current = process.fileIOActivity() {
+                            if let previous = lastFileIO, previous != current { lastActivity = now }
+                            lastFileIO = current
+                        }
+                        lastIOCheck = now
+                    }
+                    if lastActivity.duration(to: now) >= .seconds(inactivityTimeout), process.isRunning {
+                        state.stop(.inactive(seconds: inactivityTimeout))
+                        break
+                    }
+                }
+
+                let ready = poll(&descriptors, nfds_t(descriptors.count), 200)
+                if ready < 0 {
+                    if errno == EINTR { continue }
+                    throw ProcessError.ioFailed(String(cString: strerror(errno)))
+                }
+                if ready == 0 {
+                    if !process.isRunning { break }
+                    continue
+                }
+
+                for index in descriptors.indices where descriptors[index].revents != 0 {
+                    guard let chunk = try ChildProcess.readAvailable(from: descriptors[index].fd) else {
+                        descriptors[index].fd = -1
+                        continue
+                    }
+                    lastActivity = clock.now
+                    if index == 0 {
+                        try appendStdout(chunk)
+                    } else {
+                        stderr.append(chunk)
+                        if stderr.count > stderrLimit {
+                            stderr.removeFirst(stderr.count - stderrLimit)
+                        }
+                    }
+                }
+            }
+        } catch let error as ProcessError {
+            state.stop(error)
+        } catch {
+            state.stop(.ioFailed(error.localizedDescription))
+        }
+
+        try? process.stdout.close()
+        try? process.stderr.close()
+        let exitCode = process.waitUntilExit()
+        if let error = state.error { throw error }
+        if !partialLine.isEmpty { emitLine(partialLine) }
+        let stderrText = String(decoding: stderr, as: UTF8.self)
+        guard exitCode == 0 else {
+            throw ProcessError.nonZeroExit(code: exitCode, stderr: stderrText)
+        }
+        return ProcessOutput(exitCode: exitCode, stdout: stdout, stderr: stderrText, wasCancelled: false)
     }
 }
 

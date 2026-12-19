@@ -33,13 +33,23 @@ enum OutputFiles {
             try protectSources(sources, from: url)
         }
         if let collision = firstExisting(urls) {
-            throw StreamCopyExportError.invalidPlan(ExportBlockingIssue.destinationExists(collision).message)
+            throw StreamCopyExportError.destinationExists(collision)
         }
     }
 
-    static func publish(_ artifact: URL, to destination: URL, protecting sources: [URL]) throws {
+    static func publish(
+        _ artifact: URL, to destination: URL, protecting sources: [URL], allowOverwrite: Bool = true
+    ) throws {
         try Task.checkCancellation()
         try protectSources(sources, from: destination)
+
+        if !allowOverwrite {
+            if let collision = firstExisting([destination]) {
+                throw StreamCopyExportError.destinationExists(collision)
+            }
+            try moveNewFile(artifact, to: destination)
+            return
+        }
 
         let files = FileManager.default
         var isDirectory: ObjCBool = false
@@ -92,7 +102,7 @@ enum OutputFiles {
         }
         guard result != 0 else { return }
         if result == EEXIST {
-            throw StreamCopyExportError.destinationPublishFailed(ExportBlockingIssue.destinationExists(destination).message)
+            throw StreamCopyExportError.destinationExists(destination)
         }
         // Some volumes do not implement exclusive rename. FileManager's move also requires a vacant destination.
         if result == ENOTSUP || result == EXDEV {
@@ -100,6 +110,10 @@ enum OutputFiles {
                 try FileManager.default.moveItem(at: artifact, to: destination)
                 return
             } catch {
+                let underlying = error as NSError
+                if underlying.domain == NSCocoaErrorDomain, underlying.code == NSFileWriteFileExistsError {
+                    throw StreamCopyExportError.destinationExists(destination)
+                }
                 throw StreamCopyExportError.destinationPublishFailed(error.localizedDescription)
             }
         }

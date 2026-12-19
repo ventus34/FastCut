@@ -20,6 +20,7 @@ struct VideoExporter: Sendable {
         mediaInfo: MediaInfo,
         keyframeIndex: KeyframeIndex?,
         sourceRange: CMTimeRange,
+        allowOverwrite: Bool = true,
         onProgress: @escaping @Sendable (ExportProgress) -> Void
     ) async throws -> ExportResult {
         switch plan.mode {
@@ -28,6 +29,7 @@ struct VideoExporter: Sendable {
                 plan: plan,
                 sourceRange: sourceRange,
                 sourceMediaInfo: mediaInfo,
+                allowOverwrite: allowOverwrite,
                 onProgress: onProgress
             )
         case .smartCutExperimental:
@@ -36,6 +38,7 @@ struct VideoExporter: Sendable {
                 mediaInfo: mediaInfo,
                 keyframeIndex: keyframeIndex,
                 sourceRange: sourceRange,
+                allowOverwrite: allowOverwrite,
                 onProgress: onProgress
             )
         case .audioConvert:
@@ -43,6 +46,7 @@ struct VideoExporter: Sendable {
                 plan: plan,
                 sourceRange: sourceRange,
                 sourceMediaInfo: mediaInfo,
+                allowOverwrite: allowOverwrite,
                 onProgress: onProgress
             )
         }

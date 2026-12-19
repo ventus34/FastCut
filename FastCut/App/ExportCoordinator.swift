@@ -460,13 +460,13 @@ public final class ExportCoordinator {
         return uniqueURL(dir.appendingPathComponent("\(stem)\(suffix).\(ext)"))
     }
 
-    public static func uniqueURL(_ candidate: URL) -> URL {
+    public nonisolated static func uniqueURL(_ candidate: URL) -> URL {
         let dir = candidate.deletingLastPathComponent()
         let stem = candidate.deletingPathExtension().lastPathComponent
         let ext = candidate.pathExtension
         var resolved = candidate
         var counter = 2
-        while FileManager.default.fileExists(atPath: resolved.path) {
+        while OutputFiles.firstExisting([resolved]) != nil {
             let name = ext.isEmpty ? "\(stem)_\(counter)" : "\(stem)_\(counter).\(ext)"
             resolved = dir.appendingPathComponent(name)
             counter += 1

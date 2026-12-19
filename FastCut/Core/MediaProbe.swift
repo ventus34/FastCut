@@ -48,7 +48,7 @@ public final class MediaProbe: Sendable {
             url.path
         ]
 
-        let output = try await runner.run(executableURL: binary, arguments: args)
+        let output = try await runner.run(executableURL: binary, arguments: args, timeout: 60)
         var info = try Self.parse(jsonData: output.stdout, url: url)
         if info.needsPacketDuration || (includeAudioPackets ?? info.isAudioOnly) {
             // Metadata and editing remain available if packet timestamps cannot be read.

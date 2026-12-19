@@ -45,11 +45,19 @@ public final class TimelineCoordinator {
     private let framePreviewExtractor: FramePreviewExtractor
 
     private var generation: Int = 0
+    private var overviewThumbnailGeneration: Int = 0
     private var detailThumbnailGeneration: Int = 0
     private var detailWaveformGeneration: Int = 0
     private var thumbnailTask: Task<Void, Never>?
     private var detailThumbnailTask: Task<Void, Never>?
     private var segmentThumbnailTask: Task<Void, Never>?
+    private var segmentThumbnailTimes: [UUID: CMTime] = [:]
+    private var pendingSegmentThumbnailTimes: [UUID: CMTime]?
+    private var segmentThumbnailGeneration = 0
+    private var overviewBatchCount = 0
+    private var detailBatchCount = 0
+    private var detailThumbnailGrid: Int?
+    private var detailThumbnailRequest: (range: CMTimeRange, grid: Int)?
     private var generatesVideoThumbnails = false
     private var waveformTask: Task<Void, Never>?
     private var detailWaveformTask: Task<Void, Never>?
@@ -57,6 +65,7 @@ public final class TimelineCoordinator {
     private var hoverPreviewTask: Task<Void, Never>?
     private var waveformPyramid: WaveformPyramid?
     private var cachedDetailSlice: WaveformWindowSlice?
+    private var detailWaveformRequest: (range: CMTimeRange, buckets: Int)?
     private var cachedHoverAssetURL: URL?
     private var cachedHoverGenerator: AVAssetImageGenerator?
 
@@ -72,8 +81,10 @@ public final class TimelineCoordinator {
 
     public func reset() {
         generation += 1
+        overviewThumbnailGeneration += 1
         detailThumbnailGeneration += 1
         detailWaveformGeneration += 1
+        segmentThumbnailGeneration += 1
         thumbnailTask?.cancel()
         detailThumbnailTask?.cancel()
         segmentThumbnailTask?.cancel()
@@ -88,13 +99,18 @@ public final class TimelineCoordinator {
         thumbnails = []
         overviewThumbnails = []
         detailThumbnails = []
+        detailThumbnailGrid = nil
+        detailThumbnailRequest = nil
         generatesVideoThumbnails = false
         segmentThumbnails = [:]
+        segmentThumbnailTimes = [:]
+        pendingSegmentThumbnailTimes = nil
         waveformPeaks = []
         activeWaveformPeaks = []
         activeWaveformRange = .zero
         waveformPyramid = nil
         cachedDetailSlice = nil
+        detailWaveformRequest = nil
         visibleRange = .zero
         isGeneratingWaveform = false
         previewFrameImage = nil
@@ -102,10 +118,8 @@ public final class TimelineCoordinator {
         hoverPreviewImage = nil
         cachedHoverAssetURL = nil
         cachedHoverGenerator = nil
-        Task { [thumbnailGenerator, waveformGenerator] in
-            await thumbnailGenerator.clearCache()
-            await waveformGenerator.clearCache()
-        }
+        // The generators validate source identity and reject outdated work.
+        // An asynchronous clear here could race the next source's first requests.
     }
 
     public func zoomIn(url: URL?, duration: CMTime, audioStreamIndex: Int? = nil, isNativelyPlayable: Bool) {
@@ -127,6 +141,7 @@ public final class TimelineCoordinator {
         audioStreamIndex: Int? = nil,
         isNativelyPlayable: Bool
     ) {
+        guard newZoom.isFinite else { return }
         let clamped = min(32.0, max(1.0, newZoom))
         guard abs(clamped - zoom) > 0.01 else { return }
         zoom = clamped
@@ -137,8 +152,11 @@ public final class TimelineCoordinator {
             visibleRange = CMTimeRange(start: .zero, duration: duration)
             detailThumbnailGeneration += 1
             detailThumbnailTask?.cancel()
+            detailThumbnailRequest = nil
+            detailThumbnailGrid = nil
             detailWaveformGeneration += 1
             detailWaveformTask?.cancel()
+            detailWaveformRequest = nil
             cachedDetailSlice = nil
             detailThumbnails = []
             refreshActiveWaveformSlice(url: url, audioStreamIndex: audioStreamIndex, duration: duration)
@@ -157,7 +175,8 @@ public final class TimelineCoordinator {
                 viewportWidth: viewportWidth,
                 url: url,
                 duration: duration,
-                audioStreamIndex: audioStreamIndex
+                audioStreamIndex: audioStreamIndex,
+                forceRefresh: true
             )
         }
     }
@@ -165,6 +184,9 @@ public final class TimelineCoordinator {
     public func scheduleThumbnails(for url: URL, duration: CMTime) {
         generatesVideoThumbnails = true
         thumbnailTask?.cancel()
+        overviewThumbnailGeneration += 1
+        let overviewGen = overviewThumbnailGeneration
+        overviewBatchCount = 0
         let activeGeneration = generation
         if visibleRange == .zero || !visibleRange.isValid {
             visibleRange = CMTimeRange(start: .zero, duration: duration)
@@ -174,32 +196,55 @@ public final class TimelineCoordinator {
             guard let self else { return }
             _ = await self.thumbnailGenerator.generateOverviewStrip(for: url, duration: duration, count: overviewCount) { [weak self] batch in
                 Task { @MainActor [weak self] in
-                    guard let self, self.generation == activeGeneration else { return }
+                    guard let self, self.generation == activeGeneration,
+                          self.overviewThumbnailGeneration == overviewGen,
+                          batch.count >= self.overviewBatchCount else { return }
+                    self.overviewBatchCount = batch.count
                     self.overviewThumbnails = batch
                     self.thumbnails = batch.map { TimelineThumbnail(time: $0.time, image: $0.image) }
                 }
             }
         }
+        if zoom > 1.05 {
+            scheduleDetailThumbnails(for: url, duration: duration, visibleRange: visibleRange, viewportWidth: viewportWidth)
+        }
     }
 
     public func scheduleSegmentThumbnails(for url: URL, segments: [VideoSegment], duration: CMTime) {
-        let missing = segments.filter { segmentThumbnails[$0.id] == nil }
-        guard !missing.isEmpty, duration.isValidNumeric, duration > .zero else { return }
-        segmentThumbnailTask?.cancel()
-        let activeGen = generation
-        let targets = missing.map { seg in
-            (id: seg.id, midpoint: CMTimeAdd(seg.start, CMTimeMultiplyByFloat64(seg.duration, multiplier: 0.5)))
+        guard duration.isValidNumeric, duration > .zero else { return }
+        let currentTimes = Dictionary(uniqueKeysWithValues: segments.map {
+            ($0.id, CMTimeAdd($0.start, CMTimeMultiplyByFloat64($0.duration, multiplier: 0.5)))
+        })
+        for id in Array(segmentThumbnailTimes.keys) where currentTimes[id] != segmentThumbnailTimes[id] {
+            segmentThumbnails.removeValue(forKey: id)
+            segmentThumbnailTimes.removeValue(forKey: id)
         }
+        let targets = segments.compactMap { segment -> (id: UUID, midpoint: CMTime)? in
+            guard segmentThumbnails[segment.id] == nil, let time = currentTimes[segment.id] else { return nil }
+            return (segment.id, time)
+        }
+        let pendingTimes = Dictionary(uniqueKeysWithValues: targets.map { ($0.id, $0.midpoint) })
+        if pendingSegmentThumbnailTimes == pendingTimes { return }
+        segmentThumbnailTask?.cancel()
+        segmentThumbnailGeneration += 1
+        let segmentGen = segmentThumbnailGeneration
+        pendingSegmentThumbnailTimes = targets.isEmpty ? nil : pendingTimes
+        guard !targets.isEmpty else { return }
+        let activeGen = generation
         segmentThumbnailTask = Task { [weak self] in
-            guard let self else { return }
+            try? await Task.sleep(for: .milliseconds(65))
+            guard let self, !Task.isCancelled, self.segmentThumbnailGeneration == segmentGen else { return }
             let images = await self.thumbnailGenerator.extractThumbnailsAtTimes(
                 for: url,
                 duration: duration,
                 targets: targets
             )
-            guard !Task.isCancelled, self.generation == activeGen else { return }
+            guard !Task.isCancelled, self.generation == activeGen,
+                  self.segmentThumbnailGeneration == segmentGen else { return }
+            self.pendingSegmentThumbnailTimes = nil
             for (segID, img) in images {
                 self.segmentThumbnails[segID] = img
+                self.segmentThumbnailTimes[segID] = currentTimes[segID]
             }
         }
     }
@@ -209,22 +254,25 @@ public final class TimelineCoordinator {
         viewportWidth newWidth: CGFloat,
         url: URL?,
         duration: CMTime,
-        audioStreamIndex: Int?
+        audioStreamIndex: Int?,
+        forceRefresh: Bool = false
     ) {
-        let clampedWidth = max(200, newWidth)
+        let clampedWidth = max(200, newWidth.isFinite ? newWidth : viewportWidth)
         let fullRange = CMTimeRange(start: .zero, duration: duration)
         let intersected = CMTimeRangeGetIntersection(newVisible, otherRange: fullRange)
         let effectiveRange = (intersected.isValid && intersected.duration > .zero) ? intersected : fullRange
 
+        let timePerPixel = effectiveRange.duration.seconds / Double(clampedWidth)
+        let rangeThreshold = max(1.0 / 60_000, timePerPixel)
         let rangeChanged = !visibleRange.isValid
-            || abs(visibleRange.start.seconds - effectiveRange.start.seconds) > 0.005
-            || abs(visibleRange.duration.seconds - effectiveRange.duration.seconds) > 0.005
+            || abs(visibleRange.start.seconds - effectiveRange.start.seconds) >= rangeThreshold
+            || abs(visibleRange.duration.seconds - effectiveRange.duration.seconds) >= rangeThreshold
         let widthChanged = abs(viewportWidth - clampedWidth) > 4.0
 
+        guard forceRefresh || rangeChanged || widthChanged else { return }
         visibleRange = effectiveRange
         viewportWidth = clampedWidth
 
-        guard rangeChanged || widthChanged else { return }
         guard let url, duration > .zero else { return }
 
         refreshActiveWaveformSlice(url: url, audioStreamIndex: audioStreamIndex, duration: duration)
@@ -239,8 +287,22 @@ public final class TimelineCoordinator {
         visibleRange: CMTimeRange,
         viewportWidth: CGFloat
     ) {
+        let grid = ThumbnailGenerator.viewportGridTileCount(viewportWidth: viewportWidth, zoom: zoom)
+        if let request = detailThumbnailRequest, request.grid == grid,
+           CMTimeRangeContainsTimeRange(request.range, otherRange: visibleRange) { return }
+        if detailThumbnailGrid == grid, thumbnailsCover(visibleRange) {
+            if detailThumbnailRequest != nil {
+                detailThumbnailGeneration += 1
+                detailThumbnailTask?.cancel()
+                detailThumbnailRequest = nil
+            }
+            return
+        }
+
         detailThumbnailTask?.cancel()
         detailThumbnailGeneration += 1
+        detailBatchCount = 0
+        detailThumbnailRequest = (ThumbnailGenerator.viewportFetchRange(visibleRange, duration: duration), grid)
         let activeGen = generation
         let activeDetailGen = detailThumbnailGeneration
         let currentZoom = zoom
@@ -252,7 +314,7 @@ public final class TimelineCoordinator {
                   self.generation == activeGen,
                   self.detailThumbnailGeneration == activeDetailGen else { return }
 
-            _ = await self.thumbnailGenerator.generateViewportStrip(
+            let tiles = await self.thumbnailGenerator.generateViewportStrip(
                 for: url,
                 duration: duration,
                 visibleRange: visibleRange,
@@ -262,17 +324,39 @@ public final class TimelineCoordinator {
                 Task { @MainActor [weak self] in
                     guard let self,
                           self.generation == activeGen,
-                          self.detailThumbnailGeneration == activeDetailGen else { return }
+                          self.detailThumbnailGeneration == activeDetailGen,
+                          self.detailThumbnailRequest != nil,
+                          batch.count >= self.detailBatchCount else { return }
+                    self.detailBatchCount = batch.count
+                    self.detailThumbnailGrid = grid
                     self.detailThumbnails = batch
                 }
             }
+            guard !Task.isCancelled, self.generation == activeGen,
+                  self.detailThumbnailGeneration == activeDetailGen else { return }
+            self.detailThumbnailRequest = nil
+            self.detailBatchCount = tiles.count
+            self.detailThumbnailGrid = grid
+            self.detailThumbnails = tiles
         }
+    }
+
+    private func thumbnailsCover(_ range: CMTimeRange) -> Bool {
+        var coveredUntil = range.start
+        let tolerance = CMTime(value: 1, timescale: 60_000)
+        for tile in detailThumbnails where tile.range.end > coveredUntil {
+            if tile.range.start > CMTimeAdd(coveredUntil, tolerance) { return false }
+            coveredUntil = tile.range.end
+            if coveredUntil >= range.end { return true }
+        }
+        return false
     }
 
     public func scheduleWaveform(for url: URL, audioStreamIndex: Int, duration: CMTime) {
         waveformTask?.cancel()
         detailWaveformTask?.cancel()
         detailWaveformGeneration += 1
+        detailWaveformRequest = nil
         cachedDetailSlice = nil
         waveformPyramid = nil
         waveformPeaks = []
@@ -305,21 +389,15 @@ public final class TimelineCoordinator {
         let targetBuckets = max(240, min(1400, Int((Double(viewportWidth) * 0.85).rounded())))
 
         // Use cached high-res detail slice if it still covers the visible window cleanly
-        if let detail = cachedDetailSlice,
-           zoom > 1.05,
-           CMTimeCompare(detail.range.start, targetRange.start) <= 0,
-           CMTimeCompare(detail.range.end, targetRange.end) >= 0,
-           detail.range.duration.seconds <= targetRange.duration.seconds * 2.2 {
-            activeWaveformPeaks = detail.peaks
-            activeWaveformRange = detail.range
-            waveformPeaks = detail.peaks
+        if let detail = cachedDetailSlice, zoom > 1.05,
+           waveformDetailCovers(detail.range, buckets: detail.peaks.count, target: targetRange, targetBuckets: targetBuckets) {
+            cancelDetailWaveformRequest()
+            applyWaveform(peaks: detail.peaks, range: detail.range)
             return
         }
 
         let sliced = pyramid.slice(for: targetRange, targetBuckets: targetBuckets)
-        activeWaveformPeaks = sliced.peaks
-        activeWaveformRange = sliced.range
-        waveformPeaks = sliced.peaks
+        applyWaveform(peaks: sliced.peaks, range: sliced.range)
 
         if sliced.needsHigherDetail, let audioStreamIndex {
             scheduleDetailWaveformSlice(
@@ -329,7 +407,32 @@ public final class TimelineCoordinator {
                 duration: duration,
                 targetBuckets: targetBuckets
             )
+        } else {
+            cancelDetailWaveformRequest()
         }
+    }
+
+    private func applyWaveform(peaks: [Float], range: CMTimeRange) {
+        guard activeWaveformRange != range || activeWaveformPeaks != peaks else { return }
+        activeWaveformPeaks = peaks
+        activeWaveformRange = range
+        waveformPeaks = peaks
+    }
+
+    private func waveformDetailCovers(
+        _ range: CMTimeRange, buckets: Int, target: CMTimeRange, targetBuckets: Int
+    ) -> Bool {
+        guard range.duration > .zero,
+              CMTimeRangeContainsTimeRange(range, otherRange: target),
+              range.duration.seconds <= target.duration.seconds * 2.2 else { return false }
+        return Double(buckets) * target.duration.seconds / range.duration.seconds >= Double(targetBuckets) * 0.6
+    }
+
+    private func cancelDetailWaveformRequest() {
+        guard detailWaveformRequest != nil else { return }
+        detailWaveformGeneration += 1
+        detailWaveformTask?.cancel()
+        detailWaveformRequest = nil
     }
 
     private func scheduleDetailWaveformSlice(
@@ -339,11 +442,6 @@ public final class TimelineCoordinator {
         duration: CMTime,
         targetBuckets: Int
     ) {
-        detailWaveformTask?.cancel()
-        detailWaveformGeneration += 1
-        let activeGen = generation
-        let activeDetailGen = detailWaveformGeneration
-
         let overscan = visibleRange.duration.seconds * 0.25
         let startSec = max(0.0, visibleRange.start.seconds - overscan)
         let endSec = min(duration.seconds, visibleRange.end.seconds + overscan)
@@ -351,6 +449,16 @@ public final class TimelineCoordinator {
             start: CMTime(seconds: startSec, preferredTimescale: 60_000),
             end: CMTime(seconds: endSec, preferredTimescale: 60_000)
         )
+        let buckets = Int(Double(targetBuckets) * 1.5)
+        if let request = detailWaveformRequest,
+           waveformDetailCovers(request.range, buckets: request.buckets, target: visibleRange, targetBuckets: targetBuckets) {
+            return
+        }
+        cancelDetailWaveformRequest()
+        detailWaveformGeneration += 1
+        let activeGen = generation
+        let activeDetailGen = detailWaveformGeneration
+        detailWaveformRequest = (fetchRange, buckets)
 
         detailWaveformTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(70))
@@ -358,19 +466,23 @@ public final class TimelineCoordinator {
                   self.generation == activeGen,
                   self.detailWaveformGeneration == activeDetailGen else { return }
 
-            if let slice = await self.waveformGenerator.generateWindowSlice(
+            let slice = await self.waveformGenerator.generateWindowSlice(
                 for: url,
                 audioStreamIndex: audioStreamIndex,
                 range: fetchRange,
-                targetBuckets: Int(Double(targetBuckets) * 1.5)
-            ) {
-                guard !Task.isCancelled,
-                      self.generation == activeGen,
-                      self.detailWaveformGeneration == activeDetailGen else { return }
+                targetBuckets: buckets
+            )
+            guard !Task.isCancelled,
+                  self.generation == activeGen,
+                  self.detailWaveformGeneration == activeDetailGen else { return }
+            self.detailWaveformRequest = nil
+            if let slice {
                 self.cachedDetailSlice = slice
-                self.activeWaveformPeaks = slice.peaks
-                self.activeWaveformRange = slice.range
-                self.waveformPeaks = slice.peaks
+                let currentBuckets = max(240, min(1400, Int((Double(self.viewportWidth) * 0.85).rounded())))
+                if self.waveformDetailCovers(slice.range, buckets: slice.peaks.count,
+                                               target: self.visibleRange, targetBuckets: currentBuckets) {
+                    self.applyWaveform(peaks: slice.peaks, range: slice.range)
+                }
             }
         }
     }
@@ -379,6 +491,7 @@ public final class TimelineCoordinator {
         waveformTask?.cancel()
         detailWaveformTask?.cancel()
         detailWaveformGeneration += 1
+        detailWaveformRequest = nil
         waveformPyramid = nil
         cachedDetailSlice = nil
         waveformPeaks = []

@@ -22,7 +22,12 @@ struct TimelineView: View {
                         ZStack(alignment: .topLeading) {
                             GeometryReader { innerGeo in
                                 let offsetX = max(0, -innerGeo.frame(in: .named("timelineScroll")).minX)
-                                Color.clear.preference(key: TimelineScrollOffsetKey.self, value: offsetX)
+                                Color.clear.preference(
+                                    key: TimelineViewportKey.self,
+                                    value: TimelineViewportMeasurement(
+                                        offsetX: offsetX, viewportWidth: viewportWidth, trackWidth: trackWidth
+                                    )
+                                )
                             }
                             .frame(width: 1, height: 1)
                             .allowsHitTesting(false)
@@ -33,18 +38,11 @@ struct TimelineView: View {
                         }
                     }
                     .coordinateSpace(name: "timelineScroll")
-                    .onPreferenceChange(TimelineScrollOffsetKey.self) { offsetX in
+                    .onPreferenceChange(TimelineViewportKey.self) { viewport in
                         appState.updateTimelineViewport(
-                            scrollOffsetX: offsetX,
-                            viewportWidth: viewportWidth,
-                            trackWidth: trackWidth
-                        )
-                    }
-                    .onChange(of: viewportWidth) { _, newWidth in
-                        appState.updateTimelineViewport(
-                            scrollOffsetX: 0,
-                            viewportWidth: newWidth,
-                            trackWidth: newWidth * CGFloat(appState.timeline.zoom)
+                            scrollOffsetX: viewport.offsetX,
+                            viewportWidth: viewport.viewportWidth,
+                            trackWidth: viewport.trackWidth
                         )
                     }
                     .background(TimelineAutoScrollObserver(appState: appState, scrollProxy: scrollProxy))
@@ -291,26 +289,8 @@ struct TimelineView: View {
             .offset(y: 18)
 
             // 3. Keyframe / Access-Point Dots Row
-            Canvas { context, size in
-                guard let points = appState.keyframeIndex?.points, !points.isEmpty else { return }
-                let startOffset = appState.session?.sourceRange.start.seconds ?? 0
-                var lastDrawnX: CGFloat = -100
-                let minSpacing: CGFloat = 8.0
-
-                for point in points {
-                    let x = CGFloat((point.pts.seconds - startOffset) / totalSeconds) * size.width
-                    if x - lastDrawnX >= minSpacing {
-                        let dotRect = CGRect(x: x - 2, y: 4, width: 4, height: 4)
-                        let dotColor = point.safety == .openGOPWithLeadingFrames
-                            ? selectionColor.opacity(0.85)
-                            : Color.white.opacity(0.48)
-                        context.fill(Path(ellipseIn: dotRect), with: .color(dotColor))
-                        lastDrawnX = x
-                    }
-                }
-            }
-            .frame(width: width, height: 12)
-            .offset(y: 62)
+            TimelineKeyframeDotsView(appState: appState, width: width, selectionColor: selectionColor)
+                .offset(y: 62)
 
             // 4. Isolated Hover Overlay (does not trigger track redraws)
             TimelineHoverOverlayView(timeline: appState.timeline, width: width)
@@ -373,25 +353,26 @@ struct TimelineView: View {
                 switch appState.timeline.activeDragMode {
                 case .markA:
                     appState.setMarkAInteractive(targetTime)
-                    appState.scrub(to: targetTime)
+                    appState.scrub(to: targetTime, coalescing: true)
                 case .markB:
                     appState.setMarkBInteractive(targetTime)
-                    appState.scrub(to: targetTime)
+                    appState.scrub(to: targetTime, coalescing: true)
                 case .segmentStart(let id):
                     if let seg = appState.session?.segments.first(where: { $0.id == id }) {
                         appState.updateSegmentRangeInteractive(id: id, start: targetTime, end: seg.end)
-                        appState.scrub(to: targetTime)
+                        appState.scrub(to: targetTime, coalescing: true)
                     }
                 case .segmentEnd(let id):
                     if let seg = appState.session?.segments.first(where: { $0.id == id }) {
                         appState.updateSegmentRangeInteractive(id: id, start: seg.start, end: targetTime)
-                        appState.scrub(to: targetTime)
+                        appState.scrub(to: targetTime, coalescing: true)
                     }
                 case .scrub, .none:
-                    appState.scrub(to: rawTime)
+                    appState.scrub(to: rawTime, coalescing: true)
                 }
             }
             .onEnded { _ in
+                appState.finishScrub()
                 if let prev = appState.timeline.dragStartSession {
                     switch appState.timeline.activeDragMode {
                     case .markA, .markB:
@@ -444,9 +425,10 @@ struct TimelineView: View {
                 range = CMTimeRange(start: min(start, end), end: max(start, end))
             }
             .onChanged { value in
-                appState.scrub(to: sourceTime(at: value.location.x, width: width))
+                appState.scrub(to: sourceTime(at: value.location.x, width: width), coalescing: true)
             }
             .onEnded { value in
+                appState.finishScrub()
                 let forceSnap = NSEvent.modifierFlags.contains(.option)
                 let start = appState.snappedTimeIfEnabled(sourceTime(at: value.startLocation.x, width: width), forceSnap: forceSnap)
                 let end = appState.snappedTimeIfEnabled(sourceTime(at: value.location.x, width: width), forceSnap: forceSnap)
@@ -633,10 +615,49 @@ struct TimelineView: View {
     }
 }
 
-private struct TimelineScrollOffsetKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+private struct TimelineViewportMeasurement: Equatable {
+    let offsetX: CGFloat
+    let viewportWidth: CGFloat
+    let trackWidth: CGFloat
+}
+
+private struct TimelineViewportKey: PreferenceKey {
+    static let defaultValue = TimelineViewportMeasurement(offsetX: 0, viewportWidth: 0, trackWidth: 0)
+    static func reduce(value: inout TimelineViewportMeasurement, nextValue: () -> TimelineViewportMeasurement) {
         value = nextValue()
+    }
+}
+
+private struct TimelineKeyframeDotsView: View {
+    let appState: AppState
+    let width: CGFloat
+    let selectionColor: Color
+
+    var body: some View {
+        let totalSeconds = max(0.001, appState.duration.seconds)
+        let fullRange = appState.session?.sourceRange ?? CMTimeRange(start: .zero, duration: appState.duration)
+        let visible = appState.timeline.visibleRange
+        let index = appState.keyframeIndex
+        let spacing = CMTime(seconds: totalSeconds * 8 / Double(max(1, width)), preferredTimescale: 60_000)
+        let drawRange = fullRange.start == .zero && visible.isValid && visible.duration > .zero
+            ? CMTimeRangeGetIntersection(
+                CMTimeRange(start: CMTimeSubtract(visible.start, spacing), end: CMTimeAdd(visible.end, spacing)),
+                otherRange: fullRange
+            )
+            : fullRange
+
+        Canvas { context, size in
+            guard let index, !index.isEmpty, size.width > 0 else { return }
+            for point in index.pointsForDisplay(in: drawRange, minimumSpacing: spacing) {
+                let x = CGFloat((point.pts.seconds - fullRange.start.seconds) / totalSeconds) * size.width
+                let dotRect = CGRect(x: x - 2, y: 4, width: 4, height: 4)
+                let dotColor = point.safety == .openGOPWithLeadingFrames
+                    ? selectionColor.opacity(0.85)
+                    : Color.white.opacity(0.48)
+                context.fill(Path(ellipseIn: dotRect), with: .color(dotColor))
+            }
+        }
+        .frame(width: width, height: 12)
     }
 }
 

@@ -442,22 +442,7 @@ public final class CompilationCoordinator {
         clips[idx].keyframeIndex = nil
         clips[idx].keyframeIndexError = nil
         clips[idx].probeError = nil
-        if var existing = clips[idx].session {
-            var updated = EditSession(sourceURL: resolvedURL, duration: existing.sourceRange.duration, startTime: existing.sourceRange.start)
-            updated.segments = existing.segments
-            updated.segmentOrder = existing.segmentOrder
-            updated.markA = existing.markA
-            updated.markB = existing.markB
-            updated.selectedAudioStreamIndices = existing.selectedAudioStreamIndices
-            updated.includeCompatibleSubtitles = existing.includeCompatibleSubtitles
-            updated.rotationDeltaDegrees = existing.rotationDeltaDegrees
-            updated.stripMetadata = existing.stripMetadata
-            updated.externalAudioURL = existing.externalAudioURL
-            updated.replaceSourceAudioWithExternal = existing.replaceSourceAudioWithExternal
-            updated.externalSubtitleURL = existing.externalSubtitleURL
-            existing = updated
-            clips[idx].session = existing
-        }
+        clips[idx].session = clips[idx].session?.rebindingSourceURL(to: resolvedURL)
         refreshPlan()
         startProbingAndThumbnails(for: [clips[idx]], generation: generation)
         return true
@@ -987,7 +972,7 @@ public final class CompilationCoordinator {
             "-vcodec", "mjpeg",
             "pipe:1"
         ]
-        guard let output = try? await runner.run(executableURL: ffmpeg, arguments: args),
+        guard let output = try? await runner.run(executableURL: ffmpeg, arguments: args, timeout: 60),
               !output.stdout.isEmpty,
               let src = CGImageSourceCreateWithData(output.stdout as CFData, nil),
               let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {

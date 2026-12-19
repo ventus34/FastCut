@@ -111,6 +111,7 @@ public final class StreamCopyMerger: Sendable {
 
     public func merge(
         plan: MergePlan,
+        allowOverwrite: Bool = true,
         onProgress: @escaping @Sendable (ExportProgress) -> Void
     ) async throws -> ExportResult {
         guard plan.canMerge else {
@@ -245,7 +246,7 @@ public final class StreamCopyMerger: Sendable {
             }
         }
 
-        try OutputFiles.publish(tempFinalURL, to: plan.outputURL, protecting: plan.clips.map(\.url))
+        try OutputFiles.publish(tempFinalURL, to: plan.outputURL, protecting: plan.clips.map(\.url), allowOverwrite: allowOverwrite)
 
         onProgress(ExportProgress(
             fractionCompleted: 1.0,

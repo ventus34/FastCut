@@ -61,6 +61,7 @@ public enum StreamCopyExportError: Error, LocalizedError, Sendable {
     case invalidPlan(String)
     case ffmpegNotFound
     case verificationFailed(String)
+    case destinationExists(URL)
     case destinationPublishFailed(String)
 
     public var errorDescription: String? {
@@ -71,9 +72,16 @@ public enum StreamCopyExportError: Error, LocalizedError, Sendable {
             return "FFmpeg executable was not found. Install FFmpeg or set FASTCUT_FFMPEG_PATH."
         case .verificationFailed(let detail):
             return "Exported file failed verification: \(detail)"
+        case .destinationExists(let url):
+            return ExportBlockingIssue.destinationExists(url).message
         case .destinationPublishFailed(let detail):
             return "Could not save exported file: \(detail)"
         }
+    }
+
+    static func invalidPlan(issue: ExportBlockingIssue?, fallback: String) -> Self {
+        if case .destinationExists(let url)? = issue { return .destinationExists(url) }
+        return .invalidPlan(issue?.message ?? fallback)
     }
 }
 
@@ -365,11 +373,11 @@ public final class StreamCopyExporter: Sendable {
         plan: ExportPlan,
         sourceRange: CMTimeRange,
         sourceMediaInfo: MediaInfo? = nil,
+        allowOverwrite: Bool = true,
         onProgress: @escaping @Sendable (ExportProgress) -> Void
     ) async throws -> ExportResult {
         guard plan.canExport else {
-            let reason = plan.blockingIssues.first?.message ?? "Export plan is invalid."
-            throw StreamCopyExportError.invalidPlan(reason)
+            throw StreamCopyExportError.invalidPlan(issue: plan.blockingIssues.first, fallback: "Export plan is invalid.")
         }
         guard plan.mode == .streamCopy else {
             throw StreamCopyExportError.invalidPlan("StreamCopyExporter only executes Stream Copy plans.")
@@ -408,7 +416,7 @@ public final class StreamCopyExporter: Sendable {
         if plan.operation == .extractAudio || plan.isAudioOnlyOutput || source.isAudioOnly {
             return try await AudioStreamCopyExporter(runner: runner, probe: probe, verifier: verifier).export(
                 plan: plan, source: source, sourceRange: sourceRange, ffmpeg: ffmpeg,
-                tempDir: tempDir, onProgress: onProgress
+                tempDir: tempDir, allowOverwrite: allowOverwrite, onProgress: onProgress
             )
         }
         let sourceVideo = source.primaryVideo
@@ -590,7 +598,7 @@ public final class StreamCopyExporter: Sendable {
         let verified = report.verifiedMediaInfo
         let fileSize = report.fileSize
 
-        try OutputFiles.publish(tempFinalURL, to: plan.outputURL, protecting: [plan.sourceURL])
+        try OutputFiles.publish(tempFinalURL, to: plan.outputURL, protecting: [plan.sourceURL], allowOverwrite: allowOverwrite)
 
         onProgress(ExportProgress(
             fractionCompleted: 1.0,

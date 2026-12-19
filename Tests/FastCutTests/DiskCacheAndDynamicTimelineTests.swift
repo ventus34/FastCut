@@ -1,3 +1,4 @@
+import CoreGraphics
 import CoreMedia
 import Darwin
 import Foundation
@@ -34,6 +35,110 @@ final class DiskCacheAndDynamicTimelineTests {
         }
         guard kerr == KERN_SUCCESS else { return 0 }
         return Double(info.resident_size) / (1024.0 * 1024.0)
+    }
+
+    private func pixel(_ image: CGImage) throws -> [UInt8] {
+        let context = try #require(CGContext(
+            data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        context.draw(image, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        let data = try #require(context.data)
+        return Array(UnsafeRawBufferPointer(start: data, count: 4))
+    }
+
+    @Test
+    func storyboardThumbnailsKeepDistinctTargetsAndInvalidateOnFileReplacement() async throws {
+        let ffmpeg = try #require(ToolLocator.locate("ffmpeg"))
+        let source = tempDir.appendingPathComponent("alternating.mp4")
+        let runner = ProcessRunner()
+        _ = try await runner.run(executableURL: ffmpeg, arguments: [
+            "-nostdin", "-v", "error", "-y",
+            "-f", "lavfi", "-i", "color=c=red:size=64x64:rate=240:duration=2",
+            "-vf", "drawbox=x=0:y=0:w=iw:h=ih:color=blue:t=fill:enable='mod(n,2)'",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", source.path
+        ])
+        let cache = MediaDiskCache(directory: cacheDir)
+        let generator = ThumbnailGenerator(diskCache: cache)
+        let targets = [
+            (UUID(), CMTime(value: 240, timescale: 240)),
+            (UUID(), CMTime(value: 241, timescale: 240)),
+            (UUID(), CMTime(value: 240, timescale: 240)),
+            (UUID(), CMTime(value: 10055, timescale: 10_000))
+        ]
+        let thumbnails = await generator.extractThumbnailsAtTimes(for: source, duration: t(2), targets: targets)
+        try #require(thumbnails.map(\.0) == targets.map(\.0))
+        let red = try pixel(thumbnails[0].1)
+        let blue = try pixel(thumbnails[1].1)
+        #expect(Int(red[0]) > Int(red[2]) + 60)
+        #expect(Int(blue[2]) > Int(blue[0]) + 60)
+        #expect(try pixel(thumbnails[2].1) == red)
+
+        let warmGenerator = ThumbnailGenerator(diskCache: cache)
+        let warm = await warmGenerator.extractThumbnailsAtTimes(for: source, duration: t(2), targets: targets)
+        try #require(warm.map(\.0) == targets.map(\.0))
+        let warmBlue = try pixel(warm[1].1)
+        #expect(Int(warmBlue[2]) > Int(warmBlue[0]) + 60)
+
+        _ = try await runner.run(executableURL: ffmpeg, arguments: [
+            "-nostdin", "-v", "error", "-y",
+            "-f", "lavfi", "-i", "color=c=lime:size=64x64:rate=240:duration=2",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", source.path
+        ])
+        let updated = await generator.extractThumbnailsAtTimes(for: source, duration: t(2), targets: [targets[0]])
+        let green = try pixel(#require(updated.first?.1))
+        #expect(Int(green[1]) > Int(green[0]) + 60)
+        #expect(Int(green[1]) > Int(green[2]) + 60)
+    }
+
+    @Test
+    func waveformCacheHandlesReplacedFileDurationAndSymlinkIdentity() async throws {
+        let ffmpeg = try #require(ToolLocator.locate("ffmpeg"))
+        let source = tempDir.appendingPathComponent("audio.wav")
+        let runner = ProcessRunner()
+        _ = try await runner.run(executableURL: ffmpeg, arguments: [
+            "-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono",
+            "-t", "1", "-c:a", "pcm_s16le", source.path
+        ])
+        let alias = tempDir.appendingPathComponent("alias.wav")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: source)
+        let original = try #require(CacheFileIdentity.compute(for: source))
+        let linked = try #require(CacheFileIdentity.compute(for: alias))
+        #expect(original.fileSize == linked.fileSize)
+        #expect(original.headTailHash == linked.headTailHash)
+
+        let cache = MediaDiskCache(directory: cacheDir)
+        let generator = WaveformGenerator(diskCache: cache)
+        let silence = try #require(await generator.generatePyramid(for: source, audioStreamIndex: 0, duration: t(1)))
+        #expect(silence.levels.last?.max() == 0)
+        _ = try await runner.run(executableURL: ffmpeg, arguments: [
+            "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1",
+            "-c:a", "pcm_s16le", source.path
+        ])
+        let signal = try #require(await generator.generatePyramid(for: source, audioStreamIndex: 0, duration: t(1)))
+        #expect((signal.levels.last?.max() ?? 0) > 0.05)
+
+        let changedDuration = try #require(await generator.generatePyramid(for: source, audioStreamIndex: 0, duration: t(0.5)))
+        #expect(changedDuration.durationSeconds == 0.5)
+    }
+
+    @MainActor
+    @Test
+    func smallViewportChangesAccumulateBeforeRefreshing() {
+        let timeline = TimelineCoordinator(diskCache: nil)
+        func update(_ seconds: Double) {
+            timeline.updateViewport(
+                visibleRange: CMTimeRange(start: t(seconds), duration: t(10)),
+                viewportWidth: 1000, url: nil, duration: t(100), audioStreamIndex: nil
+            )
+        }
+        update(0)
+        update(0.004)
+        #expect(timeline.visibleRange.start == .zero)
+        update(0.008)
+        #expect(timeline.visibleRange.start == .zero)
+        update(0.012)
+        #expect(timeline.visibleRange.start == t(0.012))
     }
 
     @Test

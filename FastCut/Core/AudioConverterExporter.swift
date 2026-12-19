@@ -1,4 +1,5 @@
 import CoreMedia
+import Darwin
 import Foundation
 
 public struct LoudnormMeasurements: Equatable, Sendable {
@@ -51,48 +52,65 @@ public struct LoudnormMeasurements: Equatable, Sendable {
     }
 }
 
+enum FFmpegEncoderListing {
+    struct ExecutableIdentity: Equatable, Sendable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let modifiedSeconds: Int
+        let modifiedNanoseconds: Int
+        let changedSeconds: Int
+        let changedNanoseconds: Int
+
+        init?(url: URL) {
+            var attributes = stat()
+            let result = url.withUnsafeFileSystemRepresentation { path in
+                guard let path else { return Int32(-1) }
+                return stat(path, &attributes)
+            }
+            guard result == 0 else { return nil }
+            device = attributes.st_dev
+            inode = attributes.st_ino
+            size = attributes.st_size
+            modifiedSeconds = attributes.st_mtimespec.tv_sec
+            modifiedNanoseconds = attributes.st_mtimespec.tv_nsec
+            changedSeconds = attributes.st_ctimespec.tv_sec
+            changedNanoseconds = attributes.st_ctimespec.tv_nsec
+        }
+    }
+
+    static func names(in output: ProcessOutput, mediaType: Character) -> Set<String> {
+        let text = String(decoding: output.stdout, as: UTF8.self) + "\n" + output.stderr
+        return Set(text.split(whereSeparator: \.isNewline).compactMap { line -> String? in
+            let columns = line.split(whereSeparator: \.isWhitespace)
+            guard columns.count >= 2, columns[0].count == 6,
+                  columns[0].first == mediaType, columns[1] != "=" else { return nil }
+            return String(columns[1])
+        })
+    }
+}
+
 public final class AudioEncoderResolver: @unchecked Sendable {
     public static let shared = AudioEncoderResolver()
     private let lock = NSLock()
-    private struct ExecutableIdentity: Equatable {
-        let modified: Date?
-        let size: Int?
-    }
-    private var cache: [URL: (identity: ExecutableIdentity, names: Set<String>)] = [:]
+    private var cache: [URL: (identity: FFmpegEncoderListing.ExecutableIdentity, names: Set<String>)] = [:]
 
-    /// FFmpeg's encoder list is small, and a successful lookup is cached by executable.
-    /// Both the synchronous export planner and the executor use the same capabilities.
+    /// Both the synchronous export planner and the executor use the same
+    /// capabilities. Failed or interrupted lookups never populate the cache.
     public func encoders(ffmpegURL: URL?) -> Set<String>? {
-        guard let ffmpegURL else { return nil }
-        let key = ffmpegURL.resolvingSymlinksInPath()
-        let attributes = try? key.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
-        let identity = ExecutableIdentity(modified: attributes?.contentModificationDate, size: attributes?.fileSize)
-        lock.lock()
-        defer { lock.unlock() }
-        if let cached = cache[key], cached.identity == identity { return cached.names }
-        let process = Process()
-        process.executableURL = key
-        process.arguments = ["-hide_banner", "-encoders"]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        process.standardInput = FileHandle.nullDevice
-        do {
-            try process.run()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            guard process.terminationStatus == 0 else { return nil }
-            let result = Set(String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline).compactMap { line -> String? in
-                let columns = line.split(whereSeparator: \.isWhitespace)
-                guard columns.count >= 2, columns[0].count == 6, columns[0].first == "A", columns[1] != "=" else { return nil }
-                return String(columns[1])
-            })
-            guard !result.isEmpty else { return nil }
-            cache[key] = (identity, result)
-            return result
-        } catch {
-            return nil
+        guard let key = ffmpegURL?.resolvingSymlinksInPath(),
+              let identity = FFmpegEncoderListing.ExecutableIdentity(url: key) else { return nil }
+        if let cached = lock.withLock({ cache[key] }), cached.identity == identity {
+            return cached.names
         }
+        guard let output = try? ProcessRunner().runSynchronously(
+            executableURL: key, arguments: ["-hide_banner", "-encoders"], timeout: 10
+        ) else { return nil }
+
+        let names = FFmpegEncoderListing.names(in: output, mediaType: "A")
+        guard !names.isEmpty, FFmpegEncoderListing.ExecutableIdentity(url: key) == identity else { return nil }
+        lock.withLock { cache[key] = (identity, names) }
+        return names
     }
 }
 
@@ -430,11 +448,11 @@ public final class AudioConverterExporter: Sendable {
         plan: ExportPlan,
         sourceRange: CMTimeRange,
         sourceMediaInfo: MediaInfo? = nil,
+        allowOverwrite: Bool = true,
         onProgress: @escaping @Sendable (ExportProgress) -> Void
     ) async throws -> ExportResult {
         guard plan.canExport else {
-            let reason = plan.blockingIssues.first?.message ?? "Export plan is invalid."
-            throw StreamCopyExportError.invalidPlan(reason)
+            throw StreamCopyExportError.invalidPlan(issue: plan.blockingIssues.first, fallback: "Export plan is invalid.")
         }
         guard plan.mode == .audioConvert, let settings = plan.audioConversion else {
             throw StreamCopyExportError.invalidPlan("AudioConverterExporter requires an audio conversion plan.")
@@ -605,7 +623,7 @@ public final class AudioConverterExporter: Sendable {
         let fileSize = report.fileSize
         let verified = report.verifiedMediaInfo
 
-        try OutputFiles.publish(tempFinalURL, to: plan.outputURL, protecting: [plan.sourceURL])
+        try OutputFiles.publish(tempFinalURL, to: plan.outputURL, protecting: [plan.sourceURL], allowOverwrite: allowOverwrite)
 
         onProgress(ExportProgress(
             fractionCompleted: 1.0,

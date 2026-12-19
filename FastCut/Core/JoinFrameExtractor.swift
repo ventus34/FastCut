@@ -70,7 +70,7 @@ public final class JoinFrameExtractor: Sendable {
             url.path
         ]
 
-        guard let output = try? await runner.run(executableURL: ffprobe, arguments: args) else {
+        guard let output = try? await runner.run(executableURL: ffprobe, arguments: args, timeout: 60) else {
             return []
         }
 
@@ -220,7 +220,7 @@ public final class JoinFrameExtractor: Sendable {
             "pipe:1"
         ]
 
-        guard let output = try? await runner.run(executableURL: ffmpeg, arguments: args),
+        guard let output = try? await runner.run(executableURL: ffmpeg, arguments: args, timeout: 60),
               !output.stdout.isEmpty else {
             return nil
         }

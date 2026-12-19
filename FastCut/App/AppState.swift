@@ -282,6 +282,9 @@ public final class AppState {
         self.playbackController.onProgramEnded = { [weak self] in
             self?.handleCompilationClipPlaybackEnded()
         }
+        self.playbackController.onDecodeWarning = { [weak self] message in
+            self?.showToast(message, isError: true)
+        }
     }
 
     deinit {
@@ -319,13 +322,16 @@ public final class AppState {
     public var canRedo: Bool { history.canRedo }
     public var canRemoveOrKeep: Bool { session?.selection != nil }
 
+    private var hasForegroundExport: Bool {
+        export.isExporting || merge.isMerging || compilation.isExporting || split.isExportingExactSplit
+    }
+
     public var isModalOrBusy: Bool {
-        export.isShowingSheet || export.isExporting || export.pendingQuickExport != nil
-            || merge.isShowingSheet || merge.isMerging
-            || compilation.isShowingExportSheet || compilation.isExporting
+        hasForegroundExport || export.isShowingSheet || export.pendingQuickExport != nil
+            || merge.isShowingSheet || compilation.isShowingExportSheet
             || batch.isShowingSheet || pendingMultiFileURLs != nil || isShowingPresetsSheet
             || isShowingShortcutsSheet || isShowingDetectionSheet
-            || isShowingSplitSheet || split.isExportingExactSplit
+            || isShowingSplitSheet
             || isShowingJoinInspector || isTimecodeJumpFocused
     }
 
@@ -493,7 +499,7 @@ public final class AppState {
     // MARK: - File Opening, Resume & Drop
 
     public func openVideoPicker() {
-        guard !export.isExporting && !merge.isMerging && !compilation.isExporting && !split.isExportingExactSplit else {
+        guard !hasForegroundExport else {
             showToast("Finish or cancel active export before opening another file", isError: true)
             return
         }
@@ -516,7 +522,7 @@ public final class AppState {
     }
 
     public func openFolderPicker() {
-        guard !export.isExporting && !merge.isMerging && !compilation.isExporting && !split.isExportingExactSplit else {
+        guard !hasForegroundExport else {
             showToast("Finish or cancel active export before opening a folder", isError: true)
             return
         }
@@ -590,7 +596,7 @@ public final class AppState {
     }
 
     public func openVideo(url: URL, restoring savedSession: SavedSession? = nil) {
-        guard !export.isExporting && !merge.isMerging && !compilation.isExporting && !split.isExportingExactSplit else {
+        guard !hasForegroundExport else {
             showToast("Finish or cancel active operation before opening another file", isError: true)
             return
         }
@@ -623,7 +629,7 @@ public final class AppState {
         warningBanner: String?,
         toastOnLoad: String?
     ) {
-        guard !export.isExporting && !merge.isMerging && !compilation.isExporting && !split.isExportingExactSplit else {
+        guard !hasForegroundExport else {
             showToast("Finish or cancel active operation before switching videos", isError: true)
             return
         }
@@ -733,6 +739,9 @@ public final class AppState {
                         )
                         guard !Task.isCancelled, self.sessionGeneration == generation else { return }
                         if !ok {
+                            if case .failed(let reason) = self.playbackController.status {
+                                self.showToast(reason, isError: true)
+                            }
                             self.playbackController.configurePreviewOnly(
                                 duration: effectiveDuration,
                                 nominalFPS: 20,
@@ -753,6 +762,9 @@ public final class AppState {
                         )
                         guard !Task.isCancelled, self.sessionGeneration == generation else { return }
                         if !ok {
+                            if case .failed(let reason) = self.playbackController.status {
+                                self.showToast(reason, isError: true)
+                            }
                             self.playbackController.configurePreviewOnly(
                                 duration: effectiveDuration,
                                 nominalFPS: info.primaryVideo?.nominalFPS,
@@ -892,7 +904,7 @@ public final class AppState {
     }
 
     public func openProjectPicker() {
-        guard !export.isExporting && !merge.isMerging && !compilation.isExporting && !split.isExportingExactSplit else {
+        guard !hasForegroundExport else {
             showToast("Finish or cancel active export before opening a project", isError: true)
             return
         }
@@ -907,7 +919,7 @@ public final class AppState {
         relinkExternalAudio: ((String) -> URL?)? = nil,
         relinkExternalSubtitle: ((String) -> URL?)? = nil
     ) -> Bool {
-        guard !export.isExporting && !merge.isMerging && !compilation.isExporting && !split.isExportingExactSplit else {
+        guard !hasForegroundExport else {
             showToast("Finish or cancel active operation before opening a project", isError: true)
             return false
         }
@@ -997,6 +1009,7 @@ public final class AppState {
             } catch {
                 guard !Task.isCancelled, self.sessionGeneration == generation else { return }
                 self.isRemuxingPreview = false
+                self.showToast("Preview remux failed: \(error.localizedDescription)", isError: true)
             }
         }
     }
@@ -1054,7 +1067,8 @@ public final class AppState {
                         "-f", "image2pipe",
                         "-vcodec", "png",
                         "pipe:1"
-                    ]
+                    ],
+                    timeout: 60
                 )
                 guard !Task.isCancelled, self.sessionGeneration == generation,
                       let image = NSImage(data: output.stdout) else { return }
@@ -1120,12 +1134,16 @@ public final class AppState {
 
     // MARK: - Transport, Audio & Zoom
 
-    public func scrub(to time: CMTime) {
+    public func scrub(to time: CMTime, coalescing: Bool = false) {
         playbackController.pause()
-        playbackController.seek(to: time, exact: true)
+        playbackController.seek(to: time, exact: true, coalescing: coalescing)
         if let matched = session?.segmentContaining(time) {
             selectedSegmentID = matched.id
         }
+    }
+
+    public func finishScrub() {
+        playbackController.finishPendingScrub()
     }
 
     public func setPreviewMode(_ mode: PlaybackPreviewMode) {
@@ -2401,7 +2419,7 @@ public final class AppState {
     // MARK: - Compilation Workspace
 
     public func openCompilation(urls: [URL], folderURL: URL? = nil, preserveOrder: Bool = false) {
-        guard !export.isExporting && !merge.isMerging && !compilation.isExporting && !split.isExportingExactSplit else {
+        guard !hasForegroundExport else {
             showToast("Finish or cancel active operation before opening a compilation", isError: true)
             return
         }
@@ -2480,7 +2498,7 @@ public final class AppState {
 
     public func selectCompilationClip(id: UUID, autoPlayFromFirstSegment: Bool = false) {
         guard compilation.isActive else { return }
-        guard !export.isExporting && !merge.isMerging && !compilation.isExporting && !split.isExportingExactSplit else {
+        guard !hasForegroundExport else {
             showToast("Finish or cancel active operation before switching clips", isError: true)
             return
         }

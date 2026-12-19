@@ -68,7 +68,7 @@ public final class MediaDetector: Sendable {
     ) -> [String] {
         let filter = String(format: "silencedetect=n=%.1fdB:d=%.2f", noiseDB, max(0.05, minDuration))
         return [
-            "-nostdin", "-hide_banner", "-nostats",
+            "-nostdin", "-hide_banner", "-nostats", "-progress", "pipe:1",
             "-i", url.path,
             "-map", "0:\(audioStreamIndex)",
             "-vn", "-sn", "-dn",
@@ -117,7 +117,7 @@ public final class MediaDetector: Sendable {
         }
         let filter = String(format: "blackdetect=d=%.2f:pix_th=%.2f", max(0.04, minDuration), min(1.0, max(0.01, pixelThreshold)))
         let args = [
-            "-nostdin", "-hide_banner", "-nostats",
+            "-nostdin", "-hide_banner", "-nostats", "-progress", "pipe:1",
             "-i", url.path,
             "-vf", filter,
             "-an", "-f", "null", "-"
@@ -142,7 +142,7 @@ public final class MediaDetector: Sendable {
         }
         let filter = String(format: "scdet=threshold=%.1f", max(1.0, threshold))
         let args = [
-            "-nostdin", "-hide_banner", "-nostats",
+            "-nostdin", "-hide_banner", "-nostats", "-progress", "pipe:1",
             "-i", url.path,
             "-vf", filter,
             "-an", "-f", "null", "-"

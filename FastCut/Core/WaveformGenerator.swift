@@ -137,9 +137,8 @@ private final class StreamingPCMLevelAccumulator: @unchecked Sendable {
 }
 
 public actor WaveformGenerator {
-    private var cache: [String: WaveformData] = [:]
     private var pyramidCache: [String: WaveformPyramid] = [:]
-    private var cachedURL: URL?
+    private var cachedIdentity: CacheFileIdentity?
     private var generation: Int = 0
     private let runner: ProcessRunner
     private let ffmpegURL: URL?
@@ -157,9 +156,17 @@ public actor WaveformGenerator {
 
     public func clearCache() {
         generation += 1
-        cache.removeAll()
         pyramidCache.removeAll()
-        cachedURL = nil
+        cachedIdentity = nil
+    }
+
+    private func prepareSource(_ url: URL) -> CacheFileIdentity? {
+        guard !Task.isCancelled, let identity = CacheFileIdentity.compute(for: url) else { return nil }
+        if cachedIdentity != identity {
+            clearCache()
+            cachedIdentity = identity
+        }
+        return identity
     }
 
     public func generatePyramid(
@@ -171,28 +178,26 @@ public actor WaveformGenerator {
             return nil
         }
         let standardized = url.standardizedFileURL
-        if cachedURL != standardized {
-            clearCache()
-            cachedURL = standardized
-        }
+        guard let identity = prepareSource(standardized) else { return nil }
+        let activeGeneration = generation
 
-        let cacheKey = "pyramid:\(audioStreamIndex)"
-        if let existing = pyramidCache[cacheKey] {
+        let signature = "wf_pyramid_v2_s\(audioStreamIndex)_d\(duration.seconds.bitPattern)"
+        if let existing = pyramidCache[signature] {
             return existing
         }
 
-        let signature = "wf_pyramid_v1_s\(audioStreamIndex)"
-        if let diskCache,
-           let cached = await diskCache.loadWaveformPyramid(
-               for: standardized,
-               audioStreamIndex: audioStreamIndex,
-               signature: signature
-           ) {
-            pyramidCache[cacheKey] = cached
+        let cached = await diskCache?.loadWaveformPyramid(
+            identity: identity,
+            audioStreamIndex: audioStreamIndex,
+            signature: signature
+        )
+        guard !Task.isCancelled, generation == activeGeneration else { return nil }
+        if let cached {
+            guard CacheFileIdentity.compute(for: standardized) == identity else { return nil }
+            pyramidCache[signature] = cached
             return cached
         }
 
-        let activeGeneration = generation
         guard let ffmpeg = ffmpegURL ?? ToolLocator.locate("ffmpeg") else {
             return nil
         }
@@ -229,7 +234,8 @@ public actor WaveformGenerator {
         )) != nil else {
             return nil
         }
-        guard !Task.isCancelled, self.generation == activeGeneration else {
+        guard !Task.isCancelled, generation == activeGeneration,
+              CacheFileIdentity.compute(for: standardized) == identity else {
             return nil
         }
 
@@ -244,15 +250,16 @@ public actor WaveformGenerator {
         levels.append(finest)
 
         let pyramid = WaveformPyramid(durationSeconds: duration.seconds, levels: levels)
-        pyramidCache[cacheKey] = pyramid
+        pyramidCache[signature] = pyramid
         if let diskCache {
             await diskCache.storeWaveformPyramid(
                 pyramid,
-                for: standardized,
+                identity: identity,
                 audioStreamIndex: audioStreamIndex,
                 signature: signature
             )
         }
+        guard !Task.isCancelled, generation == activeGeneration else { return nil }
         return pyramid
     }
 
@@ -266,6 +273,7 @@ public actor WaveformGenerator {
             return nil
         }
         let standardized = url.standardizedFileURL
+        guard let identity = prepareSource(standardized) else { return nil }
         let activeGeneration = generation
         guard let ffmpeg = ffmpegURL ?? ToolLocator.locate("ffmpeg") else {
             return nil
@@ -304,7 +312,8 @@ public actor WaveformGenerator {
         )) != nil else {
             return nil
         }
-        guard !Task.isCancelled, self.generation == activeGeneration else {
+        guard !Task.isCancelled, generation == activeGeneration,
+              CacheFileIdentity.compute(for: standardized) == identity else {
             return nil
         }
 
@@ -322,25 +331,12 @@ public actor WaveformGenerator {
         guard bucketCount > 0, duration.isValidNumeric, duration.seconds > 0.05 else {
             return nil
         }
-        let standardized = url.standardizedFileURL
-        if cachedURL != standardized {
-            clearCache()
-            cachedURL = standardized
-        }
-
-        let cacheKey = "\(audioStreamIndex):\(bucketCount)"
-        if let existing = cache[cacheKey] {
-            return existing
-        }
-
-        if let pyramid = await generatePyramid(for: standardized, audioStreamIndex: audioStreamIndex, duration: duration) {
+        if let pyramid = await generatePyramid(for: url, audioStreamIndex: audioStreamIndex, duration: duration) {
             let fullRange = CMTimeRange(start: .zero, duration: duration)
             let sliced = pyramid.slice(for: fullRange, targetBuckets: bucketCount)
             let resampled = Self.downsamplePeaks(sliced.peaks, to: bucketCount)
             if !resampled.isEmpty {
-                let data = WaveformData(peaks: resampled, duration: duration)
-                cache[cacheKey] = data
-                return data
+                return WaveformData(peaks: resampled, duration: duration)
             }
         }
         return nil

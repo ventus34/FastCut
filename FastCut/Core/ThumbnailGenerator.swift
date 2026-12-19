@@ -10,7 +10,7 @@ public struct TimelineThumbnail: Identifiable, Sendable {
     public let image: CGImage
 
     public init(time: CMTime, image: CGImage) {
-        self.id = Int64((time.seconds * 1000.0).rounded())
+        self.id = CMTimeConvertScale(time, timescale: 60_000, method: .default).value
         self.time = time
         self.image = image
     }
@@ -24,9 +24,9 @@ public struct TimelineThumbnailTile: Identifiable, Sendable {
     public let isOverview: Bool
 
     public init(time: CMTime, range: CMTimeRange, image: CGImage, isOverview: Bool) {
-        let startMs = Int64((range.start.seconds * 1000.0).rounded())
-        let durMs = Int64((range.duration.seconds * 1000.0).rounded())
-        self.id = "\(isOverview ? "ov" : "dt")-\(startMs)-\(durMs)"
+        let startTicks = CMTimeConvertScale(range.start, timescale: 60_000, method: .default).value
+        let durationTicks = CMTimeConvertScale(range.duration, timescale: 60_000, method: .default).value
+        self.id = "\(isOverview ? "ov" : "dt")-\(startTicks)-\(durationTicks)"
         self.time = time
         self.range = range
         self.image = image
@@ -35,9 +35,15 @@ public struct TimelineThumbnailTile: Identifiable, Sendable {
 }
 
 public actor ThumbnailGenerator {
-    private var cache: [Int64: CGImage] = [:]
-    private var cacheOrder: [Int64] = []
-    private var cachedURL: URL?
+    private struct Target: Sendable {
+        let index: Int
+        let time: CMTime
+        let range: CMTimeRange
+    }
+
+    private var cache: [String: CGImage] = [:]
+    private var cacheOrder: [String] = []
+    private var cachedIdentity: CacheFileIdentity?
     private var generation: Int = 0
     private let maxCachedFrames = 180
     private let runner: ProcessRunner
@@ -58,7 +64,7 @@ public actor ThumbnailGenerator {
         generation += 1
         cache.removeAll()
         cacheOrder.removeAll()
-        cachedURL = nil
+        cachedIdentity = nil
     }
 
     public func generateOverviewStrip(
@@ -68,29 +74,26 @@ public actor ThumbnailGenerator {
         onBatch: @escaping @Sendable ([TimelineThumbnailTile]) -> Void
     ) async -> [TimelineThumbnailTile] {
         guard count > 0, duration.isValidNumeric, duration.seconds > 0.05 else { return [] }
-        let fullRange = CMTimeRange(start: .zero, duration: duration)
         let step = duration.seconds / Double(count)
-        let targets: [(index: Int, time: CMTime, range: CMTimeRange, bucket: Int64)] = (0..<count).map { idx in
+        let targets: [Target] = (0..<count).map { idx in
             let startSec = Double(idx) * step
             let endSec = min(duration.seconds, Double(idx + 1) * step)
             let centerSec = (startSec + endSec) * 0.5
-            let targetTime = CMTime(seconds: centerSec, preferredTimescale: 600)
+            let targetTime = CMTime(seconds: centerSec, preferredTimescale: 60_000)
             let range = CMTimeRange(
-                start: CMTime(seconds: startSec, preferredTimescale: 600),
-                end: CMTime(seconds: endSec, preferredTimescale: 600)
+                start: CMTime(seconds: startSec, preferredTimescale: 60_000),
+                end: CMTime(seconds: endSec, preferredTimescale: 60_000)
             )
-            let bucket = Int64((centerSec * 100.0).rounded())
-            return (idx, targetTime, range, bucket)
+            return Target(index: idx, time: targetTime, range: range)
         }
-        _ = fullRange
-        return await extractTiles(
+        let tiles = await extractTiles(
             for: url,
-            duration: duration,
             targets: targets,
             isOverview: true,
             toleranceSeconds: max(0.15, step * 0.45),
             onBatch: onBatch
         )
+        return targets.compactMap { tiles[$0.index] }
     }
 
     public func generateViewportStrip(
@@ -108,43 +111,52 @@ public actor ThumbnailGenerator {
             ? clampedVisible
             : fullRange
 
-        // Add 35% overscan on both sides so smooth scrolling hits already-decoded tiles
-        let overscanSec = effectiveVisible.duration.seconds * 0.35
-        let winStartSec = max(0.0, effectiveVisible.start.seconds - overscanSec)
-        let winEndSec = min(duration.seconds, effectiveVisible.end.seconds + overscanSec)
-
-        // Quantize grid density to zoom tier so nearby zoom levels share cached buckets
-        let safeViewport = max(240.0, Double(viewportWidth))
-        let baseTilesPerScreen = max(12.0, min(28.0, (safeViewport / 68.0).rounded()))
-        let tier = max(0, min(5, Int(floor(log2(max(1.0, zoom))))))
-        let totalGridTiles = max(12, Int(baseTilesPerScreen) * (1 << tier))
+        let fetchRange = Self.viewportFetchRange(effectiveVisible, duration: duration)
+        let totalGridTiles = Self.viewportGridTileCount(viewportWidth: viewportWidth, zoom: zoom)
         let stepSec = duration.seconds / Double(totalGridTiles)
 
-        let firstIdx = max(0, Int((winStartSec / stepSec).rounded(.down)))
-        let lastIdx = min(totalGridTiles - 1, Int((winEndSec / stepSec).rounded(.down)))
+        let firstIdx = max(0, Int((fetchRange.start.seconds / stepSec).rounded(.down)))
+        let lastIdx = min(totalGridTiles - 1, Int((fetchRange.end.seconds / stepSec).rounded(.down)))
         guard firstIdx <= lastIdx else { return [] }
 
-        let targets: [(index: Int, time: CMTime, range: CMTimeRange, bucket: Int64)] = (firstIdx...lastIdx).enumerated().map { offset, gridIdx in
+        let targets: [Target] = (firstIdx...lastIdx).enumerated().map { offset, gridIdx in
             let startSec = Double(gridIdx) * stepSec
             let endSec = min(duration.seconds, Double(gridIdx + 1) * stepSec)
             let centerSec = (startSec + endSec) * 0.5
-            let targetTime = CMTime(seconds: centerSec, preferredTimescale: 600)
+            let targetTime = CMTime(seconds: centerSec, preferredTimescale: 60_000)
             let range = CMTimeRange(
-                start: CMTime(seconds: startSec, preferredTimescale: 600),
-                end: CMTime(seconds: endSec, preferredTimescale: 600)
+                start: CMTime(seconds: startSec, preferredTimescale: 60_000),
+                end: CMTime(seconds: endSec, preferredTimescale: 60_000)
             )
-            let bucket = Int64((centerSec * 100.0).rounded())
-            return (offset, targetTime, range, bucket)
+            return Target(index: offset, time: targetTime, range: range)
         }
 
-        return await extractTiles(
+        let tiles = await extractTiles(
             for: url,
-            duration: duration,
             targets: targets,
             isOverview: false,
             toleranceSeconds: max(0.04, min(0.35, stepSec * 0.35)),
             onBatch: onBatch
         )
+        return targets.compactMap { tiles[$0.index] }
+    }
+
+    nonisolated static func viewportFetchRange(_ visible: CMTimeRange, duration: CMTime) -> CMTimeRange {
+        let overscan = visible.duration.seconds * 0.35
+        let start = max(0, visible.start.seconds - overscan)
+        let end = min(duration.seconds, visible.end.seconds + overscan)
+        return CMTimeRange(
+            start: CMTime(seconds: start, preferredTimescale: 60_000),
+            end: CMTime(seconds: end, preferredTimescale: 60_000)
+        )
+    }
+
+    nonisolated static func viewportGridTileCount(viewportWidth: CGFloat, zoom: Double) -> Int {
+        let safeViewport = max(240.0, viewportWidth.isFinite ? Double(viewportWidth) : 800)
+        let baseTilesPerScreen = max(12.0, min(28.0, (safeViewport / 68.0).rounded()))
+        let safeZoom = zoom.isFinite ? min(32.0, max(1.0, zoom)) : 1
+        let tier = Int(floor(log2(safeZoom)))
+        return max(12, Int(baseTilesPerScreen) * (1 << tier))
     }
 
     public func generateStrip(
@@ -165,196 +177,159 @@ public actor ThumbnailGenerator {
         targets: [(id: UUID, midpoint: CMTime)]
     ) async -> [(UUID, CGImage)] {
         guard !targets.isEmpty, duration.isValidNumeric, duration.seconds > 0.05 else { return [] }
-        let mapped: [(index: Int, time: CMTime, range: CMTimeRange, bucket: Int64)] = targets.enumerated().map { idx, entry in
+        let mapped: [Target] = targets.enumerated().compactMap { index, entry in
+            guard entry.midpoint.isValidNumeric else { return nil }
             let sec = min(max(0, entry.midpoint.seconds), duration.seconds)
-            let t = CMTime(seconds: sec, preferredTimescale: 600)
-            let range = CMTimeRange(start: t, duration: CMTime(seconds: 0.1, preferredTimescale: 600))
-            let bucket = Int64((sec * 100.0).rounded())
-            return (idx, t, range, bucket)
+            let time = CMTime(seconds: sec, preferredTimescale: 60_000)
+            let range = CMTimeRange(start: time, duration: CMTime(value: 1, timescale: 10))
+            return Target(index: index, time: time, range: range)
         }
         let tiles = await extractTiles(
             for: url,
-            duration: duration,
             targets: mapped,
             isOverview: false,
-            toleranceSeconds: 0.25,
+            toleranceSeconds: 0,
             onBatch: { _ in }
         )
-        var result: [(UUID, CGImage)] = []
-        for tile in tiles {
-            let tileMs = Int64((tile.time.seconds * 100.0).rounded())
-            if let match = targets.first(where: { Int64((min(max(0, $0.midpoint.seconds), duration.seconds) * 100.0).rounded()) == tileMs }) {
-                result.append((match.id, tile.image))
-            }
+        return mapped.compactMap { target in
+            tiles[target.index].map { (targets[target.index].id, $0.image) }
         }
-        return result
     }
 
     private func extractTiles(
         for url: URL,
-        duration: CMTime,
-        targets: [(index: Int, time: CMTime, range: CMTimeRange, bucket: Int64)],
+        targets: [Target],
         isOverview: Bool,
         toleranceSeconds: Double,
         onBatch: @escaping @Sendable ([TimelineThumbnailTile]) -> Void
-    ) async -> [TimelineThumbnailTile] {
-        guard !targets.isEmpty else { return [] }
-
+    ) async -> [Int: TimelineThumbnailTile] {
         let standardized = url.standardizedFileURL
-        if cachedURL != standardized {
+        guard !targets.isEmpty, !Task.isCancelled,
+              let identity = CacheFileIdentity.compute(for: standardized) else { return [:] }
+
+        if cachedIdentity != identity {
             clearCache()
-            cachedURL = standardized
+            cachedIdentity = identity
         }
         let activeGeneration = generation
+        let tolerance = CMTime(seconds: toleranceSeconds, preferredTimescale: 60_000)
+
+        // Include the actual requested time and decode tolerance in both caches.
+        // An approximate overview frame must not satisfy a precise storyboard request.
+        func signature(_ time: CMTime) -> String {
+            "thumb_v2_\(time.value)_tol\(tolerance.value)_240x136"
+        }
 
         var slotImages: [Int: TimelineThumbnailTile] = [:]
-        var missingTargets: [(index: Int, time: CMTime, range: CMTimeRange, bucket: Int64)] = []
-
-        for target in targets {
-            if let cached = cache[target.bucket] {
-                touchInMemoryCache(bucket: target.bucket)
+        func record(_ image: CGImage, for targets: [Target]) {
+            for target in targets {
                 slotImages[target.index] = TimelineThumbnailTile(
                     time: target.time,
                     range: target.range,
-                    image: cached,
+                    image: image,
                     isOverview: isOverview
                 )
-            } else if let diskCache,
-                      let diskImg = await diskCache.loadThumbnail(
-                          for: standardized,
-                          streamIndex: 0,
-                          timeBucketMs: target.bucket * 10,
-                          maxDimension: 240
-                      ) {
-                storeInCache(diskImg, bucket: target.bucket)
-                slotImages[target.index] = TimelineThumbnailTile(
-                    time: target.time,
-                    range: target.range,
-                    image: diskImg,
-                    isOverview: isOverview
-                )
-            } else {
-                missingTargets.append(target)
             }
         }
 
-        if missingTargets.isEmpty {
-            let ordered = targets.compactMap { slotImages[$0.index] }
-            onBatch(ordered)
-            return ordered
+        func publishBatch() {
+            onBatch(targets.compactMap { slotImages[$0.index] })
         }
 
+        let groups = Dictionary(grouping: targets, by: { $0.time.value })
+        var seen = Set<Int64>()
+        let times = targets.map(\.time).filter { seen.insert($0.value).inserted }
+        var missingTimes: [CMTime] = []
+        for time in times {
+            guard !Task.isCancelled, generation == activeGeneration else { return [:] }
+            let key = signature(time)
+            if let cached = cache[key] {
+                touchInMemoryCache(key: key)
+                record(cached, for: groups[time.value] ?? [])
+            } else {
+                let diskImage = await diskCache?.loadThumbnail(identity: identity, signature: key)
+                guard !Task.isCancelled, generation == activeGeneration else { return [:] }
+                if let diskImage {
+                    storeInCache(diskImage, key: key)
+                    record(diskImage, for: groups[time.value] ?? [])
+                } else {
+                    missingTimes.append(time)
+                }
+            }
+        }
+
+        if missingTimes.isEmpty {
+            guard CacheFileIdentity.compute(for: standardized) == identity else { return [:] }
+            publishBatch()
+            return slotImages
+        }
         if !slotImages.isEmpty {
-            let initial = targets.compactMap { slotImages[$0.index] }
-            onBatch(initial)
+            publishBatch()
         }
 
         let asset = AVURLAsset(url: standardized)
         let isPlayable = (try? await asset.load(.isPlayable)) ?? false
-        guard !Task.isCancelled, self.generation == activeGeneration else {
-            return []
-        }
+        guard !Task.isCancelled, generation == activeGeneration else { return [:] }
 
+        var decodedTimes = Set<Int64>()
         if isPlayable {
             let generator = AVAssetImageGenerator(asset: asset)
             generator.appliesPreferredTrackTransform = true
             generator.maximumSize = CGSize(width: 240, height: 136)
-            let tolerance = CMTime(seconds: toleranceSeconds, preferredTimescale: 600)
             generator.requestedTimeToleranceBefore = tolerance
             generator.requestedTimeToleranceAfter = tolerance
 
-            let requestedTimes = missingTargets.map(\.time)
-            var bucketLookup: [Int64: (index: Int, time: CMTime, range: CMTimeRange, bucket: Int64)] = [:]
-            for item in missingTargets {
-                let key = Int64((item.time.seconds * 1000.0).rounded())
-                bucketLookup[key] = item
-            }
-
-            var decodedCount = 0
-            for await result in generator.images(for: requestedTimes) {
-                guard !Task.isCancelled, self.generation == activeGeneration else {
-                    return []
-                }
-                if let cgImage = try? result.image {
-                    let key = Int64((result.requestedTime.seconds * 1000.0).rounded())
-                    if let target = bucketLookup[key] {
-                        storeInCache(cgImage, bucket: target.bucket)
-                        if let diskCache {
-                            await diskCache.storeThumbnail(
-                                cgImage,
-                                for: standardized,
-                                streamIndex: 0,
-                                timeBucketMs: target.bucket * 10,
-                                maxDimension: 240
-                            )
-                        }
-                        slotImages[target.index] = TimelineThumbnailTile(
-                            time: target.time,
-                            range: target.range,
-                            image: cgImage,
-                            isOverview: isOverview
-                        )
-                        decodedCount += 1
-                        if decodedCount % 4 == 0 {
-                            onBatch(targets.compactMap { slotImages[$0.index] })
-                        }
+            for await result in generator.images(for: missingTimes) {
+                guard !Task.isCancelled, generation == activeGeneration else { return [:] }
+                let time = CMTimeConvertScale(result.requestedTime, timescale: 60_000, method: .default)
+                if let image = try? result.image, let group = groups[time.value] {
+                    guard await cacheDecodedImage(image, key: signature(time), identity: identity, generation: activeGeneration) else {
+                        return [:]
+                    }
+                    record(image, for: group)
+                    if decodedTimes.insert(time.value).inserted, decodedTimes.count % 4 == 0 {
+                        publishBatch()
                     }
                 }
             }
         }
 
-        let remainingTargets = missingTargets.filter { slotImages[$0.index] == nil }
-        if !remainingTargets.isEmpty, let ffmpeg = ffmpegURL ?? ToolLocator.locate("ffmpeg") {
+        let remainingTimes = missingTimes.filter { !decodedTimes.contains($0.value) }
+        if !remainingTimes.isEmpty, let ffmpeg = ffmpegURL ?? ToolLocator.locate("ffmpeg") {
             let maxConcurrent = 4
             let runner = self.runner
             var nextIdx = 0
 
-            await withTaskGroup(of: (Int, CMTime, CMTimeRange, Int64, CGImage?).self) { group in
+            await withTaskGroup(of: (CMTime, CGImage?).self) { group in
                 func enqueueNext() {
-                    guard nextIdx < remainingTargets.count, !Task.isCancelled else { return }
-                    let target = remainingTargets[nextIdx]
+                    guard nextIdx < remainingTimes.count, !Task.isCancelled else { return }
+                    let time = remainingTimes[nextIdx]
                     nextIdx += 1
                     group.addTask {
-                        let cgImage = await Self.extractFFmpegThumbnail(
-                            ffmpeg: ffmpeg,
-                            runner: runner,
-                            url: standardized,
-                            at: target.time
+                        let image = await Self.extractFFmpegThumbnail(
+                            ffmpeg: ffmpeg, runner: runner, url: standardized, at: time
                         )
-                        return (target.index, target.time, target.range, target.bucket, cgImage)
+                        return (time, image)
                     }
                 }
 
-                for _ in 0..<min(maxConcurrent, remainingTargets.count) {
+                for _ in 0..<min(maxConcurrent, remainingTimes.count) {
                     enqueueNext()
                 }
 
-                var decodedCount = 0
-                for await (index, time, range, bucket, cgImage) in group {
-                    guard !Task.isCancelled, self.generation == activeGeneration else {
+                for await (time, image) in group {
+                    guard !Task.isCancelled, generation == activeGeneration else {
                         group.cancelAll()
                         return
                     }
-                    if let cgImage {
-                        storeInCache(cgImage, bucket: bucket)
-                        if let diskCache {
-                            await diskCache.storeThumbnail(
-                                cgImage,
-                                for: standardized,
-                                streamIndex: 0,
-                                timeBucketMs: bucket * 10,
-                                maxDimension: 240
-                            )
+                    if let image, let targets = groups[time.value] {
+                        guard await cacheDecodedImage(image, key: signature(time), identity: identity, generation: activeGeneration) else {
+                            group.cancelAll()
+                            return
                         }
-                        slotImages[index] = TimelineThumbnailTile(
-                            time: time,
-                            range: range,
-                            image: cgImage,
-                            isOverview: isOverview
-                        )
-                        decodedCount += 1
-                        if decodedCount % 4 == 0 {
-                            onBatch(targets.compactMap { slotImages[$0.index] })
+                        record(image, for: targets)
+                        if decodedTimes.insert(time.value).inserted, decodedTimes.count % 4 == 0 {
+                            publishBatch()
                         }
                     }
                     enqueueNext()
@@ -362,12 +337,28 @@ public actor ThumbnailGenerator {
             }
         }
 
-        guard !Task.isCancelled, self.generation == activeGeneration else {
-            return []
+        guard !Task.isCancelled, generation == activeGeneration,
+              CacheFileIdentity.compute(for: standardized) == identity else { return [:] }
+
+        publishBatch()
+        return slotImages
+    }
+
+    private func cacheDecodedImage(
+        _ image: CGImage,
+        key: String,
+        identity: CacheFileIdentity,
+        generation activeGeneration: Int
+    ) async -> Bool {
+        guard !Task.isCancelled, generation == activeGeneration,
+              CacheFileIdentity.compute(for: URL(fileURLWithPath: identity.standardizedPath)) == identity else {
+            return false
         }
-        let finalResults = targets.compactMap { slotImages[$0.index] }
-        onBatch(finalResults)
-        return finalResults
+        storeInCache(image, key: key)
+        if let diskCache {
+            await diskCache.storeThumbnail(image, identity: identity, signature: key)
+        }
+        return !Task.isCancelled && generation == activeGeneration
     }
 
     private static func extractFFmpegThumbnail(
@@ -389,7 +380,7 @@ public actor ThumbnailGenerator {
             "-vcodec", "mjpeg",
             "pipe:1"
         ]
-        guard let output = try? await runner.run(executableURL: ffmpeg, arguments: args),
+        guard let output = try? await runner.run(executableURL: ffmpeg, arguments: args, timeout: 60),
               !output.stdout.isEmpty,
               let source = CGImageSourceCreateWithData(output.stdout as CFData, nil),
               let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
@@ -398,20 +389,20 @@ public actor ThumbnailGenerator {
         return cgImage
     }
 
-    private func touchInMemoryCache(bucket: Int64) {
-        if let idx = cacheOrder.firstIndex(of: bucket) {
+    private func touchInMemoryCache(key: String) {
+        if let idx = cacheOrder.firstIndex(of: key) {
             cacheOrder.remove(at: idx)
-            cacheOrder.append(bucket)
+            cacheOrder.append(key)
         }
     }
 
-    private func storeInCache(_ image: CGImage, bucket: Int64) {
-        if cache[bucket] == nil {
-            cacheOrder.append(bucket)
+    private func storeInCache(_ image: CGImage, key: String) {
+        if cache[key] == nil {
+            cacheOrder.append(key)
         } else {
-            touchInMemoryCache(bucket: bucket)
+            touchInMemoryCache(key: key)
         }
-        cache[bucket] = image
+        cache[key] = image
         while cacheOrder.count > maxCachedFrames {
             let evicted = cacheOrder.removeFirst()
             cache.removeValue(forKey: evicted)

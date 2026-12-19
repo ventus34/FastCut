@@ -3,6 +3,7 @@ import CoreMedia
 import CryptoKit
 import Foundation
 import ImageIO
+import OSLog
 import UniformTypeIdentifiers
 
 public struct CacheFileIdentity: Codable, Equatable, Hashable, Sendable {
@@ -28,35 +29,46 @@ public struct CacheFileIdentity: Codable, Equatable, Hashable, Sendable {
 
     public static func compute(for url: URL) -> CacheFileIdentity? {
         let standardized = url.standardizedFileURL
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: standardized.path) else {
+        let resolved = standardized.resolvingSymlinksInPath()
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: resolved.path),
+              attrs[.type] as? FileAttributeType == .typeRegular,
+              let size = (attrs[.size] as? NSNumber)?.int64Value, size >= 0,
+              let modDate = attrs[.modificationDate] as? Date else {
             return nil
         }
-        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
-        let modDate = (attrs[.modificationDate] as? Date) ?? Date.distantPast
-        let modNs = Int64((modDate.timeIntervalSince1970 * 1_000_000_000.0).rounded())
+        let nanoseconds = (modDate.timeIntervalSince1970 * 1_000_000_000.0).rounded()
+        guard nanoseconds.isFinite, nanoseconds >= Double(Int64.min), nanoseconds < Double(Int64.max) else { return nil }
+        let modNs = Int64(nanoseconds)
         let fileNumber = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value
 
-        guard let handle = try? FileHandle(forReadingFrom: standardized) else {
+        guard let handle = try? FileHandle(forReadingFrom: resolved) else {
             return nil
         }
         defer { try? handle.close() }
 
         let chunkSize = 4096
         var hasher = SHA256()
-        if size <= Int64(chunkSize * 2) {
-            if let data = try? handle.readToEnd() {
+        do {
+            if size <= Int64(chunkSize * 2) {
+                let data = size == 0 ? Data() : (try handle.read(upToCount: Int(size)) ?? Data())
+                guard data.count == size else { return nil }
                 hasher.update(data: data)
-            }
-        } else {
-            if let head = try? handle.read(upToCount: chunkSize) {
+            } else {
+                guard let head = try handle.read(upToCount: chunkSize), head.count == chunkSize else { return nil }
                 hasher.update(data: head)
-            }
-            let tailOffset = UInt64(max(0, size - Int64(chunkSize)))
-            if (try? handle.seek(toOffset: tailOffset)) != nil,
-               let tail = try? handle.read(upToCount: chunkSize) {
+                try handle.seek(toOffset: UInt64(size - Int64(chunkSize)))
+                guard let tail = try handle.read(upToCount: chunkSize), tail.count == chunkSize else { return nil }
                 hasher.update(data: tail)
             }
+        } catch {
+            return nil
         }
+        // Never cache a partial read or combine attributes from different versions of the file.
+        guard standardized.resolvingSymlinksInPath() == resolved,
+              let after = try? FileManager.default.attributesOfItem(atPath: resolved.path),
+              (after[.size] as? NSNumber)?.int64Value == size,
+              after[.modificationDate] as? Date == modDate,
+              (after[.systemFileNumber] as? NSNumber)?.uint64Value == fileNumber else { return nil }
         let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
         return CacheFileIdentity(
             standardizedPath: standardized.path,
@@ -81,6 +93,7 @@ public struct DiskCacheStats: Equatable, Sendable {
 public actor MediaDiskCache {
     public static let formatVersion = 1
     public static let shared = MediaDiskCache()
+    private static let logger = Logger(subsystem: "FastCut", category: "MediaDiskCache")
 
     private enum EntryKind: String, Codable {
         case keyframeIndex
@@ -270,6 +283,14 @@ public actor MediaDiskCache {
         signature: String
     ) -> WaveformPyramid? {
         guard let identity = CacheFileIdentity.compute(for: url) else { return nil }
+        return loadWaveformPyramid(identity: identity, audioStreamIndex: audioStreamIndex, signature: signature)
+    }
+
+    func loadWaveformPyramid(
+        identity: CacheFileIdentity,
+        audioStreamIndex: Int,
+        signature: String
+    ) -> WaveformPyramid? {
         let fileURL = entryFileURL(kind: .waveformPyramid, identity: identity, streamIndex: audioStreamIndex, signature: signature)
         guard let pyramid: WaveformPyramid = loadVerifiedPayload(
             from: fileURL,
@@ -293,8 +314,17 @@ public actor MediaDiskCache {
         audioStreamIndex: Int,
         signature: String
     ) {
-        guard !pyramid.levels.isEmpty,
-              let identity = CacheFileIdentity.compute(for: url) else { return }
+        guard let identity = CacheFileIdentity.compute(for: url) else { return }
+        storeWaveformPyramid(pyramid, identity: identity, audioStreamIndex: audioStreamIndex, signature: signature)
+    }
+
+    func storeWaveformPyramid(
+        _ pyramid: WaveformPyramid,
+        identity: CacheFileIdentity,
+        audioStreamIndex: Int,
+        signature: String
+    ) {
+        guard !pyramid.levels.isEmpty else { return }
         let fileURL = entryFileURL(kind: .waveformPyramid, identity: identity, streamIndex: audioStreamIndex, signature: signature)
         storeVerifiedEnvelope(
             payload: pyramid,
@@ -315,14 +345,17 @@ public actor MediaDiskCache {
         maxDimension: Int
     ) -> CGImage? {
         guard let identity = CacheFileIdentity.compute(for: url) else { return nil }
-        let sig = "thumb_\(timeBucketMs)_\(maxDimension)"
-        let fileURL = entryFileURL(kind: .thumbnail, identity: identity, streamIndex: streamIndex, signature: sig)
+        return loadThumbnail(identity: identity, streamIndex: streamIndex, signature: "thumb_\(timeBucketMs)_\(maxDimension)")
+    }
+
+    func loadThumbnail(identity: CacheFileIdentity, streamIndex: Int = 0, signature: String) -> CGImage? {
+        let fileURL = entryFileURL(kind: .thumbnail, identity: identity, streamIndex: streamIndex, signature: signature)
         guard let thumbPayload: CachedThumbnailPayload = loadVerifiedPayload(
             from: fileURL,
             expectedKind: .thumbnail,
             expectedIdentity: identity,
             expectedStreamIndex: streamIndex,
-            expectedSignature: sig
+            expectedSignature: signature
         ) else {
             return nil
         }
@@ -341,19 +374,20 @@ public actor MediaDiskCache {
         timeBucketMs: Int64,
         maxDimension: Int
     ) {
-        guard let identity = CacheFileIdentity.compute(for: url),
-              let jpegData = encodeJPEG(image) else {
-            return
-        }
-        let sig = "thumb_\(timeBucketMs)_\(maxDimension)"
-        let fileURL = entryFileURL(kind: .thumbnail, identity: identity, streamIndex: streamIndex, signature: sig)
+        guard let identity = CacheFileIdentity.compute(for: url) else { return }
+        storeThumbnail(image, identity: identity, streamIndex: streamIndex, signature: "thumb_\(timeBucketMs)_\(maxDimension)")
+    }
+
+    func storeThumbnail(_ image: CGImage, identity: CacheFileIdentity, streamIndex: Int = 0, signature: String) {
+        guard let jpegData = encodeJPEG(image) else { return }
+        let fileURL = entryFileURL(kind: .thumbnail, identity: identity, streamIndex: streamIndex, signature: signature)
         storeVerifiedEnvelope(
             payload: CachedThumbnailPayload(jpegData: jpegData),
             to: fileURL,
             kind: .thumbnail,
             identity: identity,
             streamIndex: streamIndex,
-            signature: sig
+            signature: signature
         )
     }
 
@@ -414,7 +448,9 @@ public actor MediaDiskCache {
             try data.write(to: fileURL, options: .atomic)
             touchEntry(at: fileURL)
             evictIfNeeded()
-        } catch {}
+        } catch {
+            Self.logger.error("Could not save media cache entry: \(error.localizedDescription, privacy: .private)")
+        }
     }
 
     private func entryFileURL(

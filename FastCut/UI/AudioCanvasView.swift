@@ -268,8 +268,9 @@ struct AudioCanvasView: View {
                     .onChanged { value in
                         let fraction = max(0.0, min(1.0, Double(value.location.x / width)))
                         let targetSec = startOffset + fraction * totalSeconds
-                        appState.scrub(to: CMTime(seconds: targetSec, preferredTimescale: 60_000))
+                        appState.scrub(to: CMTime(seconds: targetSec, preferredTimescale: 60_000), coalescing: true)
                     }
+                    .onEnded { _ in appState.finishScrub() }
             )
         }
         .frame(maxWidth: 960, minHeight: 150, maxHeight: 210)

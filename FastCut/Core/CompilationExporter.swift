@@ -9,7 +9,7 @@ public final class CompilationExporter: Sendable {
     private let ffprobeURL: URL?
 
     private static let hardwareCacheLock = NSLock()
-    private static nonisolated(unsafe) var hardwareEncoderCache: [String: Bool] = [:]
+    private static nonisolated(unsafe) var hardwareEncoderCache: [URL: (identity: FFmpegEncoderListing.ExecutableIdentity, names: Set<String>)] = [:]
 
     public init(
         runner: ProcessRunner = ProcessRunner(),
@@ -381,6 +381,7 @@ public final class CompilationExporter: Sendable {
 
     public func export(
         plan: CompilationExportPlan,
+        allowOverwrite: Bool = true,
         onProgress: @escaping @Sendable (ExportProgress) -> Void
     ) async throws -> ExportResult {
         guard plan.canExport else {
@@ -468,14 +469,14 @@ public final class CompilationExporter: Sendable {
             ))
             var args = ["-nostdin", "-v", "error", "-xerror", "-i", outputURL.path]
             if !isAudioOnly && prepared.requiresDecodeVerification { args += ["-map", "0:v:0"] }
-            args += ["-map", "0:a?", "-f", "null", "-"]
+            args += ["-map", "0:a?", "-progress", "pipe:1", "-nostats", "-f", "null", "-"]
             _ = try await runner.run(executableURL: ffmpeg, arguments: args, captureStdout: false)
         }
 
         // A missing file may be reported by the concat demuxer as EOF. Check
         // again immediately before publication, independent of FFmpeg's status.
         try requireUnchangedInputs(inputIdentities)
-        try OutputFiles.publish(outputURL, to: plan.outputURL, protecting: plan.allInputURLs)
+        try OutputFiles.publish(outputURL, to: plan.outputURL, protecting: plan.allInputURLs, allowOverwrite: allowOverwrite)
 
         onProgress(ExportProgress(
             fractionCompleted: 1.0, stageDescription: "Done",
@@ -679,8 +680,8 @@ public final class CompilationExporter: Sendable {
             args += ["-write_tmcd", "0"]
         }
         args += StreamCopyHDR.muxerArguments(container: ext, video: source.primaryVideo)
-        args.append(outputURL.path)
-        _ = try await runner.run(executableURL: ffmpeg, arguments: args)
+        args += ["-progress", "pipe:1", "-nostats", outputURL.path]
+        _ = try await runner.run(executableURL: ffmpeg, arguments: args, captureStdout: false)
         try StreamCopyHDR.restoreMOVMetadata(in: outputURL, video: source.primaryVideo)
         let output = try await probe.probe(url: outputURL, includeAudioPackets: false)
         let fps = max(1, source.primaryVideo?.nominalFPS ?? 25)
@@ -1088,25 +1089,27 @@ public final class CompilationExporter: Sendable {
     }
 
     private func supportsColorAwareScale(ffmpeg: URL) async throws -> Bool {
-        let output = try await runner.run(executableURL: ffmpeg, arguments: ["-hide_banner", "-h", "filter=scale"])
+        let output = try await runner.run(executableURL: ffmpeg, arguments: ["-hide_banner", "-h", "filter=scale"], timeout: 10)
         let help = String(decoding: output.stdout, as: UTF8.self) + output.stderr
         return help.contains("out_primaries") && help.contains("out_transfer") && help.contains("perceptual")
     }
 
-    private func isEncoderAvailable(name: String, ffmpeg: URL) async -> Bool {
-        let key = "\(ffmpeg.path)|\(name)"
-        if let cached = Self.hardwareCacheLock.withLock({ Self.hardwareEncoderCache[key] }) {
-            return cached
+    func isEncoderAvailable(name: String, ffmpeg: URL) async -> Bool {
+        let key = ffmpeg.resolvingSymlinksInPath()
+        guard let identity = FFmpegEncoderListing.ExecutableIdentity(url: key) else { return false }
+        if let cached = Self.hardwareCacheLock.withLock({ Self.hardwareEncoderCache[key] }),
+           cached.identity == identity {
+            return cached.names.contains(name)
         }
-        guard let output = try? await runner.run(executableURL: ffmpeg, arguments: ["-hide_banner", "-encoders"]) else {
-            return false
+        guard let output = try? await runner.run(
+            executableURL: key, arguments: ["-hide_banner", "-encoders"], timeout: 10
+        ) else { return false }
+        let names = FFmpegEncoderListing.names(in: output, mediaType: "V")
+        guard !Task.isCancelled, FFmpegEncoderListing.ExecutableIdentity(url: key) == identity else { return false }
+        if !names.isEmpty {
+            Self.hardwareCacheLock.withLock { Self.hardwareEncoderCache[key] = (identity, names) }
         }
-        let text = String(decoding: output.stdout, as: UTF8.self) + output.stderr
-        let available = text.contains(name)
-        Self.hardwareCacheLock.withLock {
-            Self.hardwareEncoderCache[key] = available
-        }
-        return available
+        return names.contains(name)
     }
 
     private static func formatFPSForFilter(_ fps: Double) -> String {

@@ -36,6 +36,131 @@ struct PersistentQueueAndPresetsTests {
 
     // MARK: - 03.1 Persistent Queue
 
+    private final class FreeSpaceGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private let semaphore = DispatchSemaphore(value: 0)
+        private var reached = false
+
+        var entered: Bool { lock.withLock { reached } }
+
+        func check() -> Int64 {
+            lock.withLock { reached = true }
+            _ = semaphore.wait(timeout: .now() + 10)
+            return Int64.max
+        }
+
+        func release() { semaphore.signal() }
+    }
+
+    @MainActor
+    @Test
+    func removingRunningJobWaitsForCleanupAndDoesNotPersistItAgain() async throws {
+        let directory = try Self.makeTempDir("fastcut-remove-active")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("source.mp4")
+        try await Self.generateSampleMP4(at: source)
+        let info = try await MediaProbe().probe(url: source)
+        let session = EditSession(sourceURL: source, duration: info.duration)
+        let destination = directory.appendingPathComponent("output.mp4")
+        let plan = ExportPlanner.makePlan(session: session, mediaInfo: info, keyframeIndex: nil,
+                                          outputURL: destination, ffmpegAvailable: true)
+        try #require(plan.canExport && plan.estimatedOutputBytes != nil)
+        let gate = FreeSpaceGate()
+        defer { gate.release() }
+        let storage = directory.appendingPathComponent("queue.json")
+        let queue = ExportJobQueue(storageURL: storage, diskCache: nil, freeSpaceProvider: { _ in gate.check() })
+        let id = queue.enqueueExport(plan: plan, mediaInfo: info, keyframeIndex: nil, sourceRange: session.sourceRange)
+        for _ in 0..<200 {
+            if gate.entered { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try #require(gate.entered)
+        #expect(queue.runningJob?.id == id)
+        queue.remove(id: id)
+        #expect(queue.hasActiveJobs)
+        gate.release()
+        await queue.cancelAllAndWait()
+        #expect(queue.jobs.isEmpty)
+        #expect(!queue.hasActiveJobs)
+        #expect(PersistentQueueStore(storageURL: storage).load()?.jobs.isEmpty == true)
+        #expect(!FileManager.default.fileExists(atPath: destination.path))
+    }
+
+    @MainActor
+    @Test
+    func protectedQueueDestinationAppearingAfterPreflightIsPreserved() async throws {
+        let directory = try Self.makeTempDir("fastcut-late-collision")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("source.mp4")
+        try await Self.generateSampleMP4(at: source)
+        let info = try await MediaProbe().probe(url: source)
+        let session = EditSession(sourceURL: source, duration: info.duration)
+        let destination = directory.appendingPathComponent("output.mp4")
+        let plan = ExportPlanner.makePlan(session: session, mediaInfo: info, keyframeIndex: nil,
+                                          outputURL: destination, ffmpegAvailable: true)
+        try #require(plan.canExport && plan.estimatedOutputBytes != nil)
+        let original = Data("Another program created this file".utf8)
+
+        let storage = directory.appendingPathComponent("queue.json")
+        let queue = ExportJobQueue(storageURL: storage, diskCache: nil, freeSpaceProvider: { _ in
+            // Runs after the destination existence check and before launching FFmpeg.
+            try? original.write(to: destination, options: .atomic)
+            return Int64.max
+        })
+        let id = queue.enqueueExport(plan: plan, mediaInfo: info, keyframeIndex: nil,
+                                     sourceRange: session.sourceRange, protectExistingDestination: true)
+        for _ in 0..<400 {
+            if !queue.hasActiveJobs { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let job = try #require(queue.jobs.first(where: { $0.id == id }))
+        #expect(job.failureReason == .destinationExists)
+        if case .failed = job.status {} else { Issue.record("Expected a destination collision") }
+        #expect(try Data(contentsOf: destination) == original)
+        #expect(PersistentQueueStore(storageURL: storage).load()?.jobs.first?.failureReason == .destinationExists)
+    }
+
+    @MainActor
+    @Test
+    func liveQueuedPayloadRejectsChangedSourceAndUnrelatedErrorText() async throws {
+        let directory = try Self.makeTempDir("fastcut-live-validation")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("source.mp4")
+        try await Self.generateSampleMP4(at: source)
+        let info = try await MediaProbe().probe(url: source)
+        let session = EditSession(sourceURL: source, duration: info.duration)
+        let destination = directory.appendingPathComponent("output.mp4")
+        let plan = ExportPlanner.makePlan(session: session, mediaInfo: info, keyframeIndex: nil,
+                                          outputURL: destination, ffmpegAvailable: true)
+        try #require(plan.canExport)
+
+        let brokenFFmpeg = directory.appendingPathComponent("ffmpeg-error")
+        try "#!/bin/sh\nprintf 'Encoder state already exists\\n' >&2\nexit 1\n".write(to: brokenFFmpeg, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: brokenFFmpeg.path)
+        let queue = ExportJobQueue(
+            exporter: StreamCopyExporter(ffmpegURL: brokenFFmpeg), storageURL: nil, diskCache: nil
+        )
+        let failedID = queue.enqueueExport(plan: plan, mediaInfo: info, keyframeIndex: nil, sourceRange: session.sourceRange)
+        for _ in 0..<200 {
+            if !queue.hasActiveJobs { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(queue.jobs.first(where: { $0.id == failedID })?.failureReason == .other)
+
+        let changedID = queue.enqueueExport(plan: plan, mediaInfo: info, keyframeIndex: nil, sourceRange: session.sourceRange)
+        // The worker is scheduled on the main actor and cannot start until this test yields.
+        let handle = try FileHandle(forWritingTo: source)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data([0]))
+        try handle.close()
+        for _ in 0..<200 {
+            if !queue.hasActiveJobs { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(queue.jobs.first(where: { $0.id == changedID })?.failureReason == .sourceModified)
+        #expect(!FileManager.default.fileExists(atPath: destination.path))
+    }
+
     @MainActor
     @Test
     func persistentQueueCrashRecoveryNoAutoRunAndInPlaceRetry() async throws {

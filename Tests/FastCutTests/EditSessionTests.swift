@@ -45,6 +45,34 @@ struct EditSessionTests {
     }
 
     @Test
+    func relinkAndDurationRefreshPreserveSessionEditsAndSegmentIdentity() {
+        var session = EditSession(sourceURL: sampleURL, duration: t(8))
+        let id = session.segments[0].id
+        let labeled = session.setSegmentLabel("Intro", for: id)
+        #expect(labeled)
+        session.markA = t(1)
+        session.markB = t(3)
+        session.selectedAudioStreamIndices = [2, 4]
+        session.includeCompatibleSubtitles = false
+        session.rotationDeltaDegrees = 90
+        session.stripMetadata = true
+        session.externalAudioURL = URL(fileURLWithPath: "/tmp/audio.wav")
+        session.replaceSourceAudioWithExternal = true
+        session.externalSubtitleURL = URL(fileURLWithPath: "/tmp/subs.srt")
+
+        let relinked = session.rebindingSourceURL(to: URL(fileURLWithPath: "/tmp/relocated.mp4"))
+        #expect(relinked.sourceURL != sampleURL)
+        #expect(relinked.rebindingSourceURL(to: sampleURL) == session)
+
+        let updated = relinked.withSourceDuration(t(7))
+        #expect(updated.segments.first?.id == id)
+        #expect(updated.segments.first?.label == "Intro")
+        #expect(updated.sourceRange.duration == t(7))
+        #expect(updated.externalAudioURL == relinked.externalAudioURL)
+        #expect(updated.rotationDeltaDegrees == 90)
+    }
+
+    @Test
     func supportsNonZeroStartTime() {
         let session = EditSession(sourceURL: sampleURL, duration: t(50), startTime: t(10))
         #expect(CMTimeCompare(session.sourceRange.start, t(10)) == 0)

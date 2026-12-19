@@ -35,6 +35,13 @@ struct ExportQueuePopoverView: View {
                 }
             }
 
+            if let error = appState.exportQueue.persistenceError {
+                Label("Could not save export queue: \(error)", systemImage: "exclamationmark.triangle")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             if appState.exportQueue.jobs.isEmpty {
                 Text("No background export or merge jobs.")
                     .font(.system(size: 11))

@@ -104,7 +104,7 @@ public struct SubtitleParser: Sendable {
             "-nostdin", "-hide_banner", "-v", "error",
             "-i", mediaURL.path,
             "-map", "0:\(streamIndex)",
-            "-f", "webvtt",
+            "-progress", "pipe:2", "-nostats", "-f", "webvtt",
             "pipe:1"
         ]
         let output = try await runner.run(executableURL: ffmpeg, arguments: args)
@@ -128,7 +128,7 @@ public struct SubtitleParser: Sendable {
                 let args = [
                     "-nostdin", "-hide_banner", "-v", "error",
                     "-i", url.path,
-                    "-f", "webvtt",
+                    "-progress", "pipe:2", "-nostats", "-f", "webvtt",
                     "pipe:1"
                 ]
                 let output = try await runner.run(executableURL: ffmpeg, arguments: args)
@@ -140,7 +140,7 @@ public struct SubtitleParser: Sendable {
                 let args = [
                     "-nostdin", "-hide_banner", "-v", "error",
                     "-i", url.path,
-                    "-f", "webvtt",
+                    "-progress", "pipe:2", "-nostats", "-f", "webvtt",
                     "pipe:1"
                 ]
                 let output = try await runner.run(executableURL: ffmpeg, arguments: args)

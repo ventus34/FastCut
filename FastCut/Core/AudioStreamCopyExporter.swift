@@ -14,6 +14,7 @@ struct AudioStreamCopyExporter: Sendable {
         sourceRange: CMTimeRange,
         ffmpeg: URL,
         tempDir: URL,
+        allowOverwrite: Bool = true,
         onProgress: @escaping @Sendable (ExportProgress) -> Void
     ) async throws -> ExportResult {
         let streams = source.audioStreams.filter { plan.includedStreamIndices.contains($0.index) }
@@ -143,7 +144,7 @@ struct AudioStreamCopyExporter: Sendable {
         if plan.operation == .separateSegments {
             try OutputFiles.publishNewFiles(Array(zip(tempOutputs, destinations)), protecting: [plan.sourceURL])
         } else {
-            try OutputFiles.publish(tempOutputs[0], to: destination, protecting: [plan.sourceURL])
+            try OutputFiles.publish(tempOutputs[0], to: destination, protecting: [plan.sourceURL], allowOverwrite: allowOverwrite)
         }
         let bytes = reports.reduce(Int64.zero) { $0 + $1.fileSize }
         onProgress(ExportProgress(fractionCompleted: 1, stageDescription: "Done",

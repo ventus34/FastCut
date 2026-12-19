@@ -209,7 +209,7 @@ public struct PersistedExportJobDescriptor: Codable, Equatable, Sendable {
 
         return PersistedExportJobDescriptor(
             sourcePath: sourceURL.path,
-            sourceIdentity: CacheFileIdentity.compute(for: sourceURL),
+            sourceIdentity: mediaInfo.fileIdentity ?? CacheFileIdentity.compute(for: sourceURL),
             sourceStart: RationalCMTimeDTO(sourceRange.start),
             sourceDuration: RationalCMTimeDTO(sourceRange.duration),
             segments: segments,
@@ -287,7 +287,7 @@ public struct PersistedMergeJobDescriptor: Codable, Equatable, Sendable {
     public static func make(plan: MergePlan, protectExistingDestination: Bool) -> PersistedMergeJobDescriptor {
         PersistedMergeJobDescriptor(
             clipPaths: plan.clips.map { $0.url.standardizedFileURL.path },
-            clipIdentities: plan.clips.map { CacheFileIdentity.compute(for: $0.url) },
+            clipIdentities: plan.clips.map { $0.mediaInfo?.fileIdentity ?? CacheFileIdentity.compute(for: $0.url) },
             outputPath: plan.outputURL.standardizedFileURL.path,
             containerExtension: plan.containerExtension,
             protectExistingDestination: protectExistingDestination
@@ -558,6 +558,7 @@ public final class PersistentQueueStore: Sendable {
     }
 
     public let storageURL: URL?
+    private let ioQueue = DispatchQueue(label: "FastCut.exportQueue.persistence", qos: .utility)
 
     public init(storageURL: URL? = PersistentQueueStore.defaultStorageURL) {
         self.storageURL = storageURL
@@ -579,14 +580,28 @@ public final class PersistentQueueStore: Sendable {
         return snapshot
     }
 
-    public func save(_ snapshot: PersistedQueueSnapshot) {
-        guard let storageURL else { return }
-        let dir = storageURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(snapshot) else { return }
-        try? data.write(to: storageURL, options: .atomic)
+    @discardableResult
+    public func save(_ snapshot: PersistedQueueSnapshot) -> String? {
+        ioQueue.sync { write(snapshot) }
+    }
+
+    func saveInBackground(_ snapshot: PersistedQueueSnapshot, completion: @escaping @Sendable (String?) -> Void) {
+        ioQueue.async { completion(self.write(snapshot)) }
+    }
+
+    private func write(_ snapshot: PersistedQueueSnapshot) -> String? {
+        guard let storageURL else { return nil }
+        do {
+            let dir = storageURL.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            encoder.dateEncodingStrategy = .iso8601
+            let data = try encoder.encode(snapshot)
+            try data.write(to: storageURL, options: .atomic)
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
     }
 }

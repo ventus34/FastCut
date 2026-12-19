@@ -88,7 +88,9 @@ public final class SnapshotExporter: Sendable {
                 "-vcodec", "png",
                 "pipe:1"
             ]
-            let output = try await runner.run(executableURL: ffmpeg, arguments: args)
+            let output = try await runner.run(
+                executableURL: ffmpeg, arguments: args, maxStdoutBytes: 256 * 1024 * 1024, timeout: 60
+            )
             if !output.stdout.isEmpty,
                let src = CGImageSourceCreateWithData(output.stdout as CFData, nil) {
                 cgImage = CGImageSourceCreateImageAtIndex(src, 0, nil)

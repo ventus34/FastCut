@@ -10,7 +10,11 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
     public let kind: PlaybackBackendKind = .ffmpegContinuous
     public let displayLayer = AVSampleBufferDisplayLayer()
 
-    public private(set) var status: PlaybackStatus = .idle
+    public private(set) var status: PlaybackStatus = .idle {
+        didSet {
+            if oldValue != status { onStatusChanged?(status) }
+        }
+    }
     public private(set) var isPlaying: Bool = false
     public private(set) var isAwaitingFirstFrame: Bool = false
     public private(set) var currentTime: CMTime = .zero
@@ -34,6 +38,8 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
     public var onTimeUpdate: ((CMTime) -> Void)?
     public var onSubtitleChanged: ((String?) -> Void)?
     public var onReachedEnd: (() -> Void)?
+    public var onStatusChanged: ((PlaybackStatus) -> Void)?
+    public var onDecodeWarning: ((String) -> Void)?
 
     private final class SendablePixelBufferPool: @unchecked Sendable {
         let pool: CVPixelBufferPool?
@@ -43,6 +49,7 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
     private let synchronizer = AVSampleBufferRenderSynchronizer()
     private let audioRenderer: AVSampleBufferAudioRenderer?
     private let ffmpegURLProvider: @Sendable () -> URL?
+    private let decodeTimeout: TimeInterval
     private let runner = ProcessRunner()
 
     private var mediaInfo: MediaInfo?
@@ -57,6 +64,9 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
     private var previewFrameRate: Rational = Rational(numerator: 30, denominator: 1)
 
     private var pipelineGeneration: Int = 0
+    private var pendingSeekTask: Task<Void, Never>?
+    private var pendingSeekTarget: CMTime?
+    private var pendingSeekStartedAt: CFAbsoluteTime?
     private var timeObserverToken: Any?
     private let processTracker = ContinuousProcessTracker()
     private var lastReportedVideoPTS: Double?
@@ -71,8 +81,12 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
         return candidate
     }
 
-    public init(ffmpegURLProvider: @escaping @Sendable () -> URL? = { ToolLocator.locate("ffmpeg") }) {
+    public init(
+        ffmpegURLProvider: @escaping @Sendable () -> URL? = { ToolLocator.locate("ffmpeg") },
+        decodeTimeout: TimeInterval = 30
+    ) {
         self.ffmpegURLProvider = ffmpegURLProvider
+        self.decodeTimeout = max(0.1, decodeTimeout)
         self.audioRenderer = Self.makeAudioRendererIfAvailable()
         displayLayer.videoGravity = .resizeAspect
         synchronizer.addRenderer(displayLayer.sampleBufferRenderer)
@@ -93,23 +107,26 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
     ) async -> Bool {
         shutdownPipelinesOnly()
         pipelineGeneration += 1
+        subtitleLoadTask?.cancel()
+        subtitleLoadTask = nil
+        selectedSubtitleOption = .off
+        loadedSubtitleCues = []
+        activeSubtitleText = nil
+        onSubtitleChanged?(nil)
         let gen = pipelineGeneration
         let loadStart = CFAbsoluteTimeGetCurrent()
-
-        guard ffmpegURLProvider() != nil else {
-            status = .failed("FFmpeg executable was not found.")
-            return false
-        }
-        if timeObserverToken == nil {
-            installTimeObserver()
-        }
 
         self.mediaInfo = mediaInfo
         self.selectedAudioStreamIndex = audioStreamIndex ?? mediaInfo.primaryAudio?.index
         self.duration = mediaInfo.duration.isValidNumeric ? mediaInfo.duration : .zero
         self.isPlaying = false
-        self.status = .loading
         self.diagnostics = PlaybackDiagnostics(backend: .ffmpegContinuous)
+
+        if timeObserverToken == nil {
+            installTimeObserver()
+        }
+
+        self.status = .loading
 
         let sourceW = mediaInfo.primaryVideo?.width ?? 1280
         let sourceH = mediaInfo.primaryVideo?.height ?? 720
@@ -130,6 +147,12 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
 
         let clampedStart = clampToDuration(initialTime.isValidNumeric ? initialTime : .zero)
         self.currentTime = clampedStart
+        guard ffmpegURLProvider() != nil else {
+            let message = "FFmpeg executable was not found."
+            diagnostics.lastDecodeError = message
+            status = .failed(message)
+            return false
+        }
         self.isAwaitingFirstFrame = true
         synchronizer.setRate(0.0, time: clampedStart)
 
@@ -139,7 +162,7 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
             isAwaitingFirstFrame = false
             gotFirstFrame = true
         } else {
-            gotFirstFrame = await startDecodePipelines(at: clampedStart, generation: gen, waitForFirstFrame: true)
+            gotFirstFrame = await startDecodePipelines(at: clampedStart, generation: gen)
         }
         guard gen == pipelineGeneration else { return false }
 
@@ -148,9 +171,10 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
             status = .ready
             return true
         } else {
-            status = .failed(mediaInfo.isAudioOnly
+            let reason = diagnostics.lastDecodeError ?? (mediaInfo.isAudioOnly
                 ? "FFmpeg continuous playback failed to decode audio stream."
                 : "FFmpeg continuous playback failed to decode video frames.")
+            failPlayback(reason)
             return false
         }
     }
@@ -162,16 +186,23 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
             seek(to: .zero, exact: true)
         }
         isPlaying = true
+        if pendingSeekTarget != nil {
+            finishPendingSeek()
+            return
+        }
+        // seek() already owns startup, even before its first child is launched.
+        if isAwaitingFirstFrame { return }
         let activeGen = pipelineGeneration
         let startAt = currentTime
         if mediaInfo?.isAudioOnly == true {
             if audioReadyGeneration == activeGen {
                 synchronizer.setRate(playbackRate, time: startAt)
-            } else if !isAwaitingFirstFrame {
+            } else {
                 isAwaitingFirstFrame = true
                 synchronizer.setRate(0, time: startAt)
                 Task { @MainActor [weak self] in
-                    _ = await self?.startDecodePipelines(at: startAt, generation: activeGen, waitForFirstFrame: false)
+                    guard let self else { return }
+                    await self.decodeSeek(at: startAt, generation: activeGen, startedAt: CFAbsoluteTimeGetCurrent())
                 }
             }
             return
@@ -180,12 +211,11 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
             isAwaitingFirstFrame = true
             synchronizer.setRate(0.0, time: startAt)
             Task { @MainActor [weak self] in
-                _ = await self?.startDecodePipelines(at: startAt, generation: activeGen, waitForFirstFrame: false)
+                guard let self else { return }
+                await self.decodeSeek(at: startAt, generation: activeGen, startedAt: CFAbsoluteTimeGetCurrent())
             }
         } else {
-            if !isAwaitingFirstFrame {
-                synchronizer.setRate(playbackRate, time: startAt)
-            }
+            synchronizer.setRate(playbackRate, time: startAt)
             if !processTracker.hasRunningAudio && selectedAudioStreamIndex != nil {
                 Task { @MainActor [weak self] in
                     _ = await self?.startAudioPipeline(at: startAt, generation: activeGen, waitForFirstBuffer: false)
@@ -206,7 +236,7 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
     public func setRate(_ rate: Float) {
         let clamped = PlaybackController.supportedRates.min(by: { abs($0 - rate) < abs($1 - rate) }) ?? 1.0
         playbackRate = clamped
-        if isPlaying {
+        if isPlaying && !isAwaitingFirstFrame {
             synchronizer.rate = clamped
         }
     }
@@ -221,55 +251,99 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
 
     public func seek(to time: CMTime, exact: Bool = true) {
         _ = exact
-        guard status == .ready || status == .loading else { return }
+        requestSeek(to: time, coalescing: false)
+    }
+
+    public func scrub(to time: CMTime) {
+        requestSeek(to: time, coalescing: true)
+    }
+
+    private func requestSeek(to time: CMTime, coalescing: Bool) {
+        guard mediaInfo != nil, status != .idle, time.isValidNumeric else { return }
         let target = clampToDuration(time)
-        let seekStart = CFAbsoluteTimeGetCurrent()
-        let wasPlaying = isPlaying
+        if coalescing, pendingSeekTarget == target { return }
 
-        pipelineGeneration += 1
-        let gen = pipelineGeneration
-        shutdownPipelinesOnly()
-
-        currentTime = target
-        updateActiveSubtitle(at: target)
-        onTimeUpdate?(target)
-        isAwaitingFirstFrame = true
-        synchronizer.setRate(0.0, time: target)
-        isPlaying = wasPlaying
-
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            let ok = await self.startDecodePipelines(at: target, generation: gen, waitForFirstFrame: true)
-            guard self.pipelineGeneration == gen else { return }
-            if ok {
-                self.diagnostics.lastSeekLatencyMs = (CFAbsoluteTimeGetCurrent() - seekStart) * 1000.0
+        if coalescing, pendingSeekTarget != nil {
+            pendingSeekTask?.cancel()
+            pipelineGeneration += 1
+            setSeekTarget(target)
+        } else {
+            prepareSeek(to: target)
+        }
+        pendingSeekTarget = target
+        pendingSeekStartedAt = CFAbsoluteTimeGetCurrent()
+        if coalescing {
+            let gen = pipelineGeneration
+            pendingSeekTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(65))
+                guard !Task.isCancelled, let self, self.pipelineGeneration == gen else { return }
+                self.finishPendingSeek()
             }
+        } else {
+            finishPendingSeek()
         }
     }
 
-    public func seekAndWait(to time: CMTime) async -> Bool {
-        guard status == .ready || status == .loading else { return false }
-        let target = clampToDuration(time)
-        let seekStart = CFAbsoluteTimeGetCurrent()
-        let wasPlaying = isPlaying
-
-        pipelineGeneration += 1
+    public func finishPendingSeek() {
+        guard let target = pendingSeekTarget else { return }
+        let startedAt = pendingSeekStartedAt ?? CFAbsoluteTimeGetCurrent()
         let gen = pipelineGeneration
-        shutdownPipelinesOnly()
+        pendingSeekTask?.cancel()
+        pendingSeekTask = nil
+        pendingSeekTarget = nil
+        pendingSeekStartedAt = nil
+        Task { @MainActor [weak self] in
+            _ = await self?.decodeSeek(at: target, generation: gen, startedAt: startedAt)
+        }
+    }
 
+    private func prepareSeek(to target: CMTime) {
+        pipelineGeneration += 1
+        shutdownPipelinesOnly(keepDisplayedImage: true)
+        diagnostics.lastDecodeError = nil
+        diagnostics.usedHardwareDecode = false
+        if case .failed = status { status = .loading }
+        setSeekTarget(target)
+    }
+
+    private func setSeekTarget(_ target: CMTime) {
         currentTime = target
-        updateActiveSubtitle(at: target)
-        onTimeUpdate?(target)
         isAwaitingFirstFrame = true
         synchronizer.setRate(0.0, time: target)
-        isPlaying = wasPlaying
+        updateActiveSubtitle(at: target)
+        onTimeUpdate?(target)
+    }
 
-        let ok = await startDecodePipelines(at: target, generation: gen, waitForFirstFrame: true)
-        guard pipelineGeneration == gen else { return false }
+    @discardableResult
+    private func decodeSeek(at target: CMTime, generation: Int, startedAt: CFAbsoluteTime) async -> Bool {
+        guard pipelineGeneration == generation else { return false }
+        let ok = await startDecodePipelines(at: target, generation: generation)
+        guard pipelineGeneration == generation else { return false }
         if ok {
-            diagnostics.lastSeekLatencyMs = (CFAbsoluteTimeGetCurrent() - seekStart) * 1000.0
+            diagnostics.lastSeekLatencyMs = (CFAbsoluteTimeGetCurrent() - startedAt) * 1000.0
+            status = .ready
+        } else {
+            isAwaitingFirstFrame = false
+            // Seeking to the exact end can legitimately produce no frame or sample.
+            if diagnostics.lastDecodeError == nil, duration > .zero,
+               target >= CMTimeSubtract(duration, nominalFrameDuration) {
+                status = .ready
+                if isPlaying {
+                    pause()
+                    onReachedEnd?()
+                }
+            } else {
+                failPlayback(diagnostics.lastDecodeError ?? "FFmpeg did not return a frame or audio buffer.")
+            }
         }
         return ok
+    }
+
+    public func seekAndWait(to time: CMTime) async -> Bool {
+        guard mediaInfo != nil, status != .idle, time.isValidNumeric else { return false }
+        let target = clampToDuration(time)
+        prepareSeek(to: target)
+        return await decodeSeek(at: target, generation: pipelineGeneration, startedAt: CFAbsoluteTimeGetCurrent())
     }
 
     public func stepFrames(_ count: Int) {
@@ -283,23 +357,17 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
         guard selectedAudioStreamIndex != index else { return }
         selectedAudioStreamIndex = index
         guard mediaInfo != nil else { return }
-        let target = currentTime
-        pipelineGeneration += 1
-        let gen = pipelineGeneration
-        shutdownPipelinesOnly()
-        isAwaitingFirstFrame = true
-        synchronizer.setRate(0.0, time: target)
-        Task { @MainActor [weak self] in
-            _ = await self?.startDecodePipelines(at: target, generation: gen, waitForFirstFrame: false)
-        }
+        seek(to: currentTime)
     }
 
     public func selectSubtitleTrack(_ option: SubtitleTrackOption) {
         let previousWasBitmap = selectedSubtitleOption.isBitmap
         selectedSubtitleOption = option
         subtitleLoadTask?.cancel()
+        subtitleLoadTask = nil
         loadedSubtitleCues = []
         activeSubtitleText = nil
+        onSubtitleChanged?(nil)
 
         guard option.id != SubtitleTrackOption.offID, let info = mediaInfo else {
             // Only restart video pipeline when turning off an active bitmap overlay.
@@ -318,7 +386,6 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
             seek(to: currentTime, exact: true)
         }
 
-        let targetTime = currentTime
         subtitleLoadTask = Task { @MainActor [weak self] in
             guard let self else { return }
             do {
@@ -337,12 +404,14 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
                 }
                 guard !Task.isCancelled else { return }
                 self.loadedSubtitleCues = cues
-                self.updateActiveSubtitle(at: targetTime)
+                self.updateActiveSubtitle(at: self.currentTime)
                 self.onSubtitleChanged?(self.activeSubtitleText)
             } catch {
                 guard !Task.isCancelled else { return }
                 self.loadedSubtitleCues = []
                 self.activeSubtitleText = nil
+                self.onSubtitleChanged?(nil)
+                self.onDecodeWarning?("Could not load subtitles: \(error.localizedDescription)")
             }
         }
     }
@@ -352,6 +421,7 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
     public func shutdown() {
         pipelineGeneration += 1
         subtitleLoadTask?.cancel()
+        subtitleLoadTask = nil
         shutdownPipelinesOnly()
         if let token = timeObserverToken {
             synchronizer.removeTimeObserver(token)
@@ -360,30 +430,47 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
         isPlaying = false
         status = .idle
         mediaInfo = nil
+        selectedSubtitleOption = .off
         loadedSubtitleCues = []
         activeSubtitleText = nil
+        onSubtitleChanged?(nil)
     }
 
     // MARK: - Pipeline Orchestration
 
-    private func shutdownPipelinesOnly() {
+    private func shutdownPipelinesOnly(keepDisplayedImage: Bool = false) {
+        pendingSeekTask?.cancel()
+        pendingSeekTask = nil
+        pendingSeekTarget = nil
+        pendingSeekStartedAt = nil
         processTracker.terminateAll()
         synchronizer.rate = 0
         isAwaitingFirstFrame = false
         audioReadyGeneration = nil
-        displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: true)
+        displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: !keepDisplayedImage)
         audioRenderer?.flush()
         lastReportedVideoPTS = nil
         lastReportedAudioPTS = nil
         diagnostics.activeChildPIDs = []
     }
 
+    private func failPlayback(_ message: String) {
+        pipelineGeneration += 1
+        shutdownPipelinesOnly(keepDisplayedImage: true)
+        isPlaying = false
+        diagnostics.lastDecodeError = message
+        status = .failed(message)
+    }
+
     private func startDecodePipelines(
         at startTime: CMTime,
-        generation: Int,
-        waitForFirstFrame: Bool
+        generation: Int
     ) async -> Bool {
-        guard generation == pipelineGeneration, let info = mediaInfo, let ffmpeg = ffmpegURLProvider() else { return false }
+        guard generation == pipelineGeneration, let info = mediaInfo else { return false }
+        guard let ffmpeg = ffmpegURLProvider() else {
+            diagnostics.lastDecodeError = "FFmpeg executable was not found."
+            return false
+        }
 
         if info.isAudioOnly {
             if audioRenderer?.status == .failed {
@@ -393,7 +480,7 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
             let ok = await startAudioPipeline(
                 at: startTime,
                 generation: generation,
-                waitForFirstBuffer: waitForFirstFrame
+                waitForFirstBuffer: true
             )
             diagnostics.activeChildPIDs = processTracker.activePIDs
             return ok
@@ -406,8 +493,7 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
             info: info,
             startTime: startTime,
             generation: generation,
-            useHardwareAccel: shouldAttemptHW,
-            waitForFirstFrame: waitForFirstFrame
+            useHardwareAccel: shouldAttemptHW
         )
         if !firstFrameSuccess && shouldAttemptHW && generation == pipelineGeneration {
             firstFrameSuccess = await startVideoPipeline(
@@ -415,13 +501,14 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
                 info: info,
                 startTime: startTime,
                 generation: generation,
-                useHardwareAccel: false,
-                waitForFirstFrame: waitForFirstFrame
+                useHardwareAccel: false
             )
+            if firstFrameSuccess { diagnostics.lastDecodeError = nil }
         } else if firstFrameSuccess && shouldAttemptHW {
             diagnostics.usedHardwareDecode = true
         }
 
+        guard firstFrameSuccess, generation == pipelineGeneration else { return false }
         if audioRenderer?.status == .failed {
             audioRendererDetached = true
         }
@@ -438,8 +525,7 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
         info: MediaInfo,
         startTime: CMTime,
         generation: Int,
-        useHardwareAccel: Bool,
-        waitForFirstFrame: Bool
+        useHardwareAccel: Bool
     ) async -> Bool {
         let w = previewWidth
         let h = previewHeight
@@ -483,22 +569,16 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
             }
         }
 
-        let process = Process()
-        process.executableURL = ffmpeg
-        process.arguments = args
-        let stdoutPipe = Pipe()
-        process.standardOutput = stdoutPipe
-        process.standardError = FileHandle.nullDevice
-        process.standardInput = FileHandle.nullDevice
-
+        let process: ChildProcess
         do {
-            try process.run()
+            process = try ChildProcess(executableURL: ffmpeg, arguments: args)
         } catch {
+            diagnostics.lastDecodeError = error.localizedDescription
             return false
         }
 
-        let token = processTracker.register(process: process, isAudio: false)
-        let handle = stdoutPipe.fileHandleForReading
+        let timeout = decodeTimeout
+        let token = processTracker.register(process: process, isAudio: false, startupTimeout: timeout)
         let sync = synchronizer
         let sendablePool = SendablePixelBufferPool(pixelBufferPool)
 
@@ -509,19 +589,15 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
                     continuation.resume(returning: ok)
                 }
             }
-            if !waitForFirstFrame {
-                finishWait(true)
-            }
-
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 var buffer = Data()
                 buffer.reserveCapacity(frameByteCount * 2)
                 var frameIndex: Int64 = 0
 
-                while !token.isCancelled {
+                while !token.shouldStop {
                     // Backpressure: don't decode more than 1.5s ahead of playback clock
                     if frameIndex > 0 {
-                        while !token.isCancelled {
+                        while !token.shouldStop {
                             let syncSec = sync.currentTime().seconds
                             let nextFrameSec = startTime.seconds + Double(frameIndex) * frameDur.seconds
                             let leadLimit = (sync.rate > 0) ? 1.5 : 0.45
@@ -531,15 +607,22 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
                             Thread.sleep(forTimeInterval: 0.015)
                         }
                     }
-                    if token.isCancelled { break }
+                    if token.shouldStop { break }
 
-                    let chunk = (try? handle.read(upToCount: 65_536)) ?? Data()
-                    if chunk.isEmpty {
+                    let chunk: Data
+                    do {
+                        guard let data = try process.read(
+                            from: process.stdout, maxBytes: 65_536, inactivityTimeout: timeout,
+                            shouldStop: { token.shouldStop }
+                        ) else { break }
+                        chunk = data
+                    } catch {
+                        token.fail(error.localizedDescription)
                         break
                     }
                     buffer.append(chunk)
 
-                    while buffer.count >= frameByteCount && !token.isCancelled {
+                    while buffer.count >= frameByteCount && !token.shouldStop {
                         let frameData = buffer.prefix(frameByteCount)
                         buffer.removeFirst(frameByteCount)
 
@@ -553,7 +636,7 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
                             pool: sendablePool.pool
                         ) {
                             let isFirst = (frameIndex == 0)
-                            let currentFrameCount = Int(frameIndex + 1)
+                            if isFirst { token.markReady() }
                             let ptsSec = pts.seconds
                             DispatchQueue.main.async { [weak self] in
                                 guard let self, self.pipelineGeneration == generation else {
@@ -571,22 +654,27 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
                                     }
                                     finishWait(true)
                                 }
-                                _ = currentFrameCount
                             }
                             frameIndex += 1
                         }
                     }
                 }
 
-                try? handle.close()
-                process.terminate()
+                let error = token.finish()
                 self?.processTracker.unregister(id: token.id)
+                let decodedFrame = frameIndex > 0
                 DispatchQueue.main.async { [weak self] in
-                    if let self, self.pipelineGeneration == generation, frameIndex == 0 {
-                        self.isAwaitingFirstFrame = false
+                    if let self, self.pipelineGeneration == generation {
+                        self.diagnostics.activeChildPIDs = self.processTracker.activePIDs
+                        if let error {
+                            let message = "Video decode: \(error)"
+                            self.diagnostics.lastDecodeError = message
+                            if decodedFrame {
+                                self.failPlayback(message)
+                            }
+                        }
                     }
-                    self?.diagnostics.activeChildPIDs = self?.processTracker.activePIDs ?? []
-                    finishWait(frameIndex > 0)
+                    finishWait(decodedFrame && !token.isCancelled)
                 }
             }
         }
@@ -603,6 +691,7 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
               let ffmpeg = ffmpegURLProvider() else {
             return false
         }
+        if !waitForFirstBuffer, processTracker.hasRunningAudio { return true }
 
         let sampleRate = 48_000
         let channels = 2
@@ -616,24 +705,6 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
             sampleRate: sampleRate,
             channels: channels
         )
-
-        let process = Process()
-        process.executableURL = ffmpeg
-        process.arguments = args
-        let stdoutPipe = Pipe()
-        process.standardOutput = stdoutPipe
-        process.standardError = FileHandle.nullDevice
-        process.standardInput = FileHandle.nullDevice
-
-        do {
-            try process.run()
-        } catch {
-            return false
-        }
-
-        let token = processTracker.register(process: process, isAudio: true)
-        let handle = stdoutPipe.fileHandleForReading
-        let sync = synchronizer
 
         var asbd = AudioStreamBasicDescription(
             mSampleRate: Float64(sampleRate),
@@ -658,12 +729,24 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
             formatDescriptionOut: &formatDesc
         )
         guard let audioFormatDesc = formatDesc else {
-            process.terminate()
-            processTracker.unregister(id: token.id)
+            diagnostics.lastDecodeError = "Could not create the audio preview format."
             return false
         }
 
         let isAudioOnly = info.isAudioOnly
+        let process: ChildProcess
+        do {
+            process = try ChildProcess(executableURL: ffmpeg, arguments: args)
+        } catch {
+            let message = "Audio decode: \(error.localizedDescription)"
+            diagnostics.lastDecodeError = message
+            if !isAudioOnly { onDecodeWarning?(message) }
+            return false
+        }
+
+        let timeout = decodeTimeout
+        let token = processTracker.register(process: process, isAudio: true, startupTimeout: timeout)
+        let sync = synchronizer
         return await withCheckedContinuation { continuation in
             let resumed = LockedFlag()
             func finishWait(_ ok: Bool) {
@@ -689,6 +772,7 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
                         pts: pts,
                         formatDescription: audioFormatDesc
                     ) else { return }
+                    if isFirst { token.markReady() }
                     totalSamples += Int64(frameCount)
                     let ptsSec = pts.seconds
                     DispatchQueue.main.async { [weak self] in
@@ -716,8 +800,8 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
                     }
                 }
 
-                while !token.isCancelled {
-                    while !token.isCancelled {
+                while !token.shouldStop {
+                    while !token.shouldStop {
                         let syncSec = sync.currentTime().seconds
                         let nextAudioSec = startTime.seconds + Double(totalSamples) / Double(sampleRate)
                         let leadLimit = (sync.rate > 0) ? 1.5 : 0.45
@@ -726,20 +810,29 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
                         }
                         Thread.sleep(forTimeInterval: 0.015)
                     }
-                    if token.isCancelled { break }
+                    if token.shouldStop { break }
 
-                    let chunk = (try? handle.read(upToCount: 32_768)) ?? Data()
-                    if chunk.isEmpty { break }
+                    let chunk: Data
+                    do {
+                        guard let data = try process.read(
+                            from: process.stdout, maxBytes: 32_768, inactivityTimeout: timeout,
+                            shouldStop: { token.shouldStop }
+                        ) else { break }
+                        chunk = data
+                    } catch {
+                        token.fail(error.localizedDescription)
+                        break
+                    }
                     buffer.append(chunk)
 
-                    while buffer.count >= chunkByteCount && !token.isCancelled {
+                    while buffer.count >= chunkByteCount && !token.shouldStop {
                         let pcmData = buffer.prefix(chunkByteCount)
                         buffer.removeFirst(chunkByteCount)
 
                         enqueuePCM(Data(pcmData), frameCount: framesPerChunk)
                     }
                 }
-                if !token.isCancelled {
+                if !token.shouldStop {
                     let bytesPerFrame = channels * MemoryLayout<Float>.size
                     let frames = buffer.count / bytesPerFrame
                     if frames > 0 {
@@ -747,15 +840,25 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
                     }
                 }
 
-                try? handle.close()
-                process.terminate()
+                let error = token.finish()
                 self?.processTracker.unregister(id: token.id)
+                let decodedAudio = totalSamples > 0
                 DispatchQueue.main.async { [weak self] in
-                    if let self, self.pipelineGeneration == generation, isAudioOnly, totalSamples == 0 {
-                        self.isAwaitingFirstFrame = false
+                    if let self, self.pipelineGeneration == generation {
+                        self.diagnostics.activeChildPIDs = self.processTracker.activePIDs
+                        if let error {
+                            let message = "Audio decode: \(error)"
+                            self.diagnostics.lastDecodeError = message
+                            if isAudioOnly {
+                                if decodedAudio || !waitForFirstBuffer {
+                                    self.failPlayback(message)
+                                }
+                            } else {
+                                self.onDecodeWarning?(message)
+                            }
+                        }
                     }
-                    self?.diagnostics.activeChildPIDs = self?.processTracker.activePIDs ?? []
-                    finishWait(totalSamples > 0)
+                    finishWait(decodedAudio && !token.isCancelled)
                 }
             }
         }
@@ -1066,37 +1169,100 @@ private final class LockedFlag: @unchecked Sendable {
 
 private final class ContinuousProcessToken: @unchecked Sendable {
     let id = UUID()
-    let process: Process
+    let process: ChildProcess
     let isAudio: Bool
-    private let lock = NSLock()
-    private var cancelled = false
 
-    init(process: Process, isAudio: Bool) {
+    private let lock = NSLock()
+    private let stderrDone = DispatchGroup()
+    private var stderrTail = Data()
+    private var cancelled = false
+    private var failure: String?
+    private var receivedBuffer = false
+
+    init(process: ChildProcess, isAudio: Bool, startupTimeout: TimeInterval) {
         self.process = process
         self.isAudio = isAudio
+        stderrDone.enter()
+        DispatchQueue.global(qos: .utility).async { [self] in
+            defer {
+                try? process.stderr.close()
+                stderrDone.leave()
+            }
+            do {
+                while let data = try process.read(
+                    from: process.stderr, maxBytes: 16_384, shouldStop: { self.shouldStop }
+                ) {
+                    lock.withLock {
+                        stderrTail.append(data)
+                        let limit = 64 * 1024
+                        if stderrTail.count > limit { stderrTail.removeFirst(stderrTail.count - limit) }
+                    }
+                }
+            } catch {
+                fail(error.localizedDescription)
+            }
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + startupTimeout) { [weak self] in
+            guard let self else { return }
+            let expired = self.lock.withLock {
+                guard !self.receivedBuffer, !self.cancelled, self.failure == nil else { return false }
+                self.failure = "No decoded media received within \(Int(startupTimeout.rounded(.up))) seconds."
+                return true
+            }
+            if expired { self.process.terminate(gracePeriod: 0.8) }
+        }
     }
 
-    var isCancelled: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return cancelled
+    var isCancelled: Bool { lock.withLock { cancelled } }
+    var shouldStop: Bool { lock.withLock { cancelled || failure != nil } }
+
+    func markReady() {
+        lock.withLock { receivedBuffer = true }
+    }
+
+    func fail(_ message: String) {
+        let shouldTerminate = lock.withLock {
+            guard !cancelled, failure == nil else { return false }
+            failure = message
+            return true
+        }
+        if shouldTerminate { process.terminate(gracePeriod: 0.8) }
     }
 
     func cancel() {
-        lock.lock()
-        let already = cancelled
-        cancelled = true
-        lock.unlock()
-        guard !already else { return }
-        if process.isRunning {
-            let pid = process.processIdentifier
-            let proc = process
-            proc.terminate()
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.8) {
-                if proc.isRunning && pid > 0 {
-                    kill(pid, SIGKILL)
-                }
+        let shouldTerminate = lock.withLock {
+            guard !cancelled else { return false }
+            cancelled = true
+            return true
+        }
+        if shouldTerminate { process.terminate(gracePeriod: 0.8) }
+    }
+
+    /// Wait for both exit and stderr before interpreting EOF as successful decoding.
+    func finish() -> String? {
+        try? process.stdout.close()
+        let exitCode: Int32
+        if let code = process.waitForExit(timeout: 3) {
+            exitCode = code
+        } else {
+            fail("The decoder closed its output but did not exit.")
+            process.terminate(gracePeriod: 0.8)
+            exitCode = process.waitUntilExit()
+        }
+        stderrDone.wait()
+        return lock.withLock {
+            guard !cancelled else { return nil }
+            let text = String(decoding: stderrTail, as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if let failure {
+                let lastLine = text.split(whereSeparator: \.isNewline).last.map(String.init) ?? ""
+                return lastLine.isEmpty ? failure : failure + " " + lastLine
             }
+            if exitCode != 0 {
+                return ProcessError.nonZeroExit(code: exitCode, stderr: text).localizedDescription
+            }
+            if !receivedBuffer, !text.isEmpty { return text }
+            return nil
         }
     }
 }
@@ -1109,8 +1275,8 @@ private final class ContinuousProcessTracker: @unchecked Sendable {
         terminateAll()
     }
 
-    func register(process: Process, isAudio: Bool) -> ContinuousProcessToken {
-        let token = ContinuousProcessToken(process: process, isAudio: isAudio)
+    func register(process: ChildProcess, isAudio: Bool, startupTimeout: TimeInterval) -> ContinuousProcessToken {
+        let token = ContinuousProcessToken(process: process, isAudio: isAudio, startupTimeout: startupTimeout)
         lock.lock()
         tokens[token.id] = token
         lock.unlock()
@@ -1148,6 +1314,6 @@ private final class ContinuousProcessTracker: @unchecked Sendable {
     var activePIDs: [Int32] {
         lock.lock()
         defer { lock.unlock() }
-        return tokens.values.compactMap { $0.process.isRunning ? $0.process.processIdentifier : nil }
+        return tokens.values.compactMap { $0.process.isRunning ? $0.process.pid : nil }
     }
 }

@@ -74,6 +74,19 @@ struct KeyframeIndexTests {
     }
 
     @Test
+    func displayPointsSelectOnlySpacedPointsInVisibleRange() {
+        let points = (0..<20000).map { AccessPoint(pts: CMTime(value: Int64($0), timescale: 1000)) }
+        let index = KeyframeIndex(points: points, timeBase: Rational(numerator: 1, denominator: 1000))
+        let range = CMTimeRange(start: CMTime(value: 5, timescale: 1), duration: CMTime(value: 2, timescale: 1))
+        let spacing = CMTime(value: 40, timescale: 1000)
+        let displayed = index.pointsForDisplay(in: range, minimumSpacing: spacing)
+        #expect(displayed.count == 51)
+        #expect(displayed.first?.pts == range.start)
+        #expect(displayed.last?.pts == range.end)
+        #expect(zip(displayed, displayed.dropFirst()).allSatisfy { CMTimeSubtract($1.pts, $0.pts) >= spacing })
+    }
+
+    @Test
     func detectsOpenGOPLeadingFramesVsClosedGOP() {
         // Closed GOP at 0, Open GOP CRA at 3000 followed by leading RASL frame with pts 2000 < 3000
         let csv = """

@@ -35,6 +35,7 @@ public struct PlaybackDiagnostics: Equatable, Sendable {
     public var tempDiskBytes: Int64 = 0
     public var activeChildPIDs: [Int32] = []
     public var usedHardwareDecode: Bool = false
+    public var lastDecodeError: String?
 
     public init(
         backend: PlaybackBackendKind = .avPlayer,
@@ -44,7 +45,8 @@ public struct PlaybackDiagnostics: Equatable, Sendable {
         framesDecoded: Int = 0,
         tempDiskBytes: Int64 = 0,
         activeChildPIDs: [Int32] = [],
-        usedHardwareDecode: Bool = false
+        usedHardwareDecode: Bool = false,
+        lastDecodeError: String? = nil
     ) {
         self.backend = backend
         self.lastLoadLatencyMs = lastLoadLatencyMs
@@ -54,6 +56,7 @@ public struct PlaybackDiagnostics: Equatable, Sendable {
         self.tempDiskBytes = tempDiskBytes
         self.activeChildPIDs = activeChildPIDs
         self.usedHardwareDecode = usedHardwareDecode
+        self.lastDecodeError = lastDecodeError
     }
 }
 
