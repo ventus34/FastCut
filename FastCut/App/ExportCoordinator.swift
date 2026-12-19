@@ -21,6 +21,7 @@ public final class ExportCoordinator {
     public var operation: ExportOperation = .singleFile
     public var mode: ExportMode = .streamCopy
     public var selectedOutputContainer: OutputContainer = .mp4
+    public var audioConversion = AudioConversionSettings()
     public var showAdvancedOptions: Bool = false
     public var segmentFilenameTemplateOverride: String? = nil
     public private(set) var activePlan: ExportPlan?
@@ -65,7 +66,9 @@ public final class ExportCoordinator {
         progress = nil
         if let initialOperation {
             operation = initialOperation
-            if initialOperation == .remuxOnly || initialOperation == .extractAudio {
+            if initialOperation == .remuxOnly {
+                mode = .streamCopy
+            } else if initialOperation == .extractAudio && mode == .smartCutExperimental {
                 mode = .streamCopy
             }
         }
@@ -103,7 +106,8 @@ public final class ExportCoordinator {
             mode: mode,
             outputContainer: selectedOutputContainer,
             segmentFilenameTemplate: segmentFilenameTemplateOverride ?? settings?.segmentFileTemplate,
-            externalAudioInfo: externalAudioInfo
+            externalAudioInfo: externalAudioInfo,
+            audioConversion: mode == .audioConvert ? audioConversion : nil
         )
     }
 
@@ -182,7 +186,8 @@ public final class ExportCoordinator {
             mode: mode,
             outputContainer: selectedOutputContainer,
             segmentFilenameTemplate: segmentFilenameTemplateOverride ?? settings?.segmentFileTemplate,
-            externalAudioInfo: externalAudioInfo
+            externalAudioInfo: externalAudioInfo,
+            audioConversion: mode == .audioConvert ? audioConversion : nil
         )
         guard finalPlan.canExport else {
             error = finalPlan.blockingIssues.first?.message
@@ -279,13 +284,24 @@ public final class ExportCoordinator {
         settings: AppSettings?
     ) -> URL {
         let baseDir = settings?.defaultOutputDirectoryURL ?? session.sourceURL.deletingLastPathComponent()
-        if operation == .extractAudio {
-            let selectedAudio = mediaInfo.audioStreams.filter { session.isAudioStreamSelected($0.index) }
-            let audioExt = AudioExtractContainer.preferred(for: selectedAudio)?.fileExtension ?? "m4a"
+        if mode == .audioConvert {
+            let suffix = operation == .extractAudio ? "_audio" : "_converted"
             return Self.suggestedOutputURL(
                 for: session.sourceURL,
                 inDirectory: baseDir,
-                suffix: "_audio",
+                suffix: suffix,
+                containerExtension: audioConversion.format.fileExtension
+            )
+        }
+        if operation == .extractAudio || mediaInfo.isAudioOnly {
+            let selectedAudio = mediaInfo.audioStreams.filter { session.isAudioStreamSelected($0.index) }
+            let audioExt = AudioExtractContainer.preferred(for: selectedAudio)?.fileExtension
+                ?? (mediaInfo.isAudioOnly ? mediaInfo.containerExtension : "m4a")
+            let suffix = operation == .extractAudio ? "_audio" : (operation == .remuxOnly ? "_remux" : "_cut")
+            return Self.suggestedOutputURL(
+                for: session.sourceURL,
+                inDirectory: baseDir,
+                suffix: suffix,
                 containerExtension: audioExt
             )
         }
@@ -346,7 +362,9 @@ public final class ExportCoordinator {
         panel.prompt = "Export"
         panel.message = mode == .smartCutExperimental
             ? "Choose destination for Smart Cut (Experimental) export"
-            : "Choose destination for lossless \(operation.displayName)"
+            : (mode == .audioConvert
+               ? "Choose destination for converted audio export"
+               : "Choose destination for lossless \(operation.displayName)")
         guard panel.runModal() == .OK, let fileURL = panel.url else { return nil }
         return fileURL
     }

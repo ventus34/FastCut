@@ -141,7 +141,7 @@ struct TimelineView: View {
                     }
 
                     // Audio waveform behind overlays (mapped to activeWaveformRange for crisp zoomed detail)
-                    if appState.settings.showWaveform, !appState.timeline.activeWaveformPeaks.isEmpty {
+                    if (appState.settings.showWaveform || appState.mediaInfo?.isAudioOnly == true), !appState.timeline.activeWaveformPeaks.isEmpty {
                         let peaks = appState.timeline.activeWaveformPeaks
                         let startOffset = appState.session?.sourceRange.start.seconds ?? 0
                         let wfRange = appState.timeline.activeWaveformRange

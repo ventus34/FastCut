@@ -3,6 +3,17 @@ import CoreMedia
 struct VideoExporter: Sendable {
     let streamCopy: StreamCopyExporter
     let smartCut: SmartCutExporter
+    let audioConverter: AudioConverterExporter
+
+    init(
+        streamCopy: StreamCopyExporter,
+        smartCut: SmartCutExporter,
+        audioConverter: AudioConverterExporter = AudioConverterExporter()
+    ) {
+        self.streamCopy = streamCopy
+        self.smartCut = smartCut
+        self.audioConverter = audioConverter
+    }
 
     func export(
         plan: ExportPlan,
@@ -25,6 +36,13 @@ struct VideoExporter: Sendable {
                 mediaInfo: mediaInfo,
                 keyframeIndex: keyframeIndex,
                 sourceRange: sourceRange,
+                onProgress: onProgress
+            )
+        case .audioConvert:
+            return try await audioConverter.export(
+                plan: plan,
+                sourceRange: sourceRange,
+                sourceMediaInfo: mediaInfo,
                 onProgress: onProgress
             )
         }

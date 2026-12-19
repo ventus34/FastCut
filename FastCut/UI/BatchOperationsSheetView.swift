@@ -12,6 +12,8 @@ private final class BatchSheetModel: ObservableObject {
     }
 
     @Published var operation: ExportOperation = .singleFile
+    @Published var mode: ExportMode = .streamCopy
+    @Published var audioConversion = AudioConversionSettings()
     @Published var useSourceContainer: Bool = true
     @Published var container: OutputContainer = .mp4
     @Published var trimStartSeconds: Double = 0
@@ -29,6 +31,10 @@ private final class BatchSheetModel: ObservableObject {
 
     func syncFrom(_ config: BatchOperationConfig) {
         operation = config.operation
+        mode = config.mode == .audioConvert ? .audioConvert : .streamCopy
+        if let conv = config.audioConversion {
+            audioConversion = conv
+        }
         useSourceContainer = config.outputContainer == nil
         container = config.outputContainer ?? .mp4
         trimStartSeconds = config.trimStartSeconds
@@ -71,7 +77,7 @@ private final class BatchSheetModel: ObservableObject {
         let trimmedDir = outputDirPath.trimmingCharacters(in: .whitespacesAndNewlines)
         return BatchOperationConfig(
             operation: enableSplitByDuration ? .separateSegments : operation,
-            mode: .streamCopy,
+            mode: operation == .remuxOnly ? .streamCopy : mode,
             outputContainer: useSourceContainer ? nil : container,
             trimStartSeconds: trimStartSeconds,
             trimEndSeconds: trimEndSeconds,
@@ -82,7 +88,8 @@ private final class BatchSheetModel: ObservableObject {
             subtitleRule: subtitleRule,
             stripMetadata: stripMetadata,
             outputDirectoryURL: trimmedDir.isEmpty ? nil : URL(fileURLWithPath: trimmedDir, isDirectory: true),
-            filenameTemplate: filenameTemplate
+            filenameTemplate: filenameTemplate,
+            audioConversion: (operation != .remuxOnly && mode == .audioConvert) ? audioConversion : nil
         )
     }
 }
@@ -130,9 +137,9 @@ struct BatchOperationsSheetView: View {
     private var header: some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("Batch Process Videos (Lossless Stream Copy)")
+                Text("Batch Process Media")
                     .font(.system(size: 15, weight: .semibold))
-                Text("Inspect planned output names, warnings, and per-file errors before queueing jobs.")
+                Text("Lossless Stream Copy by default, or opt in to Audio Conversion. Inspect outputs and errors before queueing.")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             }
@@ -153,7 +160,7 @@ struct BatchOperationsSheetView: View {
                 batch.clearFiles()
             }
             .disabled(batch.sourceURLs.isEmpty || batch.isPlanning)
-            Button("Add Videos…") {
+            Button("Add Files…") {
                 batch.addFilesPicker()
             }
             .disabled(batch.isPlanning)
@@ -184,7 +191,117 @@ struct BatchOperationsSheetView: View {
                     }
                 }
 
-                if model.operation != .extractAudio {
+                if model.operation != .remuxOnly {
+                    Picker("Mode", selection: $model.mode) {
+                        Text("Stream Copy").tag(ExportMode.streamCopy)
+                        Text("Convert Audio").tag(ExportMode.audioConvert)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                }
+
+                if model.mode == .audioConvert && model.operation != .remuxOnly {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Picker("Format", selection: $model.audioConversion.format) {
+                            ForEach(AudioOutputFormat.allCases) { fmt in
+                                Text(fmt.displayName).tag(fmt)
+                            }
+                        }
+                        .font(.system(size: 11))
+
+                        if model.audioConversion.format.isLossy {
+                            HStack(spacing: 6) {
+                                Picker("Rate", selection: $model.audioConversion.bitrateMode) {
+                                    ForEach(AudioBitrateMode.allCases) { m in
+                                        Text(m.displayName).tag(m)
+                                    }
+                                }
+                                .labelsHidden()
+                                .frame(width: 72)
+
+                                if model.audioConversion.bitrateMode == .cbr {
+                                    Picker("Bitrate", selection: $model.audioConversion.bitrateKbps) {
+                                        ForEach(AudioConversionSettings.bitratePresetsKbps, id: \.self) { kbps in
+                                            Text("\(kbps) kbps").tag(kbps)
+                                        }
+                                    }
+                                    .labelsHidden()
+                                } else {
+                                    Picker("Quality", selection: $model.audioConversion.vbrQuality) {
+                                        ForEach(AudioVBRQuality.allCases) { q in
+                                            Text(q.displayName).tag(q)
+                                        }
+                                    }
+                                    .labelsHidden()
+                                }
+                            }
+                        } else if model.audioConversion.format.isPCM {
+                            Picker("Bit Depth", selection: $model.audioConversion.pcmBitDepth) {
+                                ForEach(AudioPCMBitDepth.allCases) { d in
+                                    if model.audioConversion.format == .aiff && d == .bit32Float {
+                                        EmptyView()
+                                    } else {
+                                        Text(d.displayName).tag(d)
+                                    }
+                                }
+                            }
+                            .font(.system(size: 11))
+                        } else if model.audioConversion.format == .flac {
+                            Stepper(
+                                "FLAC Level: \(model.audioConversion.flacCompressionLevel)",
+                                value: $model.audioConversion.flacCompressionLevel,
+                                in: 0...8
+                            )
+                            .font(.system(size: 11))
+                        }
+
+                        HStack(spacing: 6) {
+                            Picker("Sample Rate", selection: $model.audioConversion.sampleRate) {
+                                ForEach(AudioSampleRateOption.allCases) { sr in
+                                    Text(sr.displayName).tag(sr)
+                                }
+                            }
+                            .labelsHidden()
+                            Picker("Channels", selection: $model.audioConversion.channels) {
+                                ForEach(AudioChannelOption.allCases) { ch in
+                                    Text(ch.displayName).tag(ch)
+                                }
+                            }
+                            .labelsHidden()
+                        }
+
+                        Toggle("Normalize Loudness (-16 LUFS)", isOn: $model.audioConversion.loudnessNormalization.enabled)
+                            .toggleStyle(.checkbox)
+                            .font(.system(size: 11))
+
+                        HStack(spacing: 8) {
+                            HStack(spacing: 3) {
+                                Text("Fade In")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                                TextField("0", value: $model.audioConversion.fadeInSeconds, format: .number)
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(width: 46)
+                            }
+                            HStack(spacing: 3) {
+                                Text("Out")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                                TextField("0", value: $model.audioConversion.fadeOutSeconds, format: .number)
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(width: 46)
+                            }
+                        }
+
+                        if model.audioConversion.format.supportsCoverArt {
+                            Toggle("Keep cover art", isOn: $model.audioConversion.preserveCoverArt)
+                                .toggleStyle(.checkbox)
+                                .font(.system(size: 11))
+                        }
+                    }
+                    .padding(8)
+                    .background(Color.cyan.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+                } else if model.operation != .extractAudio {
                     HStack {
                         Toggle("Match source container", isOn: $model.useSourceContainer)
                             .toggleStyle(.checkbox)

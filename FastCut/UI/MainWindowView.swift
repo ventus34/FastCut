@@ -175,22 +175,26 @@ struct MainWindowView: View {
                     .background(Color.orange.opacity(0.16))
                 }
 
-                VideoCanvasView(
-                    player: appState.playbackController.player,
-                    playbackStatus: appState.playbackController.status,
-                    isPreviewOnly: appState.playbackController.isPreviewOnly,
-                    isRemuxingPreview: appState.isRemuxingPreview,
-                    previewFrameImage: appState.timeline.previewFrameImage,
-                    isLoadingPreviewFrame: appState.timeline.isLoadingPreviewFrame,
-                    containerName: appState.mediaInfo?.containerExtension ?? "",
-                    rotationDeltaDegrees: appState.session?.rotationDeltaDegrees ?? 0,
-                    previewProgram: appState.activePreviewProgram,
-                    backendKind: appState.playbackController.backendKind,
-                    continuousDisplayLayer: appState.playbackController.continuousEngine.displayLayer,
-                    activeSubtitleText: appState.playbackController.activeSubtitleText
-                )
+                if appState.mediaInfo?.isAudioOnly == true {
+                    AudioCanvasView(appState: appState)
+                } else {
+                    VideoCanvasView(
+                        player: appState.playbackController.player,
+                        playbackStatus: appState.playbackController.status,
+                        isPreviewOnly: appState.playbackController.isPreviewOnly,
+                        isRemuxingPreview: appState.isRemuxingPreview,
+                        previewFrameImage: appState.timeline.previewFrameImage,
+                        isLoadingPreviewFrame: appState.timeline.isLoadingPreviewFrame,
+                        containerName: appState.mediaInfo?.containerExtension ?? "",
+                        rotationDeltaDegrees: appState.session?.rotationDeltaDegrees ?? 0,
+                        previewProgram: appState.activePreviewProgram,
+                        backendKind: appState.playbackController.backendKind,
+                        continuousDisplayLayer: appState.playbackController.continuousEngine.displayLayer,
+                        activeSubtitleText: appState.playbackController.activeSubtitleText
+                    )
+                }
 
-                if appState.isShowingStoryboard {
+                if appState.isShowingStoryboard && appState.mediaInfo?.isAudioOnly != true {
                     StoryboardView(appState: appState)
                 }
 
@@ -210,20 +214,20 @@ struct MainWindowView: View {
 
     private var emptyState: some View {
         VStack(spacing: 12) {
-            Image(systemName: "film")
+            Image(systemName: "waveform.and.film")
                 .font(.system(size: 38, weight: .light))
                 .foregroundStyle(.white.opacity(0.35))
 
-            Text("Drop video(s) here or press ⌘O to open")
+            Text("Drop video or audio files here or press ⌘O to open")
                 .font(.system(size: 15, weight: .medium))
                 .foregroundStyle(.white.opacity(0.75))
 
-            Text("Drop 2+ matching clips to merge · Lossless Stream Copy for MP4, MOV, M4V, MKV, WebM, TS")
+            Text("Lossless Stream Copy & Audio Conversion · MP4, MOV, MKV, WebM, TS, MP3, M4A, FLAC, WAV, OGG, Opus, AIFF")
                 .font(.system(size: 12))
                 .foregroundStyle(.white.opacity(0.45))
 
             HStack(spacing: 10) {
-                Button("Open Video…") {
+                Button("Open Media…") {
                     appState.openVideoPicker()
                 }
                 .keyboardShortcut(.defaultAction)
@@ -232,7 +236,7 @@ struct MainWindowView: View {
                     appState.openProjectPicker()
                 }
 
-                Button("Merge Videos…") {
+                Button("Merge Files…") {
                     appState.openMergeSheet()
                 }
 
@@ -487,8 +491,9 @@ struct MainWindowView: View {
     }
 
     private var toolsMenu: some View {
-        Menu {
-            Button("Auto-Detect Silence / Black / Scenes…") {
+        let isAudioOnly = appState.mediaInfo?.isAudioOnly == true
+        return Menu {
+            Button(isAudioOnly ? "Auto-Detect Silence…" : "Auto-Detect Silence / Black / Scenes…") {
                 appState.isShowingDetectionSheet = true
             }
             Button("Split by Chapters / Duration / Size…") {
@@ -498,27 +503,33 @@ struct MainWindowView: View {
             Button("Manage Presets…") {
                 appState.isShowingPresetsSheet = true
             }
-            Button("Batch Process Videos… (⇧⌘B)") {
+            Button("Batch Process Media… (⇧⌘B)") {
                 appState.openBatchSheet()
             }
-            Button(appState.isShowingStoryboard ? "Hide Storyboard (⌘B)" : "Show Storyboard (⌘B)") {
-                appState.toggleStoryboard()
+            if !isAudioOnly {
+                Button(appState.isShowingStoryboard ? "Hide Storyboard (⌘B)" : "Show Storyboard (⌘B)") {
+                    appState.toggleStoryboard()
+                }
             }
             Divider()
-            Button("Rotate 90° Clockwise (R)") {
-                appState.rotateClockwise()
-            }
-            Button("Rotate 90° Counter-Clockwise (⇧R)") {
-                appState.rotateCounterClockwise()
+            if !isAudioOnly {
+                Button("Rotate 90° Clockwise (R)") {
+                    appState.rotateClockwise()
+                }
+                Button("Rotate 90° Counter-Clockwise (⇧R)") {
+                    appState.rotateCounterClockwise()
+                }
             }
             Button("Invert Kept / Removed (I)") {
                 appState.invertSelection()
             }
             Divider()
-            Menu("Save Frame Snapshot") {
-                ForEach(SnapshotFormat.allCases) { fmt in
-                    Button(fmt.displayName) {
-                        appState.exportSnapshot(format: fmt)
+            if !isAudioOnly {
+                Menu("Save Frame Snapshot") {
+                    ForEach(SnapshotFormat.allCases) { fmt in
+                        Button(fmt.displayName) {
+                            appState.exportSnapshot(format: fmt)
+                        }
                     }
                 }
             }

@@ -65,14 +65,14 @@ public final class MergeCoordinator {
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = true
-        var types: [UTType] = [.mpeg4Movie, .quickTimeMovie, .movie, .audiovisualContent]
-        for ext in ["mkv", "webm", "ts", "mts"] {
+        var types: [UTType] = [.mpeg4Movie, .quickTimeMovie, .movie, .audiovisualContent, .audio, .mp3, .mpeg4Audio, .wav, .aiff]
+        for ext in ["mkv", "webm", "ts", "mts", "flac", "ogg", "oga", "opus", "mka", "aac", "ac3", "alac"] {
             if let ut = UTType(filenameExtension: ext) {
                 types.append(ut)
             }
         }
         panel.allowedContentTypes = types
-        panel.message = "Select compatible video clips to join losslessly"
+        panel.message = "Select compatible video or audio clips to join losslessly"
         panel.prompt = "Add Clips"
 
         guard panel.runModal() == .OK else { return }

@@ -759,12 +759,13 @@ public final class ExportJobQueue {
         let mode = ExportMode(rawValue: descriptor.mode) ?? .streamCopy
         let outputContainer = OutputContainer(rawValue: descriptor.outputContainer)
 
-        let needsKeyframes = (descriptor.maxPartBytes ?? 0) > 0 || (operation != .remuxOnly && session.orderedSegments.contains { seg in
+        let isAudioExport = mediaInfo.isAudioOnly || operation == .extractAudio || mode == .audioConvert
+        let needsKeyframes = !isAudioExport && ((descriptor.maxPartBytes ?? 0) > 0 || (operation != .remuxOnly && session.orderedSegments.contains { seg in
             !seg.start.isApproximatelyEqual(to: session.sourceRange.start)
                 || !seg.end.isApproximatelyEqual(to: session.sourceRange.end)
-        })
+        }))
         var keyframeIndex: KeyframeIndex? = nil
-        if needsKeyframes || mode == .smartCutExperimental {
+        if !isAudioExport && (needsKeyframes || mode == .smartCutExperimental) {
             if let diskCache, let cached = await diskCache.loadKeyframeIndex(for: sourceURL, mediaInfo: mediaInfo) {
                 keyframeIndex = cached
             } else {
@@ -793,7 +794,8 @@ public final class ExportJobQueue {
             mode: mode,
             outputContainer: outputContainer,
             segmentFilenameTemplate: effectiveTemplate,
-            externalAudioInfo: externalAudioInfo
+            externalAudioInfo: externalAudioInfo,
+            audioConversion: descriptor.audioConversion
         )
 
         if let maxPartBytes = descriptor.maxPartBytes, maxPartBytes > 0 {

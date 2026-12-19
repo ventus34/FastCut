@@ -42,14 +42,14 @@ struct StatusBarView: View {
                     .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
             }
             .buttonStyle(.plain)
-            .help("Open Video (⌘O)")
-            .accessibilityLabel("Open Video")
+            .help("Open Media (⌘O)")
+            .accessibilityLabel("Open Media")
 
             if let info = appState.mediaInfo {
                 responsiveMediaDetails(info)
                     .help(buildTooltip(for: info))
             } else if appState.isProbing {
-                Text("Analyzing video…")
+                Text("Analyzing media…")
                     .font(.system(size: 11))
                     .foregroundStyle(.white.opacity(0.55))
             } else if let url = appState.sourceURL {
@@ -58,7 +58,7 @@ struct StatusBarView: View {
                     .foregroundStyle(.white.opacity(0.65))
                     .lineLimit(1)
             } else {
-                Text("No video open")
+                Text("No media open")
                     .font(.system(size: 11))
                     .foregroundStyle(.white.opacity(0.45))
             }
@@ -206,8 +206,15 @@ struct StatusBarView: View {
         if let plan, !plan.blockingIssues.isEmpty {
             return (
                 Color.orange.opacity(0.95),
-                "Stream Copy Blocked",
+                plan.mode == .audioConvert ? "Convert Blocked" : "Stream Copy Blocked",
                 plan.blockingIssues.map(\.message).joined(separator: "\n")
+            )
+        }
+        if let plan, plan.mode == .audioConvert, let conv = plan.audioConversion {
+            return (
+                Color.cyan,
+                "Audio Convert (\(conv.format.shortName))",
+                "Export will convert audio to \(conv.shortDescription)."
             )
         }
         if let plan, plan.hasBoundaryShifts {

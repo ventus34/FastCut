@@ -7,6 +7,7 @@ private final class PresetsManagerModel: ObservableObject {
     @Published var draftName: String = ""
     @Published var draftOperation: ExportOperation = .singleFile
     @Published var draftMode: ExportMode = .streamCopy
+    @Published var draftAudioConversion = AudioConversionSettings()
     @Published var draftUseSourceContainer: Bool = true
     @Published var draftContainer: OutputContainer = .mp4
     @Published var draftAudioMode: AudioMode = .all
@@ -38,6 +39,7 @@ private final class PresetsManagerModel: ObservableObject {
         draftName = preset.name
         draftOperation = preset.operation
         draftMode = preset.mode
+        draftAudioConversion = preset.audioConversion ?? AudioConversionSettings()
         draftUseSourceContainer = preset.outputContainer == nil
         draftContainer = preset.outputContainer ?? .mp4
         switch preset.audioRule {
@@ -85,11 +87,12 @@ private final class PresetsManagerModel: ObservableObject {
             audioRule = .languages(langs)
         }
 
+        let effectiveMode: ExportMode = (draftOperation == .remuxOnly) ? .streamCopy : draftMode
         return OperationPreset(
             id: id,
             name: draftName,
             operation: draftEnableSplit ? .separateSegments : draftOperation,
-            mode: (draftOperation == .remuxOnly || draftOperation == .extractAudio) ? .streamCopy : draftMode,
+            mode: effectiveMode,
             outputContainer: draftUseSourceContainer ? nil : draftContainer,
             audioRule: audioRule,
             missingLanguagePolicy: draftMissingPolicy,
@@ -101,7 +104,8 @@ private final class PresetsManagerModel: ObservableObject {
             trimStartSeconds: draftTrimStart,
             trimEndSeconds: draftTrimEnd,
             splitChunkSeconds: draftEnableSplit ? max(0.5, draftSplitSeconds) : nil,
-            removeEdgeBlackFrames: draftRemoveBlackEdges
+            removeEdgeBlackFrames: draftRemoveBlackEdges,
+            audioConversion: effectiveMode == .audioConvert ? draftAudioConversion : nil
         )
     }
 }
@@ -294,7 +298,7 @@ struct PresetsManagerSheetView: View {
                         .disabled(model.draftEnableSplit)
                     }
 
-                    if model.draftOperation == .singleFile || model.draftOperation == .separateSegments {
+                    if model.draftOperation != .remuxOnly {
                         HStack {
                             Text("Mode")
                                 .font(.system(size: 11, weight: .medium))
@@ -308,7 +312,37 @@ struct PresetsManagerSheetView: View {
                         }
                     }
 
-                    if model.draftOperation != .extractAudio {
+                    if model.draftMode == .audioConvert && model.draftOperation != .remuxOnly {
+                        HStack {
+                            Text("Audio Format")
+                                .font(.system(size: 11, weight: .medium))
+                                .frame(width: 130, alignment: .leading)
+                            Picker("Format", selection: $model.draftAudioConversion.format) {
+                                ForEach(AudioOutputFormat.allCases) { fmt in
+                                    Text(fmt.displayName).tag(fmt)
+                                }
+                            }
+                            .labelsHidden()
+                            if model.draftAudioConversion.format.isLossy && model.draftAudioConversion.bitrateMode == .cbr {
+                                Picker("Bitrate", selection: $model.draftAudioConversion.bitrateKbps) {
+                                    ForEach(AudioConversionSettings.bitratePresetsKbps, id: \.self) { kbps in
+                                        Text("\(kbps) kbps").tag(kbps)
+                                    }
+                                }
+                                .labelsHidden()
+                                .frame(width: 96)
+                            }
+                        }
+                        HStack {
+                            Text("Normalize")
+                                .font(.system(size: 11, weight: .medium))
+                                .frame(width: 130, alignment: .leading)
+                            Toggle("EBU R128 Loudness (-16 LUFS)", isOn: $model.draftAudioConversion.loudnessNormalization.enabled)
+                                .toggleStyle(.checkbox)
+                        }
+                    }
+
+                    if model.draftOperation != .extractAudio && model.draftMode != .audioConvert {
                         HStack {
                             Text("Container")
                                 .font(.system(size: 11, weight: .medium))

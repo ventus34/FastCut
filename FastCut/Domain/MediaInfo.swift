@@ -64,6 +64,8 @@ public enum AudioExtractContainer: String, Equatable, Sendable {
     case flac
     case wav
     case ac3
+    case ogg
+    case aiff
     case mka
     case mov
 
@@ -71,6 +73,10 @@ public enum AudioExtractContainer: String, Equatable, Sendable {
 
     public var displayName: String {
         rawValue.uppercased()
+    }
+
+    public static func containerSupportsCoverArt(_ ext: String) -> Bool {
+        ["mp3", "m4a", "flac", "aiff", "aif"].contains(ext.lowercased())
     }
 
     public static func preferred(for audioStreams: [AudioStreamInfo]) -> AudioExtractContainer? {
@@ -95,15 +101,68 @@ public enum AudioExtractContainer: String, Equatable, Sendable {
             return .flac
         case "ac3", "eac3":
             return .ac3
+        case "vorbis":
+            return .ogg
         case "pcm_s16le", "pcm_s24le", "pcm_f32le":
             return .wav
         case "pcm_s16be", "pcm_s24be":
             return .mov
-        case "vorbis", "dts":
+        case "dts":
             return .mka
         default:
             return .mka
         }
+    }
+
+    public static func isCompatible(codecName: String, containerExtension ext: String) -> Bool {
+        let codec = codecName.lowercased()
+        switch ext.lowercased() {
+        case "mp3": return codec == "mp3"
+        case "m4a": return ["aac", "alac"].contains(codec)
+        case "aac": return codec == "aac"
+        case "flac": return codec == "flac"
+        case "wav": return ["pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_f32le", "pcm_u8"].contains(codec)
+        case "aiff", "aif": return ["pcm_s16be", "pcm_s24be"].contains(codec)
+        case "opus": return codec == "opus"
+        case "ogg", "oga": return ["vorbis", "opus", "flac"].contains(codec)
+        case "ac3": return ["ac3", "eac3"].contains(codec)
+        case "mka": return true
+        default: return false
+        }
+    }
+}
+
+public struct MediaMetadata: Equatable, Sendable {
+    public static let empty = MediaMetadata()
+
+    public let title: String?
+    public let artist: String?
+    public let album: String?
+    public let albumArtist: String?
+    public let date: String?
+    public let genre: String?
+    public let track: String?
+
+    public init(
+        title: String? = nil,
+        artist: String? = nil,
+        album: String? = nil,
+        albumArtist: String? = nil,
+        date: String? = nil,
+        genre: String? = nil,
+        track: String? = nil
+    ) {
+        self.title = title
+        self.artist = artist
+        self.album = album
+        self.albumArtist = albumArtist
+        self.date = date
+        self.genre = genre
+        self.track = track
+    }
+
+    public var isEmpty: Bool {
+        title == nil && artist == nil && album == nil && albumArtist == nil && date == nil && genre == nil && track == nil
     }
 }
 
@@ -359,6 +418,7 @@ public struct AuxiliaryStreamInfo: Equatable, Sendable {
     public let codecTag: String?
     public let language: String?
     public let title: String?
+    public let isAttachedPic: Bool
 
     public init(
         index: Int,
@@ -366,7 +426,8 @@ public struct AuxiliaryStreamInfo: Equatable, Sendable {
         codecName: String? = nil,
         codecTag: String? = nil,
         language: String? = nil,
-        title: String? = nil
+        title: String? = nil,
+        isAttachedPic: Bool = false
     ) {
         self.index = index
         self.codecType = codecType
@@ -374,6 +435,7 @@ public struct AuxiliaryStreamInfo: Equatable, Sendable {
         self.codecTag = codecTag
         self.language = language
         self.title = title
+        self.isAttachedPic = isAttachedPic
     }
 }
 
@@ -410,6 +472,14 @@ public struct ChapterInfo: Identifiable, Equatable, Hashable, Sendable {
 public struct MediaInfo: Equatable, Sendable {
     public static let supportedAVPlayerExtensions: Set<String> = ["mp4", "mov", "m4v"]
     public static let supportedStreamCopyExtensions: Set<String> = ["mp4", "mov", "m4v", "mkv", "webm", "ts", "mts"]
+    public static let supportedAudioExtensions: Set<String> = [
+        "mp3", "m4a", "aac", "wav", "flac", "ogg", "oga", "opus", "aiff", "aif", "mka", "ac3", "alac"
+    ]
+    public static let supportedAVPlayerAudioExtensions: Set<String> = [
+        "mp3", "m4a", "aac", "wav", "flac", "aiff", "aif", "ac3"
+    ]
+    public static let supportedMediaExtensions: Set<String> =
+        supportedStreamCopyExtensions.union(supportedAudioExtensions)
 
     public let url: URL
     public let formatName: String
@@ -422,6 +492,7 @@ public struct MediaInfo: Equatable, Sendable {
     public let audioStreams: [AudioStreamInfo]
     public let auxiliaryStreams: [AuxiliaryStreamInfo]
     public let chapters: [ChapterInfo]
+    public let metadata: MediaMetadata
 
     public init(
         url: URL,
@@ -434,7 +505,8 @@ public struct MediaInfo: Equatable, Sendable {
         videoStreams: [VideoStreamInfo],
         audioStreams: [AudioStreamInfo],
         auxiliaryStreams: [AuxiliaryStreamInfo] = [],
-        chapters: [ChapterInfo] = []
+        chapters: [ChapterInfo] = [],
+        metadata: MediaMetadata = .empty
     ) {
         self.url = url
         self.formatName = formatName
@@ -447,10 +519,13 @@ public struct MediaInfo: Equatable, Sendable {
         self.audioStreams = audioStreams
         self.auxiliaryStreams = auxiliaryStreams
         self.chapters = chapters
+        self.metadata = metadata
     }
 
     public var primaryVideo: VideoStreamInfo? { videoStreams.first }
     public var primaryAudio: AudioStreamInfo? { audioStreams.first }
+    public var isAudioOnly: Bool { videoStreams.isEmpty && !audioStreams.isEmpty }
+    public var attachedPictureStream: AuxiliaryStreamInfo? { auxiliaryStreams.first(where: \.isAttachedPic) }
 
     public var containerExtension: String {
         let ext = url.pathExtension.lowercased()
@@ -460,11 +535,27 @@ public struct MediaInfo: Equatable, Sendable {
         if lowered.contains("webm") { return "webm" }
         if lowered.contains("mp4") { return "mp4" }
         if lowered.contains("mov") { return "mov" }
+        if lowered.contains("mp3") { return "mp3" }
+        if lowered.contains("flac") { return "flac" }
+        if lowered.contains("wav") { return "wav" }
+        if lowered.contains("ogg") { return "ogg" }
+        if lowered.contains("aiff") { return "aiff" }
         return ""
     }
 
     public var isAVPlayerNativelyPlayable: Bool {
         let ext = containerExtension
+        if isAudioOnly {
+            guard Self.supportedAVPlayerAudioExtensions.contains(ext),
+                  let codec = primaryAudio?.codecName.lowercased() else {
+                return false
+            }
+            return [
+                "aac", "alac", "mp3", "flac", "ac3", "eac3",
+                "pcm_s16le", "pcm_s24le", "pcm_s32le",
+                "pcm_s16be", "pcm_s24be", "pcm_f32le", "pcm_u8"
+            ].contains(codec)
+        }
         guard Self.supportedAVPlayerExtensions.contains(ext),
               let codec = primaryVideo?.codecName.lowercased() else {
             return false
@@ -478,7 +569,7 @@ public struct MediaInfo: Equatable, Sendable {
 
     public var isSupportedForStreamCopy: Bool {
         let ext = containerExtension
-        if Self.supportedStreamCopyExtensions.contains(ext) {
+        if Self.supportedStreamCopyExtensions.contains(ext) || Self.supportedAudioExtensions.contains(ext) {
             return true
         }
         let lowered = formatName.lowercased()
@@ -487,6 +578,14 @@ public struct MediaInfo: Equatable, Sendable {
             || lowered.contains("matroska")
             || lowered.contains("webm")
             || lowered.contains("mpegts")
+            || lowered.contains("mp3")
+            || lowered.contains("flac")
+            || lowered.contains("wav")
+            || lowered.contains("ogg")
+            || lowered.contains("aiff")
+            || lowered.contains("adts")
+            || lowered.contains("ac3")
+            || lowered.contains("eac3")
     }
 
     public var defaultOutputContainer: OutputContainer {
@@ -502,6 +601,13 @@ public struct MediaInfo: Equatable, Sendable {
     }
 
     public var statusBarSummary: String {
+        if isAudioOnly, let audio = primaryAudio {
+            var parts = ["Audio", audio.detailDescription]
+            if let bps = audio.bitRate ?? bitRate, bps > 0 {
+                parts.append("\(Int((Double(bps) / 1000.0).rounded())) kbps")
+            }
+            return parts.joined(separator: " · ")
+        }
         guard let v = primaryVideo else { return url.lastPathComponent }
         var parts = [v.displayDimensions, v.displayCodecName]
         if let fps = v.nominalFPS {

@@ -110,7 +110,8 @@ public final class MediaProbe: Sendable {
                             codecName: raw.codecName,
                             codecTag: raw.codecTagString,
                             language: raw.tags?.language,
-                            title: raw.tags?.title
+                            title: raw.tags?.title,
+                            isAttachedPic: true
                         )
                     )
                     continue
@@ -137,9 +138,13 @@ public final class MediaProbe: Sendable {
             resolvedDuration = formatDuration
         } else if let vDur = videoStreams.first?.duration, vDur.isValidNumeric, vDur > .zero {
             resolvedDuration = vDur
+        } else if let aDur = audioStreams.first?.duration, aDur.isValidNumeric, aDur > .zero {
+            resolvedDuration = aDur
         } else {
             resolvedDuration = .zero
         }
+
+        let metadata = buildMetadata(from: format?.tags)
 
         let chapters: [ChapterInfo] = (decoded.chapters ?? []).enumerated().compactMap { idx, raw in
             guard let rawStart = parseCMTime(secondsString: raw.startTime),
@@ -169,7 +174,28 @@ public final class MediaProbe: Sendable {
             videoStreams: videoStreams,
             audioStreams: audioStreams,
             auxiliaryStreams: auxiliaryStreams,
-            chapters: chapters
+            chapters: chapters,
+            metadata: metadata
+        )
+    }
+
+    private static func buildMetadata(from tags: [String: String]?) -> MediaMetadata {
+        guard let tags, !tags.isEmpty else { return .empty }
+        var lowered: [String: String] = [:]
+        lowered.reserveCapacity(tags.count)
+        for (key, value) in tags {
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            lowered[key.lowercased()] = trimmed
+        }
+        return MediaMetadata(
+            title: lowered["title"],
+            artist: lowered["artist"],
+            album: lowered["album"],
+            albumArtist: lowered["album_artist"] ?? lowered["albumartist"],
+            date: lowered["date"] ?? lowered["year"],
+            genre: lowered["genre"],
+            track: lowered["track"] ?? lowered["tracknumber"]
         )
     }
 
@@ -362,6 +388,7 @@ private struct RawFormat: Decodable {
     let duration: String?
     let size: String?
     let bitRate: String?
+    let tags: [String: String]?
 
     enum CodingKeys: String, CodingKey {
         case formatName = "format_name"
@@ -370,6 +397,7 @@ private struct RawFormat: Decodable {
         case duration
         case size
         case bitRate = "bit_rate"
+        case tags
     }
 }
 

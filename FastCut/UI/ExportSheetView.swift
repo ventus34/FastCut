@@ -21,6 +21,14 @@ struct ExportSheetView: View {
         appState.export.activePlan
     }
 
+    private var isAudioOnlySource: Bool {
+        appState.mediaInfo?.isAudioOnly == true
+    }
+
+    private var isAudioExportFlow: Bool {
+        isAudioOnlySource || appState.export.operation == .extractAudio || appState.export.mode == .audioConvert
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             header
@@ -31,10 +39,18 @@ struct ExportSheetView: View {
 
             operationPicker
 
-            if appState.export.operation == .singleFile || appState.export.operation == .separateSegments {
+            if isAudioOnlySource {
+                audioModeRow
+            } else if appState.export.operation == .singleFile || appState.export.operation == .separateSegments {
                 modeAndContainerRow
+            } else if appState.export.operation == .extractAudio {
+                audioModeRow
             } else if appState.export.operation == .remuxOnly {
                 containerOnlyRow
+            }
+
+            if appState.export.mode == .audioConvert && isAudioExportFlow {
+                audioConversionSection
             }
 
             if let plan {
@@ -157,25 +173,315 @@ struct ExportSheetView: View {
     }
 
     private var operationPicker: some View {
-        Picker(
+        let availableOps: [ExportOperation] = isAudioOnlySource
+            ? [.singleFile, .separateSegments]
+            : ExportOperation.allCases
+        return Picker(
             "Operation",
             selection: Binding(
                 get: { appState.export.operation },
                 set: {
                     appState.export.operation = $0
-                    if $0 == .remuxOnly || $0 == .extractAudio {
+                    if $0 == .remuxOnly {
+                        appState.export.mode = .streamCopy
+                    } else if $0 == .extractAudio && appState.export.mode == .smartCutExperimental {
+                        appState.export.mode = .streamCopy
+                    } else if !isAudioOnlySource && ($0 == .singleFile || $0 == .separateSegments) && appState.export.mode == .audioConvert {
                         appState.export.mode = .streamCopy
                     }
                     appState.refreshActiveExportPlan()
                 }
             )
         ) {
-            ForEach(ExportOperation.allCases) { op in
+            ForEach(availableOps) { op in
                 Text(op.displayName).tag(op)
             }
         }
         .pickerStyle(.segmented)
         .labelsHidden()
+        .disabled(appState.export.isExporting)
+    }
+
+    private var audioModeRow: some View {
+        HStack(spacing: 12) {
+            Text("Mode")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+            Picker(
+                "Mode",
+                selection: Binding(
+                    get: { appState.export.mode == .audioConvert ? ExportMode.audioConvert : ExportMode.streamCopy },
+                    set: {
+                        appState.export.mode = $0
+                        appState.refreshActiveExportPlan()
+                    }
+                )
+            ) {
+                Text("Stream Copy (Lossless)").tag(ExportMode.streamCopy)
+                Text("Convert Audio").tag(ExportMode.audioConvert)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .disabled(appState.export.isExporting)
+        }
+    }
+
+    private var audioConversionSection: some View {
+        let convBinding = Binding<AudioConversionSettings>(
+            get: { appState.export.audioConversion },
+            set: {
+                appState.export.audioConversion = $0
+                appState.refreshActiveExportPlan()
+            }
+        )
+        let conv = appState.export.audioConversion
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Format")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Picker(
+                        "Format",
+                        selection: Binding(
+                            get: { conv.format },
+                            set: { var updated = conv; updated.format = $0; convBinding.wrappedValue = updated }
+                        )
+                    ) {
+                        ForEach(AudioOutputFormat.allCases) { fmt in
+                            Text(fmt.displayName).tag(fmt)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 138)
+                }
+
+                if conv.format.isLossy {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Rate Control")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Picker(
+                            "Rate Control",
+                            selection: Binding(
+                                get: { conv.bitrateMode },
+                                set: { var updated = conv; updated.bitrateMode = $0; convBinding.wrappedValue = updated }
+                            )
+                        ) {
+                            ForEach(AudioBitrateMode.allCases) { m in
+                                Text(m.displayName).tag(m)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 96)
+                    }
+
+                    if conv.bitrateMode == .cbr {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Bitrate")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            Picker(
+                                "Bitrate",
+                                selection: Binding(
+                                    get: { conv.bitrateKbps },
+                                    set: { var updated = conv; updated.bitrateKbps = $0; convBinding.wrappedValue = updated }
+                                )
+                            ) {
+                                ForEach(AudioConversionSettings.bitratePresetsKbps, id: \.self) { kbps in
+                                    Text("\(kbps) kbps").tag(kbps)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 102)
+                        }
+                    } else {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Quality")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            Picker(
+                                "Quality",
+                                selection: Binding(
+                                    get: { conv.vbrQuality },
+                                    set: { var updated = conv; updated.vbrQuality = $0; convBinding.wrappedValue = updated }
+                                )
+                            ) {
+                                ForEach(AudioVBRQuality.allCases) { q in
+                                    Text(q.displayName).tag(q)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 102)
+                        }
+                    }
+                } else if conv.format.isPCM {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Bit Depth")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Picker(
+                            "Bit Depth",
+                            selection: Binding(
+                                get: { conv.pcmBitDepth },
+                                set: { var updated = conv; updated.pcmBitDepth = $0; convBinding.wrappedValue = updated }
+                            )
+                        ) {
+                            ForEach(AudioPCMBitDepth.allCases) { depth in
+                                if conv.format == .aiff && depth == .bit32Float {
+                                    EmptyView()
+                                } else {
+                                    Text(depth.displayName).tag(depth)
+                                }
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 118)
+                    }
+                } else if conv.format == .flac {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Compression (\(conv.flacCompressionLevel))")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Stepper(
+                            value: Binding(
+                                get: { conv.flacCompressionLevel },
+                                set: { var updated = conv; updated.flacCompressionLevel = $0; convBinding.wrappedValue = updated }
+                            ),
+                            in: 0...8
+                        ) {
+                            Text("Level \(conv.flacCompressionLevel)")
+                                .font(.system(size: 11).monospacedDigit())
+                        }
+                        .frame(width: 118)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Sample Rate")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Picker(
+                        "Sample Rate",
+                        selection: Binding(
+                            get: { conv.sampleRate },
+                            set: { var updated = conv; updated.sampleRate = $0; convBinding.wrappedValue = updated }
+                        )
+                    ) {
+                        ForEach(AudioSampleRateOption.allCases) { opt in
+                            Text(opt.displayName).tag(opt)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 120)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Channels")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Picker(
+                        "Channels",
+                        selection: Binding(
+                            get: { conv.channels },
+                            set: { var updated = conv; updated.channels = $0; convBinding.wrappedValue = updated }
+                        )
+                    ) {
+                        ForEach(AudioChannelOption.allCases) { ch in
+                            Text(ch.displayName).tag(ch)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 120)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Fade In (s)")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    TextField(
+                        "0",
+                        value: Binding(
+                            get: { conv.fadeInSeconds },
+                            set: { var updated = conv; updated.fadeInSeconds = max(0, $0); convBinding.wrappedValue = updated }
+                        ),
+                        format: .number.precision(.fractionLength(0...2))
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11).monospacedDigit())
+                    .frame(width: 72)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Fade Out (s)")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    TextField(
+                        "0",
+                        value: Binding(
+                            get: { conv.fadeOutSeconds },
+                            set: { var updated = conv; updated.fadeOutSeconds = max(0, $0); convBinding.wrappedValue = updated }
+                        ),
+                        format: .number.precision(.fractionLength(0...2))
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11).monospacedDigit())
+                    .frame(width: 72)
+                }
+
+                Spacer(minLength: 0)
+            }
+
+            HStack(spacing: 12) {
+                Toggle(
+                    "Normalize Loudness (EBU R128)",
+                    isOn: Binding(
+                        get: { conv.loudnessNormalization.enabled },
+                        set: { var updated = conv; updated.loudnessNormalization.enabled = $0; convBinding.wrappedValue = updated }
+                    )
+                )
+                .toggleStyle(.checkbox)
+                .font(.system(size: 11))
+
+                if conv.loudnessNormalization.enabled {
+                    Picker(
+                        "Target",
+                        selection: Binding(
+                            get: { conv.loudnessNormalization.preset },
+                            set: { var updated = conv; updated.loudnessNormalization.preset = $0; convBinding.wrappedValue = updated }
+                        )
+                    ) {
+                        ForEach(AudioLoudnessPreset.allCases.filter { $0 != .custom }) { p in
+                            Text(p.displayName).tag(p)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 158)
+                }
+
+                Spacer(minLength: 0)
+
+                if conv.format.supportsCoverArt && appState.mediaInfo?.attachedPictureStream != nil {
+                    Toggle(
+                        "Keep cover art",
+                        isOn: Binding(
+                            get: { conv.preserveCoverArt },
+                            set: { var updated = conv; updated.preserveCoverArt = $0; convBinding.wrappedValue = updated }
+                        )
+                    )
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 11))
+                    .disabled(appState.session?.stripMetadata == true)
+                }
+            }
+        }
+        .padding(10)
+        .background(Color.cyan.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.cyan.opacity(0.18), lineWidth: 1))
         .disabled(appState.export.isExporting)
     }
 
@@ -195,7 +501,7 @@ struct ExportSheetView: View {
                         }
                     )
                 ) {
-                    ForEach(ExportMode.allCases) { mode in
+                    ForEach(ExportMode.allCases.filter { $0 != .audioConvert }) { mode in
                         Text(mode.displayName).tag(mode)
                     }
                 }
@@ -381,7 +687,7 @@ struct ExportSheetView: View {
 
             VStack(alignment: .leading, spacing: 4) {
                 if let info = appState.mediaInfo {
-                    if let primaryVideo = info.primaryVideo, appState.export.operation != .extractAudio {
+                    if let primaryVideo = info.primaryVideo, !isAudioExportFlow {
                         HStack(spacing: 6) {
                             Image(systemName: "checkmark.circle.fill")
                                 .font(.system(size: 10))
@@ -408,7 +714,7 @@ struct ExportSheetView: View {
                                 Text("#\(audio.index) Audio (\(audio.detailDescription))")
                                     .font(.system(size: 11, weight: .medium))
                                 Spacer()
-                                Text(isReplaced ? "Replaced" : (isSelected ? "Copy" : "Skip"))
+                                Text(isReplaced ? "Replaced" : (isSelected ? (appState.export.mode == .audioConvert ? "Convert" : "Copy") : "Skip"))
                                     .font(.system(size: 10))
                                     .foregroundStyle(.secondary)
                             }
@@ -420,7 +726,7 @@ struct ExportSheetView: View {
                     let hasCompatibleSubs = info.auxiliaryStreams.contains { aux in
                         aux.codecType == "subtitle"
                     }
-                    if hasCompatibleSubs && appState.export.operation != .extractAudio {
+                    if hasCompatibleSubs && !isAudioExportFlow {
                         Toggle(
                             "Copy compatible subtitle tracks",
                             isOn: Binding(
@@ -446,14 +752,14 @@ struct ExportSheetView: View {
 
     private var advancedOptionsSection: some View {
         DisclosureGroup(
-            "Transforms, External Tracks & Naming",
+            isAudioExportFlow ? "Metadata & Naming" : "Transforms, External Tracks & Naming",
             isExpanded: Binding(
                 get: { appState.export.showAdvancedOptions },
                 set: { appState.export.showAdvancedOptions = $0 }
             )
         ) {
             VStack(alignment: .leading, spacing: 8) {
-                if appState.export.operation != .extractAudio {
+                if !isAudioExportFlow {
                     HStack {
                         Text("Lossless Rotation")
                             .font(.system(size: 11))
@@ -477,7 +783,9 @@ struct ExportSheetView: View {
                 }
 
                 Toggle(
-                    "Strip container metadata (GPS, camera tags, creation dates)",
+                    isAudioExportFlow
+                        ? "Strip container metadata & embedded cover art (ID3/tags)"
+                        : "Strip container metadata (GPS, camera tags, creation dates)",
                     isOn: Binding(
                         get: { appState.session?.stripMetadata ?? false },
                         set: { appState.setStripMetadata($0) }
@@ -487,7 +795,7 @@ struct ExportSheetView: View {
                 .font(.system(size: 11))
                 .disabled(appState.export.isExporting)
 
-                if appState.export.operation != .extractAudio {
+                if !isAudioExportFlow {
                     HStack(spacing: 8) {
                         Text("External Audio:")
                             .font(.system(size: 11))

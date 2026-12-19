@@ -77,7 +77,7 @@ struct FastCutApp: App {
                 }
                 .keyboardShortcut("n", modifiers: .command)
 
-                Button("Open Video…") {
+                Button("Open Media…") {
                     focusedAppState?.openVideoPicker()
                 }
                 .keyboardShortcut("o", modifiers: .command)
@@ -115,13 +115,13 @@ struct FastCutApp: App {
                 }
                 .disabled(focusedAppState == nil || isBusy)
 
-                Button("Merge Compatible Videos…") {
+                Button("Merge Compatible Files…") {
                     focusedAppState?.openMergeSheet()
                 }
                 .keyboardShortcut("m", modifiers: [.command, .shift])
                 .disabled(focusedAppState == nil || isBusy)
 
-                Button("Batch Process Videos…") {
+                Button("Batch Process Media…") {
                     focusedAppState?.openBatchSheet()
                 }
                 .keyboardShortcut("b", modifiers: [.command, .shift])
@@ -170,7 +170,7 @@ struct FastCutApp: App {
                     focusedAppState?.exportSnapshot()
                 }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
-                .disabled(!hasSession || isBusy)
+                .disabled(!hasSession || isBusy || focusedAppState?.mediaInfo?.isAudioOnly == true)
             }
 
             CommandGroup(replacing: .undoRedo) {

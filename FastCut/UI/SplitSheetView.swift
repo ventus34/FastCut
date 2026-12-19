@@ -38,9 +38,15 @@ struct SplitSheetView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text("Split Video into Segments")
                     .font(.system(size: 15, weight: .semibold))
-                Text("Creates discrete lossless segments aligned to keyframes. Export individually with “Segments” or verified size-limited export.")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                if appState.mediaInfo?.isAudioOnly == true {
+                    Text("Splits audio into discrete lossless segments. Use “Segments” in Export to write individual files.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Creates discrete lossless segments aligned to keyframes. Export individually with “Segments” or verified size-limited export.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
             }
 
             Divider()
@@ -122,6 +128,9 @@ struct SplitSheetView: View {
             if let chapters = appState.mediaInfo?.chapters, !chapters.isEmpty {
                 model.mode = .chapters
             }
+            if appState.mediaInfo?.isAudioOnly == true {
+                model.exactSplitMode = .estimatedFast
+            }
         }
         .onDisappear {
             if appState.isAnalyzingExactSplit {
@@ -200,14 +209,16 @@ struct SplitSheetView: View {
         case .targetSize:
             let targetBytes = model.targetBytes
             VStack(alignment: .leading, spacing: 10) {
-                Picker("Algorithm", selection: $model.exactSplitMode) {
-                    ForEach(ExactSplitMode.allCases) { m in
-                        Text(m.displayName).tag(m)
+                if appState.mediaInfo?.isAudioOnly != true {
+                    Picker("Algorithm", selection: $model.exactSplitMode) {
+                        ForEach(ExactSplitMode.allCases) { m in
+                            Text(m.displayName).tag(m)
+                        }
                     }
-                }
-                .pickerStyle(.segmented)
-                .onChange(of: model.exactSplitMode) { _, _ in
-                    appState.clearExactSizeSplitState()
+                    .pickerStyle(.segmented)
+                    .onChange(of: model.exactSplitMode) { _, _ in
+                        appState.clearExactSizeSplitState()
+                    }
                 }
 
                 HStack {

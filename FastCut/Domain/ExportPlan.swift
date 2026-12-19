@@ -22,6 +22,7 @@ public enum ExportOperation: String, CaseIterable, Identifiable, Codable, Sendab
 public enum ExportMode: String, CaseIterable, Identifiable, Codable, Sendable {
     case streamCopy
     case smartCutExperimental
+    case audioConvert
 
     public var id: String { rawValue }
 
@@ -29,6 +30,7 @@ public enum ExportMode: String, CaseIterable, Identifiable, Codable, Sendable {
         switch self {
         case .streamCopy: return "Stream Copy"
         case .smartCutExperimental: return "Smart Cut (Experimental)"
+        case .audioConvert: return "Convert Audio"
         }
     }
 }
@@ -345,6 +347,9 @@ public struct ExportPlan: Equatable, Sendable {
     public let segmentLabels: [String?]
     public let usesCustomOrder: Bool
     public let impact: ExportPlanImpact
+    public let audioConversion: AudioConversionSettings?
+    public let preserveCoverArt: Bool
+    public let isAudioOnlyOutput: Bool
 
     public init(
         sourceURL: URL,
@@ -368,7 +373,10 @@ public struct ExportPlan: Equatable, Sendable {
         externalSubtitleURL: URL? = nil,
         segmentLabels: [String?] = [],
         usesCustomOrder: Bool = false,
-        impact: ExportPlanImpact = .empty
+        impact: ExportPlanImpact = .empty,
+        audioConversion: AudioConversionSettings? = nil,
+        preserveCoverArt: Bool = false,
+        isAudioOnlyOutput: Bool = false
     ) {
         self.sourceURL = sourceURL
         self.outputURL = outputURL
@@ -392,6 +400,9 @@ public struct ExportPlan: Equatable, Sendable {
         self.segmentLabels = segmentLabels
         self.usesCustomOrder = usesCustomOrder
         self.impact = impact
+        self.audioConversion = audioConversion
+        self.preserveCoverArt = preserveCoverArt
+        self.isAudioOnlyOutput = isAudioOnlyOutput
     }
 
     public var canExport: Bool {

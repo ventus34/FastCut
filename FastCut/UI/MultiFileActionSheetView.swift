@@ -12,7 +12,7 @@ struct MultiFileActionSheetView: View {
                     .font(.system(size: 22))
                     .foregroundStyle(.cyan)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Opened \(urls.count) Video Files")
+                    Text("Opened \(urls.count) Media Files")
                         .font(.system(size: 15, weight: .semibold))
                     Text("Choose whether to combine these files into one timeline or process each file separately in a batch.")
                         .font(.system(size: 11))
@@ -26,7 +26,7 @@ struct MultiFileActionSheetView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(urls, id: \.path) { url in
                         HStack(spacing: 6) {
-                            Image(systemName: "film")
+                            Image(systemName: MediaInfo.supportedAudioExtensions.contains(url.pathExtension.lowercased()) ? "waveform" : "film")
                                 .font(.system(size: 10))
                                 .foregroundStyle(.secondary)
                             Text(url.lastPathComponent)

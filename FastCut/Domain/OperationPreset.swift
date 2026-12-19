@@ -305,6 +305,7 @@ public struct OperationPreset: Identifiable, Codable, Equatable, Sendable {
     public var trimEndSeconds: Double
     public var splitChunkSeconds: Double?
     public var removeEdgeBlackFrames: Bool
+    public var audioConversion: AudioConversionSettings?
 
     public init(
         id: UUID = UUID(),
@@ -322,7 +323,8 @@ public struct OperationPreset: Identifiable, Codable, Equatable, Sendable {
         trimStartSeconds: Double = 0,
         trimEndSeconds: Double = 0,
         splitChunkSeconds: Double? = nil,
-        removeEdgeBlackFrames: Bool = false
+        removeEdgeBlackFrames: Bool = false,
+        audioConversion: AudioConversionSettings? = nil
     ) {
         self.id = id
         self.name = name
@@ -340,6 +342,7 @@ public struct OperationPreset: Identifiable, Codable, Equatable, Sendable {
         self.trimEndSeconds = max(0, trimEndSeconds)
         self.splitChunkSeconds = splitChunkSeconds
         self.removeEdgeBlackFrames = removeEdgeBlackFrames
+        self.audioConversion = audioConversion
     }
 
     public var outputDirectoryURL: URL? {
@@ -473,7 +476,8 @@ public final class PresetStore {
             trimStartSeconds: existing.trimStartSeconds,
             trimEndSeconds: existing.trimEndSeconds,
             splitChunkSeconds: existing.splitChunkSeconds,
-            removeEdgeBlackFrames: existing.removeEdgeBlackFrames
+            removeEdgeBlackFrames: existing.removeEdgeBlackFrames,
+            audioConversion: existing.audioConversion
         )
         presets.append(copy)
         save()

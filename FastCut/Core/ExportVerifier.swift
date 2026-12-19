@@ -109,7 +109,8 @@ public struct ExportVerifier: Sendable {
             issues.append(ExportVerificationIssue(field: "File size", expected: "> 0 B", actual: "\(fileSize) B"))
         }
 
-        if plan.operation != .extractAudio {
+        let isAudioOnlyOutput = plan.operation == .extractAudio || plan.isAudioOnlyOutput || plan.mode == .audioConvert
+        if !isAudioOnlyOutput {
             if let srcVideo = source.primaryVideo {
                 if let outVideo = output.primaryVideo {
                     if !codecsEquivalent(srcVideo.codecName, outVideo.codecName) {
@@ -201,7 +202,7 @@ public struct ExportVerifier: Sendable {
                 .map(\.streamIndex)
         )
         let expectedAudioStreams = source.audioStreams.filter { includedAudioIndices.contains($0.index) }
-        let expectedTotalAudioCount = expectedAudioStreams.count + (plan.externalAudioURL != nil && plan.operation != .extractAudio ? 1 : 0)
+        let expectedTotalAudioCount = expectedAudioStreams.count + (plan.externalAudioURL != nil && !isAudioOnlyOutput ? 1 : 0)
 
         if output.audioStreams.count != expectedTotalAudioCount {
             issues.append(ExportVerificationIssue(
@@ -209,6 +210,34 @@ public struct ExportVerifier: Sendable {
                 expected: "\(expectedTotalAudioCount)",
                 actual: "\(output.audioStreams.count)"
             ))
+        } else if plan.mode == .audioConvert, let conv = plan.audioConversion {
+            let expectedCodec = conv.expectedProbeCodecName
+            for (idx, (expectedAudio, actualAudio)) in zip(expectedAudioStreams, output.audioStreams).enumerated() {
+                if !codecsEquivalent(expectedCodec, actualAudio.codecName) {
+                    issues.append(ExportVerificationIssue(
+                        field: "Audio #\(idx + 1) codec",
+                        expected: expectedCodec,
+                        actual: actualAudio.codecName
+                    ))
+                }
+                if let expRate = conv.resolvedSampleRate(sourceRate: expectedAudio.sampleRate),
+                   let actRate = actualAudio.sampleRate,
+                   expRate != actRate {
+                    issues.append(ExportVerificationIssue(
+                        field: "Audio #\(idx + 1) sample rate",
+                        expected: "\(expRate) Hz",
+                        actual: "\(actRate) Hz"
+                    ))
+                }
+                let expCh = conv.channels.channelCount ?? expectedAudio.channels
+                if let expCh, let actCh = actualAudio.channels, expCh != actCh {
+                    issues.append(ExportVerificationIssue(
+                        field: "Audio #\(idx + 1) channels",
+                        expected: "\(expCh)",
+                        actual: "\(actCh)"
+                    ))
+                }
+            }
         } else {
             for (idx, (expectedAudio, actualAudio)) in zip(expectedAudioStreams, output.audioStreams).enumerated() {
                 if plan.mode == .streamCopy && !codecsEquivalent(expectedAudio.codecName, actualAudio.codecName) {

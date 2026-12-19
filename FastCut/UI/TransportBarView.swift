@@ -68,18 +68,21 @@ struct TransportBarView: View {
             .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
             // Center: Keyframe & Frame transport controls
+            let isAudioOnly = appState.mediaInfo?.isAudioOnly == true
             HStack(spacing: 8) {
-                transportIconButton(
-                    systemName: "backward.end",
-                    help: "Previous Keyframe (↑)",
-                    disabled: !isReady
-                ) {
-                    appState.jumpToPreviousKeyframe()
+                if !isAudioOnly {
+                    transportIconButton(
+                        systemName: "backward.end",
+                        help: "Previous Keyframe (↑)",
+                        disabled: !isReady
+                    ) {
+                        appState.jumpToPreviousKeyframe()
+                    }
                 }
 
                 transportIconButton(
                     systemName: "chevron.left",
-                    help: "Previous Frame (←)",
+                    help: isAudioOnly ? "Step Back 50 ms (←)" : "Previous Frame (←)",
                     disabled: !isReady
                 ) {
                     appState.playbackController.stepFrames(-1)
@@ -104,18 +107,20 @@ struct TransportBarView: View {
 
                 transportIconButton(
                     systemName: "chevron.right",
-                    help: "Next Frame (→)",
+                    help: isAudioOnly ? "Step Forward 50 ms (→)" : "Next Frame (→)",
                     disabled: !isReady
                 ) {
                     appState.playbackController.stepFrames(1)
                 }
 
-                transportIconButton(
-                    systemName: "forward.end",
-                    help: "Next Keyframe (↓)",
-                    disabled: !isReady
-                ) {
-                    appState.jumpToNextKeyframe()
+                if !isAudioOnly {
+                    transportIconButton(
+                        systemName: "forward.end",
+                        help: "Next Keyframe (↓)",
+                        disabled: !isReady
+                    ) {
+                        appState.jumpToNextKeyframe()
+                    }
                 }
 
                 if !isPreviewOnly {

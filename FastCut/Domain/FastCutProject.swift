@@ -134,17 +134,20 @@ public struct ProjectExportSettingsDTO: Codable, Equatable, Sendable {
     public let mode: String
     public let outputContainer: String
     public let segmentFilenameTemplateOverride: String?
+    public let audioConversion: AudioConversionSettings?
 
     public init(
         operation: ExportOperation,
         mode: ExportMode,
         outputContainer: OutputContainer,
-        segmentFilenameTemplateOverride: String?
+        segmentFilenameTemplateOverride: String?,
+        audioConversion: AudioConversionSettings? = nil
     ) {
         self.operation = operation.rawValue
         self.mode = mode.rawValue
         self.outputContainer = outputContainer.rawValue
         self.segmentFilenameTemplateOverride = segmentFilenameTemplateOverride
+        self.audioConversion = audioConversion
     }
 
     public var resolvedOperation: ExportOperation {
@@ -236,6 +239,7 @@ public struct FastCutProject: Codable, Equatable, Sendable {
         exportMode: ExportMode,
         outputContainer: OutputContainer,
         segmentFilenameTemplateOverride: String?,
+        audioConversion: AudioConversionSettings? = nil,
         projectURL: URL,
         createdAt: Date = Date()
     ) -> FastCutProject {
@@ -271,7 +275,8 @@ public struct FastCutProject: Codable, Equatable, Sendable {
                 operation: exportOperation,
                 mode: exportMode,
                 outputContainer: outputContainer,
-                segmentFilenameTemplateOverride: segmentFilenameTemplateOverride
+                segmentFilenameTemplateOverride: segmentFilenameTemplateOverride,
+                audioConversion: audioConversion
             )
         )
     }

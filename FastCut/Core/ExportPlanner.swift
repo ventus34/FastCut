@@ -67,7 +67,8 @@ public struct ExportPlanner: Sendable {
         mode: ExportMode = .streamCopy,
         outputContainer: OutputContainer? = nil,
         segmentFilenameTemplate: String? = nil,
-        externalAudioInfo: MediaInfo? = nil
+        externalAudioInfo: MediaInfo? = nil,
+        audioConversion: AudioConversionSettings? = nil
     ) -> ExportPlan {
         var blockingIssues: [ExportBlockingIssue] = []
         var warnings: [ExportWarning] = []
@@ -95,13 +96,18 @@ public struct ExportPlanner: Sendable {
             blockingIssues.append(.noKeptSegments)
         }
 
-        // Audio-only extraction branch
-        if operation == .extractAudio {
-            return makeAudioExtractPlan(
+        // Audio-only extraction, audio-only sources, or explicit audio conversion branch
+        if operation == .extractAudio || mediaInfo.isAudioOnly || mode == .audioConvert {
+            return makeAudioPlan(
                 session: session,
                 mediaInfo: mediaInfo,
                 segments: effectiveSegments,
                 outputURL: outputURL,
+                operation: operation,
+                mode: (operation == .remuxOnly && mediaInfo.isAudioOnly) ? .streamCopy : mode,
+                segmentFilenameTemplate: segmentFilenameTemplate,
+                audioConversion: audioConversion,
+                usesCustomOrder: usesCustomOrder,
                 blockingIssues: blockingIssues,
                 warnings: warnings
             )
@@ -516,40 +522,16 @@ public struct ExportPlanner: Sendable {
 
         let outputFileURLs: [URL]
         if operation == .separateSegments {
-            let folder = outputURL.hasDirectoryPath ? outputURL : outputURL.deletingLastPathComponent()
-            let stem = session.sourceURL.deletingPathExtension().lastPathComponent
-            let hasLabels = plannedLabels.contains { $0?.isEmpty == false }
-            let effectiveTemplate = segmentFilenameTemplate ?? (hasLabels ? "{name}_part{index}_{label}" : nil)
-
-            var usedNames = Set<String>()
-            outputFileURLs = plannedCuts.enumerated().map { idx, cut in
-                var filename: String
-                if let effectiveTemplate {
-                    filename = AppSettings.renderFilename(
-                        template: effectiveTemplate,
-                        sourceStem: stem,
-                        index: idx + 1,
-                        label: cut.label,
-                        start: cut.actualRange.start,
-                        end: cut.actualRange.end,
-                        ext: containerExt
-                    )
-                } else {
-                    filename = String(format: "%@_part%02d.%@", stem, idx + 1, containerExt)
-                }
-                if !usedNames.insert(filename.lowercased()).inserted {
-                    let base = URL(fileURLWithPath: filename).deletingPathExtension().lastPathComponent
-                    filename = "\(base)_\(idx + 1).\(containerExt)"
-                    usedNames.insert(filename.lowercased())
-                }
-                return folder.appendingPathComponent(filename)
-            }
-            if outputFileURLs.contains(where: { OutputFiles.sameFile($0, session.sourceURL) }) {
-                blockingIssues.append(.outputMatchesSource)
-            }
-            if outputURL.hasDirectoryPath, let collision = OutputFiles.firstExisting(outputFileURLs) {
-                blockingIssues.append(.destinationExists(collision))
-            }
+            let separate = resolveSeparateSegmentURLs(
+                sourceURL: session.sourceURL,
+                outputURL: outputURL,
+                plannedRanges: plannedCuts.map(\.actualRange),
+                labels: plannedLabels,
+                containerExt: containerExt,
+                segmentFilenameTemplate: segmentFilenameTemplate
+            )
+            outputFileURLs = separate.urls
+            blockingIssues.append(contentsOf: separate.blockingIssues)
         } else {
             outputFileURLs = [outputURL]
         }
@@ -730,17 +712,74 @@ public struct ExportPlanner: Sendable {
         )
     }
 
-    private static func makeAudioExtractPlan(
+    private static func resolveSeparateSegmentURLs(
+        sourceURL: URL,
+        outputURL: URL,
+        plannedRanges: [CMTimeRange],
+        labels: [String?],
+        containerExt: String,
+        segmentFilenameTemplate: String?
+    ) -> (urls: [URL], blockingIssues: [ExportBlockingIssue]) {
+        let folder = outputURL.hasDirectoryPath ? outputURL : outputURL.deletingLastPathComponent()
+        let stem = sourceURL.deletingPathExtension().lastPathComponent
+        let hasLabels = labels.contains { $0?.isEmpty == false }
+        let effectiveTemplate = segmentFilenameTemplate ?? (hasLabels ? "{name}_part{index}_{label}" : nil)
+
+        var usedNames = Set<String>()
+        let urls = plannedRanges.enumerated().map { idx, range in
+            let label = idx < labels.count ? labels[idx] : nil
+            var filename: String
+            if let effectiveTemplate {
+                filename = AppSettings.renderFilename(
+                    template: effectiveTemplate,
+                    sourceStem: stem,
+                    index: idx + 1,
+                    label: label,
+                    start: range.start,
+                    end: range.end,
+                    ext: containerExt
+                )
+            } else {
+                filename = String(format: "%@_part%02d.%@", stem, idx + 1, containerExt)
+            }
+            if !usedNames.insert(filename.lowercased()).inserted {
+                let base = URL(fileURLWithPath: filename).deletingPathExtension().lastPathComponent
+                filename = "\(base)_\(idx + 1).\(containerExt)"
+                usedNames.insert(filename.lowercased())
+            }
+            return folder.appendingPathComponent(filename)
+        }
+
+        var issues: [ExportBlockingIssue] = []
+        if urls.contains(where: { OutputFiles.sameFile($0, sourceURL) }) {
+            issues.append(.outputMatchesSource)
+        }
+        if outputURL.hasDirectoryPath, let collision = OutputFiles.firstExisting(urls) {
+            issues.append(.destinationExists(collision))
+        }
+        return (urls, issues)
+    }
+
+    private static func makeAudioPlan(
         session: EditSession,
         mediaInfo: MediaInfo,
         segments: [VideoSegment],
         outputURL: URL,
+        operation: ExportOperation,
+        mode: ExportMode,
+        segmentFilenameTemplate: String?,
+        audioConversion: AudioConversionSettings?,
+        usesCustomOrder: Bool,
         blockingIssues: [ExportBlockingIssue],
         warnings: [ExportWarning]
     ) -> ExportPlan {
         var issues = blockingIssues
         var warns = warnings
         var decisions: [StreamMappingDecision] = []
+
+        let isConverting = (mode == .audioConvert)
+        let resolvedMode: ExportMode = isConverting ? .audioConvert : .streamCopy
+        let conv = isConverting ? (audioConversion ?? AudioConversionSettings()) : nil
 
         for v in mediaInfo.videoStreams {
             decisions.append(
@@ -749,7 +788,7 @@ public struct ExportPlanner: Sendable {
                     codecType: "video",
                     codecName: v.displayCodecName,
                     included: false,
-                    reason: "Omitted for audio-only extraction"
+                    reason: isConverting ? "Omitted for audio conversion" : "Omitted for audio-only extraction"
                 )
             )
         }
@@ -757,13 +796,21 @@ public struct ExportPlanner: Sendable {
         let selectedAudio = mediaInfo.audioStreams.filter { session.isAudioStreamSelected($0.index) }
         for audio in mediaInfo.audioStreams {
             let selected = session.isAudioStreamSelected(audio.index)
+            let includedReason: String
+            if let conv {
+                includedReason = "Audio track converted to \(conv.shortDescription)"
+            } else if mediaInfo.isAudioOnly && operation != .extractAudio {
+                includedReason = "Audio track copied losslessly"
+            } else {
+                includedReason = "Audio track extracted losslessly"
+            }
             decisions.append(
                 StreamMappingDecision(
                     streamIndex: audio.index,
                     codecType: "audio",
                     codecName: audio.displayCodecName,
                     included: selected,
-                    reason: selected ? "Audio track extracted losslessly" : "Deselected by user"
+                    reason: selected ? includedReason : "Deselected by user"
                 )
             )
         }
@@ -772,33 +819,139 @@ public struct ExportPlanner: Sendable {
             issues.append(.noAudioStreamsSelected)
         }
 
-        let resolvedAudioContainer = AudioExtractContainer.preferred(for: selectedAudio)
-        let ext = resolvedAudioContainer?.fileExtension ?? "m4a"
-        let plannedSegments = segments.enumerated().map { idx, seg in
-            PlannedSegment(index: idx, requestedRange: seg.sourceRange, actualRange: seg.sourceRange)
-        }
-        let duration = plannedSegments.reduce(CMTime.zero) { CMTimeAdd($0, $1.actualRange.duration) }
+        let ext: String
+        let preserveCoverArt: Bool
+        let hasCoverArt = mediaInfo.attachedPictureStream != nil
 
-        if plannedSegments.count > 1 {
+        if let conv {
+            ext = conv.format.fileExtension
+            preserveCoverArt = conv.preserveCoverArt && !session.stripMetadata && hasCoverArt && conv.format.supportsCoverArt
+            if conv.preserveCoverArt && !session.stripMetadata && hasCoverArt && !conv.format.supportsCoverArt {
+                warns.append(
+                    ExportWarning(
+                        code: "cover_art_unsupported",
+                        message: "Embedded cover art cannot be preserved in \(conv.format.displayName) and will be omitted."
+                    )
+                )
+            }
+            if conv.requiresOpusResampleTo48k {
+                warns.append(
+                    ExportWarning(
+                        code: "opus_resample_48k",
+                        message: "Opus does not support \(conv.sampleRate.displayName) natively; output will be resampled to 48 kHz."
+                    )
+                )
+            }
+            if conv.loudnessNormalization.enabled {
+                warns.append(
+                    ExportWarning(
+                        code: "loudnorm_two_pass",
+                        message: String(
+                            format: "Loudness normalization (EBU R128, %.1f LUFS / %.1f dBTP) will run a two-pass analysis before encoding.",
+                            conv.loudnessNormalization.targetLUFS,
+                            conv.loudnessNormalization.truePeakDBTP
+                        )
+                    )
+                )
+            }
+        } else {
+            if mediaInfo.isAudioOnly && operation != .extractAudio {
+                let requestedExt = outputURL.pathExtension.lowercased()
+                let compatibleWithRequested = !requestedExt.isEmpty
+                    && !selectedAudio.isEmpty
+                    && selectedAudio.allSatisfy { AudioExtractContainer.isCompatible(codecName: $0.codecName, containerExtension: requestedExt) }
+                if compatibleWithRequested {
+                    ext = requestedExt
+                } else {
+                    ext = AudioExtractContainer.preferred(for: selectedAudio)?.fileExtension ?? mediaInfo.containerExtension
+                }
+            } else {
+                ext = AudioExtractContainer.preferred(for: selectedAudio)?.fileExtension ?? "m4a"
+            }
+            preserveCoverArt = !session.stripMetadata && hasCoverArt && AudioExtractContainer.containerSupportsCoverArt(ext)
+        }
+
+        if session.stripMetadata {
             warns.append(
                 ExportWarning(
-                    code: "audio_concat",
-                    message: "Multiple kept segments will be joined losslessly into a single audio file."
+                    code: "strip_metadata",
+                    message: "Source container metadata and embedded cover art will be stripped from the exported file."
                 )
             )
         }
 
-        let totalAudioBitrate = selectedAudio.compactMap(\.bitRate).reduce(0, +)
-        let estimatedBytes: Int64? = totalAudioBitrate > 0 && duration.seconds > 0
-            ? Int64((Double(totalAudioBitrate) / 8.0) * duration.seconds)
-            : nil
+        let plannedSegments = segments.enumerated().map { idx, seg in
+            PlannedSegment(index: idx, requestedRange: seg.sourceRange, actualRange: seg.sourceRange)
+        }
+        let plannedLabels = segments.map(\.label)
+        let duration = plannedSegments.reduce(CMTime.zero) { CMTimeAdd($0, $1.actualRange.duration) }
+
+        if let conv, (conv.fadeInSeconds > 0 || conv.fadeOutSeconds > 0), !plannedSegments.isEmpty {
+            let referenceDur: Double
+            if operation == .separateSegments {
+                referenceDur = plannedSegments.map { $0.actualRange.duration.seconds }.min() ?? duration.seconds
+            } else {
+                referenceDur = duration.seconds
+            }
+            if referenceDur > 0 && (conv.fadeInSeconds + conv.fadeOutSeconds) >= referenceDur {
+                warns.append(
+                    ExportWarning(
+                        code: "fade_clamped",
+                        message: "Fade-in and fade-out durations exceed the output length and will be scaled to fit."
+                    )
+                )
+            }
+        }
+
+        if operation != .separateSegments && plannedSegments.count > 1 {
+            warns.append(
+                ExportWarning(
+                    code: "audio_concat",
+                    message: isConverting
+                        ? "Multiple kept segments will be joined seamlessly before audio conversion."
+                        : "Multiple kept segments will be joined losslessly into a single audio file."
+                )
+            )
+        }
+
+        let outputFileURLs: [URL]
+        if operation == .separateSegments {
+            let separate = resolveSeparateSegmentURLs(
+                sourceURL: session.sourceURL,
+                outputURL: outputURL,
+                plannedRanges: plannedSegments.map(\.actualRange),
+                labels: plannedLabels,
+                containerExt: ext,
+                segmentFilenameTemplate: segmentFilenameTemplate
+            )
+            outputFileURLs = separate.urls
+            issues.append(contentsOf: separate.blockingIssues)
+        } else {
+            outputFileURLs = [outputURL]
+        }
+
+        let estimatedBytes: Int64?
+        if let conv, duration.seconds > 0 {
+            let bps = conv.estimatedBitrateBps(source: selectedAudio)
+            estimatedBytes = bps > 0 ? Int64((bps / 8.0) * duration.seconds) : nil
+        } else {
+            let totalAudioBitrate = selectedAudio.compactMap(\.bitRate).reduce(0, +)
+            if totalAudioBitrate > 0 && duration.seconds > 0 {
+                estimatedBytes = Int64((Double(totalAudioBitrate) / 8.0) * duration.seconds)
+            } else if mediaInfo.isAudioOnly, let fileSize = mediaInfo.fileSize, fileSize > 0, mediaInfo.duration.seconds > 0 {
+                let ratio = min(1.05, max(0.0, duration.seconds / mediaInfo.duration.seconds))
+                estimatedBytes = Int64((Double(fileSize) * ratio).rounded())
+            } else {
+                estimatedBytes = nil
+            }
+        }
 
         return ExportPlan(
             sourceURL: session.sourceURL,
             outputURL: outputURL,
-            outputFileURLs: [outputURL],
-            operation: .extractAudio,
-            mode: .streamCopy,
+            outputFileURLs: outputFileURLs,
+            operation: operation,
+            mode: resolvedMode,
             containerExtension: ext,
             plannedSegments: plannedSegments,
             streamDecisions: decisions,
@@ -807,7 +960,12 @@ public struct ExportPlanner: Sendable {
             requestedOutputDuration: duration,
             plannedOutputDuration: duration,
             estimatedOutputBytes: estimatedBytes,
-            stripMetadata: session.stripMetadata
+            stripMetadata: session.stripMetadata,
+            segmentLabels: plannedLabels,
+            usesCustomOrder: usesCustomOrder,
+            audioConversion: conv,
+            preserveCoverArt: preserveCoverArt,
+            isAudioOnlyOutput: true
         )
     }
 

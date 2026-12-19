@@ -73,6 +73,97 @@ public struct MergePlanner: Sendable {
         var hasSizes = true
         let resolvedExt = resolveExtension(outputURL: outputURL, firstClip: clips.first)
         let targetContainer = OutputContainer(rawValue: resolvedExt)
+        let isAudioOnlyMerge = probedClips.first?.2.isAudioOnly == true
+
+        if isAudioOnlyMerge {
+            let supportedAudioMergeExts: Set<String> = ["mp3", "m4a", "aac", "flac", "wav", "opus", "ogg", "oga", "aiff", "aif", "mka", "ac3"]
+            if !supportedAudioMergeExts.contains(resolvedExt) {
+                issues.append(
+                    MergeCompatibilityIssue(
+                        clipIndex: 0,
+                        clipName: outputURL.lastPathComponent,
+                        message: "Output container “.\(resolvedExt)” is not supported for lossless audio merge.",
+                        isBlocking: true
+                    )
+                )
+            }
+            if let (_, _, refInfo) = probedClips.first {
+                for (aIdx, refAudio) in refInfo.audioStreams.enumerated() {
+                    if !AudioExtractContainer.isCompatible(codecName: refAudio.codecName, containerExtension: resolvedExt) {
+                        issues.append(
+                            MergeCompatibilityIssue(
+                                clipIndex: 0,
+                                clipName: refInfo.url.lastPathComponent,
+                                message: "Audio track #\(aIdx + 1) (\(refAudio.displayCodecName)) is incompatible with \(resolvedExt.uppercased()).",
+                                isBlocking: true
+                            )
+                        )
+                    }
+                }
+                for (index, clip, info) in probedClips {
+                    totalDuration = CMTimeAdd(totalDuration, info.duration)
+                    if let size = info.fileSize {
+                        totalBytes += size
+                    } else {
+                        hasSizes = false
+                    }
+                    if !info.isAudioOnly {
+                        issues.append(
+                            MergeCompatibilityIssue(
+                                clipIndex: index,
+                                clipName: clip.url.lastPathComponent,
+                                message: "Cannot merge video and audio-only clips together.",
+                                isBlocking: true
+                            )
+                        )
+                        continue
+                    }
+                    if info.audioStreams.count != refInfo.audioStreams.count {
+                        issues.append(
+                            MergeCompatibilityIssue(
+                                clipIndex: index,
+                                clipName: clip.url.lastPathComponent,
+                                message: "Audio stream count mismatch (\(info.audioStreams.count) vs \(refInfo.audioStreams.count)).",
+                                isBlocking: true
+                            )
+                        )
+                    } else {
+                        for (aIdx, (a, refA)) in zip(info.audioStreams, refInfo.audioStreams).enumerated() {
+                            if a.codecName.lowercased() != refA.codecName.lowercased()
+                                || a.sampleRate != refA.sampleRate
+                                || a.channels != refA.channels {
+                                issues.append(
+                                    MergeCompatibilityIssue(
+                                        clipIndex: index,
+                                        clipName: clip.url.lastPathComponent,
+                                        message: "Audio track #\(aIdx + 1) parameters mismatch (\(a.detailDescription) vs \(refA.detailDescription)).",
+                                        isBlocking: true
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    if !info.auxiliaryStreams.isEmpty {
+                        issues.append(
+                            MergeCompatibilityIssue(
+                                clipIndex: index,
+                                clipName: clip.url.lastPathComponent,
+                                message: "Embedded cover art or auxiliary streams will be omitted during lossless audio merge.",
+                                isBlocking: false
+                            )
+                        )
+                    }
+                }
+            }
+            return MergePlan(
+                clips: clips,
+                outputURL: outputURL,
+                containerExtension: resolvedExt,
+                totalDuration: totalDuration,
+                estimatedOutputBytes: hasSizes ? totalBytes : nil,
+                issues: issues
+            )
+        }
 
         if targetContainer == nil {
             issues.append(

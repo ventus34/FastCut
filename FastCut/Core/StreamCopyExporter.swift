@@ -176,7 +176,8 @@ public final class StreamCopyExporter: Sendable {
         sourceRange: CMTimeRange,
         audioStreamIndices: [Int],
         containerExtension: String,
-        stripMetadata: Bool = false
+        stripMetadata: Bool = false,
+        coverArtStreamIndex: Int? = nil
     ) -> [String] {
         var args = ["-nostdin", "-hide_banner", "-y"]
 
@@ -193,9 +194,14 @@ public final class StreamCopyExporter: Sendable {
             args.append(contentsOf: ["-t", TimeFormatting.formatFFmpegSeconds(segment.actualRange.duration)])
         }
 
-        args.append("-vn")
         for index in audioStreamIndices {
             args.append(contentsOf: ["-map", "0:\(index)"])
+        }
+
+        if let coverArtStreamIndex {
+            args.append(contentsOf: ["-map", "0:\(coverArtStreamIndex)", "-c:v", "copy", "-disposition:v:0", "attached_pic"])
+        } else {
+            args.append("-vn")
         }
 
         args.append(contentsOf: [
@@ -206,6 +212,10 @@ public final class StreamCopyExporter: Sendable {
 
         if containerExtension == "m4a" {
             args.append(contentsOf: ["-movflags", "+faststart"])
+        } else if containerExtension == "mp3" {
+            args.append(contentsOf: ["-id3v2_version", "3"])
+        } else if containerExtension == "aiff" || containerExtension == "aif" {
+            args.append(contentsOf: ["-write_id3v2", "1"])
         }
 
         args.append(contentsOf: ["-progress", "pipe:1", "-nostats", outputURL.path])
@@ -240,14 +250,17 @@ public final class StreamCopyExporter: Sendable {
         containerExtension: String,
         sourceVideo: VideoStreamInfo? = nil,
         rotationDegreesOverride: Int? = nil,
-        stripMetadata: Bool = false
+        stripMetadata: Bool = false,
+        isAudioOnly: Bool = false,
+        coverArtSourceURL: URL? = nil,
+        coverArtStreamIndex: Int? = nil
     ) -> [String] {
         var args = ["-nostdin", "-hide_banner", "-y"]
         let usesEditLists = ["mov", "mp4", "m4v"].contains(containerExtension)
-        if let rotationDegreesOverride, usesEditLists {
+        if !isAudioOnly, let rotationDegreesOverride, usesEditLists {
             args.append(contentsOf: ["-display_rotation:v:0", "\(rotationDegreesOverride)"])
         }
-        if usesEditLists {
+        if !isAudioOnly && usesEditLists {
             // Concat can report the first audio preroll packet as the input start.
             // Keep the segment timeline anchored to zero for the final edit list.
             args.append("-copyts")
@@ -255,20 +268,45 @@ public final class StreamCopyExporter: Sendable {
         args += [
             "-f", "concat",
             "-safe", "0",
-            "-i", concatListURL.path,
-            "-map", "0",
-            "-c", "copy",
-            "-map_metadata", stripMetadata ? "-1" : "0"
+            "-i", concatListURL.path
         ]
-        if usesEditLists {
+        if isAudioOnly, let coverArtSourceURL, let coverArtStreamIndex {
+            args += [
+                "-i", coverArtSourceURL.path,
+                "-map", "0:a",
+                "-map", "1:\(coverArtStreamIndex)",
+                "-c:a", containerExtension == "flac" ? "flac" : "copy",
+                "-c:v", "copy",
+                "-disposition:v:0", "attached_pic",
+                "-map_metadata", stripMetadata ? "-1" : "1"
+            ]
+        } else {
+            args += [
+                "-map", isAudioOnly ? "0:a" : "0",
+                // Raw FLAC concat with -c copy keeps clip 1's STREAMINFO total_samples and
+                // resets frame sample numbers; lossless -c:a flac writes valid headers.
+                "-c", (isAudioOnly && containerExtension == "flac") ? "flac" : "copy",
+                "-map_metadata", stripMetadata ? "-1" : "0"
+            ]
+            if isAudioOnly {
+                args.append("-vn")
+            }
+        }
+        if !isAudioOnly && usesEditLists {
             args += ["-avoid_negative_ts", "disabled"]
         }
 
         if containerExtension == "mp4" || containerExtension == "m4v" || containerExtension == "m4a" {
             args.append(contentsOf: ["-movflags", "+faststart"])
+        } else if containerExtension == "mp3" {
+            args.append(contentsOf: ["-id3v2_version", "3"])
+        } else if containerExtension == "aiff" || containerExtension == "aif" {
+            args.append(contentsOf: ["-write_id3v2", "1"])
         }
 
-        args += StreamCopyHDR.muxerArguments(container: containerExtension, video: sourceVideo)
+        if !isAudioOnly {
+            args += StreamCopyHDR.muxerArguments(container: containerExtension, video: sourceVideo)
+        }
         args.append(contentsOf: ["-progress", "pipe:1", "-nostats", outputURL.path])
         return args
     }
@@ -387,7 +425,9 @@ public final class StreamCopyExporter: Sendable {
         } else {
             source = try await probe.probe(url: plan.sourceURL)
         }
-        let sourceVideo = plan.operation == .extractAudio ? nil : source.primaryVideo
+        let isAudioOnlyOutput = plan.operation == .extractAudio || plan.isAudioOnlyOutput || source.isAudioOnly
+        let sourceVideo = isAudioOnlyOutput ? nil : source.primaryVideo
+        let coverArtStreamIndex = (isAudioOnlyOutput && plan.preserveCoverArt) ? source.attachedPictureStream?.index : nil
 
         if plan.operation == .separateSegments {
             return try await exportSeparateSegments(
@@ -398,25 +438,27 @@ public final class StreamCopyExporter: Sendable {
                 tempDir: tempDir,
                 ext: ext,
                 streamIndices: streamIndices,
+                isAudioOnlyOutput: isAudioOnlyOutput,
+                coverArtStreamIndex: coverArtStreamIndex,
                 tracker: tracker,
                 onProgress: onProgress
             )
         }
 
-        let needsExternalAttach = plan.operation != .extractAudio
+        let needsExternalAttach = !isAudioOnlyOutput
             && (plan.externalAudioURL != nil || plan.externalSubtitleURL != nil)
         let tempCoreURL = tempDir.appendingPathComponent("core.\(ext)")
         let tempFinalURL = tempDir.appendingPathComponent("output.\(ext)")
 
         if plan.plannedSegments.count == 1, let single = plan.plannedSegments.first {
-            let stageLabel = plan.operation == .extractAudio
-                ? "Extracting audio…"
+            let stageLabel = isAudioOnlyOutput
+                ? (plan.operation == .extractAudio ? "Extracting audio…" : "Copying audio stream…")
                 : (plan.operation == .remuxOnly ? "Remuxing container…" : "Copying stream…")
             onProgress(ExportProgress(fractionCompleted: 0.02, stageDescription: stageLabel, currentSegment: 1, totalSegments: 1))
 
             let durationUs = max(1.0, single.actualRange.duration.seconds * 1_000_000.0)
             let args: [String]
-            if plan.operation == .extractAudio {
+            if isAudioOnlyOutput {
                 args = Self.audioExtractArguments(
                     sourceURL: plan.sourceURL,
                     outputURL: tempCoreURL,
@@ -424,7 +466,8 @@ public final class StreamCopyExporter: Sendable {
                     sourceRange: sourceRange,
                     audioStreamIndices: streamIndices,
                     containerExtension: ext,
-                    stripMetadata: plan.stripMetadata
+                    stripMetadata: plan.stripMetadata,
+                    coverArtStreamIndex: coverArtStreamIndex
                 )
             } else {
                 args = Self.singleSegmentArguments(
@@ -476,7 +519,7 @@ public final class StreamCopyExporter: Sendable {
                 ))
 
                 let args: [String]
-                if plan.operation == .extractAudio {
+                if isAudioOnlyOutput {
                     args = Self.audioExtractArguments(
                         sourceURL: plan.sourceURL,
                         outputURL: segURL,
@@ -484,7 +527,8 @@ public final class StreamCopyExporter: Sendable {
                         sourceRange: sourceRange,
                         audioStreamIndices: streamIndices,
                         containerExtension: ext,
-                        stripMetadata: plan.stripMetadata
+                        stripMetadata: plan.stripMetadata,
+                        coverArtStreamIndex: nil
                     )
                 } else {
                     args = Self.segmentExtractArguments(
@@ -534,7 +578,10 @@ public final class StreamCopyExporter: Sendable {
                 containerExtension: ext,
                 sourceVideo: sourceVideo,
                 rotationDegreesOverride: plan.rotationDegreesOverride,
-                stripMetadata: plan.stripMetadata
+                stripMetadata: plan.stripMetadata,
+                isAudioOnly: isAudioOnlyOutput,
+                coverArtSourceURL: coverArtStreamIndex != nil ? plan.sourceURL : nil,
+                coverArtStreamIndex: coverArtStreamIndex
             )
 
             _ = try await runner.run(
@@ -616,7 +663,8 @@ public final class StreamCopyExporter: Sendable {
             videoStreams: verified.videoStreams,
             audioStreams: verified.audioStreams,
             auxiliaryStreams: verified.auxiliaryStreams,
-            chapters: verified.chapters
+            chapters: verified.chapters,
+            metadata: verified.metadata
         )
 
         return ExportResult(
@@ -635,6 +683,8 @@ public final class StreamCopyExporter: Sendable {
         tempDir: URL,
         ext: String,
         streamIndices: [Int],
+        isAudioOnlyOutput: Bool,
+        coverArtStreamIndex: Int?,
         tracker: FFmpegProgressParser,
         onProgress: @escaping @Sendable (ExportProgress) -> Void
     ) async throws -> ExportResult {
@@ -642,7 +692,7 @@ public final class StreamCopyExporter: Sendable {
         var tempOutputs: [URL] = []
         var totalSize: Int64 = 0
         var firstVerified: MediaInfo?
-        let needsExternalAttach = plan.externalAudioURL != nil || plan.externalSubtitleURL != nil
+        let needsExternalAttach = !isAudioOnlyOutput && (plan.externalAudioURL != nil || plan.externalSubtitleURL != nil)
 
         for (idx, segment) in plan.plannedSegments.enumerated() {
             try Task.checkCancellation()
@@ -660,17 +710,31 @@ public final class StreamCopyExporter: Sendable {
                 totalSegments: total
             ))
 
-            let args = Self.singleSegmentArguments(
-                sourceURL: plan.sourceURL,
-                outputURL: tempCore,
-                segment: segment,
-                sourceRange: sourceRange,
-                streamIndices: streamIndices,
-                containerExtension: ext,
-                sourceVideo: source.primaryVideo,
-                rotationDegreesOverride: plan.rotationDegreesOverride,
-                stripMetadata: plan.stripMetadata
-            )
+            let args: [String]
+            if isAudioOnlyOutput {
+                args = Self.audioExtractArguments(
+                    sourceURL: plan.sourceURL,
+                    outputURL: tempCore,
+                    segment: segment,
+                    sourceRange: sourceRange,
+                    audioStreamIndices: streamIndices,
+                    containerExtension: ext,
+                    stripMetadata: plan.stripMetadata,
+                    coverArtStreamIndex: coverArtStreamIndex
+                )
+            } else {
+                args = Self.singleSegmentArguments(
+                    sourceURL: plan.sourceURL,
+                    outputURL: tempCore,
+                    segment: segment,
+                    sourceRange: sourceRange,
+                    streamIndices: streamIndices,
+                    containerExtension: ext,
+                    sourceVideo: source.primaryVideo,
+                    rotationDegreesOverride: plan.rotationDegreesOverride,
+                    stripMetadata: plan.stripMetadata
+                )
+            }
 
             _ = try await runner.run(executableURL: ffmpeg, arguments: args, captureStdout: false) { line in
                 if let progress = tracker.parseLine(

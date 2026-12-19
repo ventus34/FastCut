@@ -17,6 +17,7 @@ public struct BatchOperationConfig: Equatable, Sendable {
     public var stripMetadata: Bool
     public var outputDirectoryURL: URL?
     public var filenameTemplate: String
+    public var audioConversion: AudioConversionSettings?
 
     public init(
         operation: ExportOperation = .singleFile,
@@ -33,10 +34,11 @@ public struct BatchOperationConfig: Equatable, Sendable {
         subtitleRule: SubtitleSelectionRule = .copyCompatible,
         stripMetadata: Bool = false,
         outputDirectoryURL: URL? = nil,
-        filenameTemplate: String = "{name}_cut"
+        filenameTemplate: String = "{name}_cut",
+        audioConversion: AudioConversionSettings? = nil
     ) {
         self.operation = splitChunkSeconds != nil ? .separateSegments : operation
-        self.mode = (operation == .remuxOnly || operation == .extractAudio) ? .streamCopy : mode
+        self.mode = (operation == .remuxOnly) ? .streamCopy : mode
         self.outputContainer = outputContainer
         self.trimStartSeconds = max(0, trimStartSeconds)
         self.trimEndSeconds = max(0, trimEndSeconds)
@@ -50,6 +52,7 @@ public struct BatchOperationConfig: Equatable, Sendable {
         self.stripMetadata = stripMetadata
         self.outputDirectoryURL = outputDirectoryURL
         self.filenameTemplate = filenameTemplate
+        self.audioConversion = audioConversion
     }
 
     public static func from(preset: OperationPreset) -> BatchOperationConfig {
@@ -66,7 +69,8 @@ public struct BatchOperationConfig: Equatable, Sendable {
             subtitleRule: preset.subtitleRule,
             stripMetadata: preset.stripMetadata,
             outputDirectoryURL: preset.outputDirectoryURL,
-            filenameTemplate: preset.filenameTemplate
+            filenameTemplate: preset.filenameTemplate,
+            audioConversion: preset.audioConversion
         )
     }
 }
@@ -177,10 +181,10 @@ public struct BatchPlanner: Sendable {
         }
 
         let effectiveOperation: ExportOperation = config.splitChunkSeconds != nil ? .separateSegments : config.operation
-        let effectiveMode: ExportMode = (effectiveOperation == .remuxOnly || effectiveOperation == .extractAudio)
+        let effectiveMode: ExportMode = (effectiveOperation == .remuxOnly)
             ? .streamCopy
             : config.mode
-        let needsInteriorKeyframes = effectiveOperation != .remuxOnly && (
+        let needsInteriorKeyframes = effectiveOperation != .remuxOnly && effectiveOperation != .extractAudio && effectiveMode != .audioConvert && (
             config.trimStartSeconds > 0
                 || config.trimEndSeconds > 0
                 || config.removeEdgeBlackFrames
@@ -458,16 +462,20 @@ public struct BatchPlanner: Sendable {
         }
 
         // Resolve output container & directory
-        let targetContainer: OutputContainer? = (effectiveOperation == .extractAudio)
+        let isAudioOutput = (effectiveOperation == .extractAudio || effectiveMode == .audioConvert || info.isAudioOnly)
+        let targetContainer: OutputContainer? = isAudioOutput
             ? nil
             : (config.outputContainer ?? info.defaultOutputContainer)
         let outputDir = config.outputDirectoryURL ?? analyzed.url.deletingLastPathComponent()
         let stem = analyzed.url.deletingPathExtension().lastPathComponent
 
         let resolvedExt: String
-        if effectiveOperation == .extractAudio {
+        if effectiveMode == .audioConvert {
+            resolvedExt = (config.audioConversion ?? AudioConversionSettings()).format.fileExtension
+        } else if effectiveOperation == .extractAudio || info.isAudioOnly {
             let selectedStreams = info.audioStreams.filter { session.isAudioStreamSelected($0.index) }
-            resolvedExt = AudioExtractContainer.preferred(for: selectedStreams)?.fileExtension ?? "m4a"
+            resolvedExt = AudioExtractContainer.preferred(for: selectedStreams)?.fileExtension
+                ?? (info.isAudioOnly ? info.containerExtension : "m4a")
         } else {
             resolvedExt = targetContainer?.fileExtension ?? info.defaultOutputContainer.fileExtension
         }
@@ -492,7 +500,8 @@ public struct BatchPlanner: Sendable {
                 operation: effectiveOperation,
                 mode: effectiveMode,
                 outputContainer: targetContainer,
-                segmentFilenameTemplate: effectiveTemplate
+                segmentFilenameTemplate: effectiveTemplate,
+                audioConversion: effectiveMode == .audioConvert ? (config.audioConversion ?? AudioConversionSettings()) : nil
             )
             let candidatePaths = initialPlan.outputFileURLs.map { normalizePath($0) }
             let hasCollision = candidatePaths.contains { reservedPaths.contains($0) }
@@ -513,7 +522,8 @@ public struct BatchPlanner: Sendable {
                         operation: effectiveOperation,
                         mode: effectiveMode,
                         outputContainer: targetContainer,
-                        segmentFilenameTemplate: disambigTemplate
+                        segmentFilenameTemplate: disambigTemplate,
+                        audioConversion: effectiveMode == .audioConvert ? (config.audioConversion ?? AudioConversionSettings()) : nil
                     )
                     let probePaths = probePlan.outputFileURLs.map { normalizePath($0) }
                     let collides = probePaths.contains { reservedPaths.contains($0) }
@@ -560,7 +570,8 @@ public struct BatchPlanner: Sendable {
             operation: effectiveOperation,
             mode: effectiveMode,
             outputContainer: targetContainer,
-            segmentFilenameTemplate: segmentTemplateForPlan
+            segmentFilenameTemplate: segmentTemplateForPlan,
+            audioConversion: effectiveMode == .audioConvert ? (config.audioConversion ?? AudioConversionSettings()) : nil
         )
 
         for issue in plan.blockingIssues {

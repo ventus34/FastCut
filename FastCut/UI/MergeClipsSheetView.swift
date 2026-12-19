@@ -63,9 +63,9 @@ struct MergeClipsSheetView: View {
     private var header: some View {
         HStack {
             VStack(alignment: .leading, spacing: 3) {
-                Text("Merge Compatible Videos (Stream Copy)")
+                Text("Merge Compatible Clips (Stream Copy)")
                     .font(.system(size: 15, weight: .semibold))
-                Text("Joins clips with matching codec, resolution, rotation, pixel format, and audio layout without re-encoding.")
+                Text("Joins compatible video or audio files losslessly without re-encoding.")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             }

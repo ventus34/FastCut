@@ -16,6 +16,7 @@ public final class ProjectCoordinator {
         public let mode: ExportMode
         public let outputContainer: OutputContainer?
         public let segmentFilenameTemplateOverride: String?
+        public let audioConversion: AudioConversionSettings?
         public let projectURL: URL
         public let createdAt: Date
         public let warningBanner: String?
@@ -52,6 +53,7 @@ public final class ProjectCoordinator {
         exportMode: ExportMode,
         outputContainer: OutputContainer,
         segmentFilenameTemplateOverride: String?,
+        audioConversion: AudioConversionSettings? = nil,
         to url: URL
     ) throws -> URL {
         let standardized = url.standardizedFileURL
@@ -64,6 +66,7 @@ public final class ProjectCoordinator {
             exportMode: exportMode,
             outputContainer: outputContainer,
             segmentFilenameTemplateOverride: segmentFilenameTemplateOverride,
+            audioConversion: audioConversion,
             projectURL: standardized,
             createdAt: preservedCreatedAt
         )
@@ -227,6 +230,7 @@ public final class ProjectCoordinator {
             mode: project.exportSettings.resolvedMode,
             outputContainer: project.exportSettings.resolvedContainer,
             segmentFilenameTemplateOverride: project.exportSettings.segmentFilenameTemplateOverride,
+            audioConversion: project.exportSettings.audioConversion,
             projectURL: standardizedProjectURL,
             createdAt: project.createdAt,
             warningBanner: banner,

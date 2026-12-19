@@ -55,12 +55,17 @@ struct DetectionSheetView: View {
             Divider()
 
             Picker("Detection Type", selection: $model.kind) {
-                ForEach(DetectionKind.allCases) { item in
+                ForEach(appState.mediaInfo?.isAudioOnly == true ? [.silence] : DetectionKind.allCases) { item in
                     Text(item.displayName).tag(item)
                 }
             }
             .pickerStyle(.segmented)
             .disabled(appState.isDetecting)
+            .onAppear {
+                if appState.mediaInfo?.isAudioOnly == true {
+                    model.kind = .silence
+                }
+            }
 
             parametersSection
 

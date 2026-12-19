@@ -32,6 +32,8 @@ public final class AppState {
     public static let supportedVideoExtensions: Set<String> = [
         "mp4", "mov", "m4v", "mkv", "webm", "ts", "mts"
     ]
+    public static let supportedAudioExtensions: Set<String> = MediaInfo.supportedAudioExtensions
+    public static let supportedMediaExtensions: Set<String> = MediaInfo.supportedMediaExtensions
 
     public let playbackController = PlaybackController()
     public let timeline: TimelineCoordinator
@@ -67,6 +69,7 @@ public final class AppState {
         }
     }
     public private(set) var previewExportPlan: ExportPlan?
+    public private(set) var coverArtImage: NSImage?
     public private(set) var ffmpegAvailable: Bool
     public private(set) var isProbing: Bool = false
     public private(set) var isIndexingKeyframes: Bool = false
@@ -170,6 +173,7 @@ public final class AppState {
     private var probeTask: Task<Void, Never>?
     private var keyframeTask: Task<Void, Never>?
     private var remuxTask: Task<Void, Never>?
+    private var coverArtTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
     private var tempPreviewURL: URL?
     private var keyboardMonitor: KeyboardMonitor?
@@ -333,9 +337,15 @@ public final class AppState {
         }
         // Use a synthetic non-colliding placeholder file URL so rendering never hits disk I/O.
         let container = export.selectedOutputContainer
-        let ext = export.operation == .extractAudio
-            ? (AudioExtractContainer.preferred(for: mediaInfo.audioStreams.filter { session.isAudioStreamSelected($0.index) })?.fileExtension ?? "m4a")
-            : container.fileExtension
+        let ext: String
+        if export.mode == .audioConvert {
+            ext = export.audioConversion.format.fileExtension
+        } else if export.operation == .extractAudio || mediaInfo.isAudioOnly {
+            ext = AudioExtractContainer.preferred(for: mediaInfo.audioStreams.filter { session.isAudioStreamSelected($0.index) })?.fileExtension
+                ?? (mediaInfo.isAudioOnly ? mediaInfo.containerExtension : "m4a")
+        } else {
+            ext = container.fileExtension
+        }
         let placeholder = session.sourceURL
             .deletingPathExtension()
             .appendingPathExtension("fastcut_preview.\(ext)")
@@ -349,7 +359,8 @@ public final class AppState {
             mode: export.mode,
             outputContainer: container,
             segmentFilenameTemplate: export.segmentFilenameTemplateOverride ?? settings.segmentFileTemplate,
-            externalAudioInfo: export.externalAudioInfo
+            externalAudioInfo: export.externalAudioInfo,
+            audioConversion: export.mode == .audioConvert ? export.audioConversion : nil
         )
         previewExportPlan = plan
         if selectedPreviewFileIndex >= plan.plannedSegments.count {
@@ -449,12 +460,12 @@ public final class AppState {
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
-        var types: [UTType] = [.mpeg4Movie, .quickTimeMovie, .movie, .audiovisualContent]
-        for ext in ["mkv", "webm", "ts", "mts"] {
+        var types: [UTType] = [.mpeg4Movie, .quickTimeMovie, .movie, .audiovisualContent, .audio, .mp3, .mpeg4Audio, .wav, .aiff]
+        for ext in ["mkv", "webm", "ts", "mts", "flac", "ogg", "oga", "opus", "mka", "aac", "ac3", "alac"] {
             if let ut = UTType(filenameExtension: ext) { types.append(ut) }
         }
         panel.allowedContentTypes = types
-        panel.message = "Select a video file to trim losslessly"
+        panel.message = "Select a video or audio file to trim or convert"
         panel.prompt = "Open"
 
         if panel.runModal() == .OK, let url = panel.url {
@@ -543,6 +554,8 @@ public final class AppState {
         probeTask?.cancel()
         keyframeTask?.cancel()
         remuxTask?.cancel()
+        coverArtTask?.cancel()
+        coverArtImage = nil
         detection.reset()
         split.reset()
         cleanupTempPreview()
@@ -624,7 +637,28 @@ public final class AppState {
                     externalSubtitleURL: self.session?.externalSubtitleURL
                 )
 
-                if !info.isAVPlayerNativelyPlayable {
+                if info.isAudioOnly {
+                    if let picStream = info.attachedPictureStream {
+                        self.scheduleCoverArtExtraction(url: standardized, streamIndex: picStream.index, generation: generation)
+                    }
+                    if !info.isAVPlayerNativelyPlayable {
+                        let ok = await self.playbackController.loadContinuousFFmpeg(
+                            mediaInfo: info,
+                            initialTime: clampedPlayhead,
+                            audioStreamIndex: self.activeAudioStreamIndex
+                        )
+                        guard !Task.isCancelled, self.sessionGeneration == generation else { return }
+                        if !ok {
+                            self.playbackController.configurePreviewOnly(
+                                duration: effectiveDuration,
+                                nominalFPS: 20,
+                                initialTime: clampedPlayhead
+                            )
+                        }
+                    } else if playhead != clampedPlayhead {
+                        self.playbackController.seek(to: clampedPlayhead)
+                    }
+                } else if !info.isAVPlayerNativelyPlayable {
                     self.timeline.scheduleThumbnails(for: standardized, duration: effectiveDuration)
                     switch self.settings.nonNativePlaybackPreference {
                     case .continuousEngine:
@@ -726,6 +760,7 @@ public final class AppState {
             exportMode: export.mode,
             outputContainer: export.selectedOutputContainer,
             segmentFilenameTemplateOverride: export.segmentFilenameTemplateOverride,
+            audioConversion: export.mode == .audioConvert ? export.audioConversion : nil,
             to: url
         )
         showToast("Saved project: \(savedURL.lastPathComponent)")
@@ -754,7 +789,7 @@ public final class AppState {
 
         guard let outcome = project.loadProject(
             url: url,
-            supportedVideoExtensions: Array(Self.supportedVideoExtensions),
+            supportedVideoExtensions: Array(Self.supportedMediaExtensions),
             relinkSource: relinkSource,
             relinkExternalAudio: relinkExternalAudio,
             relinkExternalSubtitle: relinkExternalSubtitle,
@@ -767,6 +802,9 @@ public final class AppState {
         export.mode = outcome.mode
         if let container = outcome.outputContainer {
             export.selectedOutputContainer = container
+        }
+        if let audioConv = outcome.audioConversion {
+            export.audioConversion = audioConv
         }
         export.segmentFilenameTemplateOverride = outcome.segmentFilenameTemplateOverride
 
@@ -844,10 +882,37 @@ public final class AppState {
         }
     }
 
+    private func scheduleCoverArtExtraction(url: URL, streamIndex: Int, generation: Int) {
+        coverArtTask?.cancel()
+        coverArtTask = Task { [weak self] in
+            guard let self, let ffmpeg = ToolLocator.locate("ffmpeg") else { return }
+            let runner = ProcessRunner()
+            do {
+                let output = try await runner.run(
+                    executableURL: ffmpeg,
+                    arguments: [
+                        "-nostdin", "-hide_banner", "-v", "error",
+                        "-i", url.path,
+                        "-map", "0:\(streamIndex)",
+                        "-frames:v", "1",
+                        "-f", "image2pipe",
+                        "-vcodec", "png",
+                        "pipe:1"
+                    ]
+                )
+                guard !Task.isCancelled, self.sessionGeneration == generation,
+                      let image = NSImage(data: output.stdout) else { return }
+                self.coverArtImage = image
+            } catch {
+                // Non-fatal: placeholder art remains displayed.
+            }
+        }
+    }
+
     public func scheduleWaveformIfNeeded() {
-        guard settings.showWaveform,
-              let url = sourceURL,
+        guard let url = sourceURL,
               let info = mediaInfo,
+              (settings.showWaveform || info.isAudioOnly),
               let streamIndex = resolvedActiveAudioStreamIndex(in: info) else {
             timeline.clearWaveform()
             return
@@ -1248,6 +1313,10 @@ public final class AppState {
     }
 
     public func rotateClockwise() {
+        guard mediaInfo?.isAudioOnly != true else {
+            showToast("Rotation is only available for video files")
+            return
+        }
         ensureSessionReadyFromPlaybackIfNeeded()
         guard var currentSession = session else { return }
         currentSession.rotateClockwise()
@@ -1257,6 +1326,10 @@ public final class AppState {
     }
 
     public func rotateCounterClockwise() {
+        guard mediaInfo?.isAudioOnly != true else {
+            showToast("Rotation is only available for video files")
+            return
+        }
         ensureSessionReadyFromPlaybackIfNeeded()
         guard var currentSession = session else { return }
         currentSession.rotateCounterClockwise()
@@ -1827,7 +1900,10 @@ public final class AppState {
         session = currentSession
 
         export.operation = preset.splitChunkSeconds != nil ? .separateSegments : preset.operation
-        export.mode = (export.operation == .remuxOnly || export.operation == .extractAudio) ? .streamCopy : preset.mode
+        export.mode = (export.operation == .remuxOnly) ? .streamCopy : preset.mode
+        if let audioConv = preset.audioConversion {
+            export.audioConversion = audioConv
+        }
         if let container = preset.outputContainer {
             export.selectedOutputContainer = container
         } else {
@@ -1866,14 +1942,19 @@ public final class AppState {
         let targetContainer = preset.outputContainer ?? mediaInfo.defaultOutputContainer
         let effectiveOp: ExportOperation = preset.splitChunkSeconds != nil ? .separateSegments : preset.operation
 
+        let effectiveMode: ExportMode = (effectiveOp == .remuxOnly) ? .streamCopy : preset.mode
+        let effectiveAudioConv = effectiveMode == .audioConvert ? (preset.audioConversion ?? export.audioConversion) : nil
         let outputURL: URL
         if effectiveOp == .separateSegments {
             outputURL = URL(fileURLWithPath: targetDir.path, isDirectory: true)
         } else {
             let ext: String
-            if effectiveOp == .extractAudio {
+            if let effectiveAudioConv {
+                ext = effectiveAudioConv.format.fileExtension
+            } else if effectiveOp == .extractAudio || mediaInfo.isAudioOnly {
                 let selectedAudio = mediaInfo.audioStreams.filter { session.isAudioStreamSelected($0.index) }
-                ext = AudioExtractContainer.preferred(for: selectedAudio)?.fileExtension ?? "m4a"
+                ext = AudioExtractContainer.preferred(for: selectedAudio)?.fileExtension
+                    ?? (mediaInfo.isAudioOnly ? mediaInfo.containerExtension : "m4a")
             } else {
                 ext = targetContainer.fileExtension
             }
@@ -1896,10 +1977,11 @@ public final class AppState {
             outputURL: outputURL,
             ffmpegAvailable: ffmpegAvailable,
             operation: effectiveOp,
-            mode: (effectiveOp == .remuxOnly || effectiveOp == .extractAudio) ? .streamCopy : preset.mode,
+            mode: effectiveMode,
             outputContainer: targetContainer,
             segmentFilenameTemplate: preset.filenameTemplate,
-            externalAudioInfo: export.externalAudioInfo
+            externalAudioInfo: export.externalAudioInfo,
+            audioConversion: effectiveAudioConv
         )
         guard plan.canExport else {
             showToast(plan.blockingIssues.first?.message ?? "Preset export blocked.", isError: true)
@@ -1949,7 +2031,8 @@ public final class AppState {
             stripMetadata: session?.stripMetadata ?? false,
             rotationDeltaDegrees: session?.rotationDeltaDegrees ?? 0,
             outputDirectoryPath: settings.defaultOutputDirectoryPath,
-            filenameTemplate: export.segmentFilenameTemplateOverride ?? settings.singleFileTemplate
+            filenameTemplate: export.segmentFilenameTemplateOverride ?? settings.singleFileTemplate,
+            audioConversion: export.mode == .audioConvert ? export.audioConversion : nil
         )
         let saved = presetStore.create(preset)
         showToast("Saved preset: \(saved.name)")
@@ -1963,6 +2046,10 @@ public final class AppState {
 
     public func toggleStoryboard() {
         guard session != nil else { return }
+        guard mediaInfo?.isAudioOnly != true else {
+            showToast("Storyboard is only available for video files")
+            return
+        }
         isShowingStoryboard.toggle()
         if isShowingStoryboard {
             scheduleStoryboardThumbnailsIfNeeded()
@@ -2061,7 +2148,11 @@ public final class AppState {
 
     public func exportSnapshot(format: SnapshotFormat = .png) {
         guard let url = sourceURL else {
-            showToast("Open a video first", isError: true)
+            showToast("Open a video or audio file first", isError: true)
+            return
+        }
+        guard mediaInfo?.isAudioOnly != true else {
+            showToast("Frame snapshots are only available for video files")
             return
         }
         playbackController.pause()
@@ -2256,6 +2347,8 @@ public final class AppState {
         probeTask?.cancel()
         keyframeTask?.cancel()
         remuxTask?.cancel()
+        coverArtTask?.cancel()
+        coverArtImage = nil
         detection.reset()
         split.reset()
         stopKeyboardMonitoring()

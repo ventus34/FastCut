@@ -168,6 +168,9 @@ public final class PlaybackController {
                     } else if let nominalFPS = try? await firstVideo.load(.nominalFrameRate), nominalFPS > 0 {
                         self.nominalFrameDuration = CMTime(seconds: 1.0 / Double(nominalFPS), preferredTimescale: 60_000)
                     }
+                } else {
+                    // Audio-only media: step by 50 ms on Left/Right arrow keys
+                    self.nominalFrameDuration = CMTime(value: 1, timescale: 20)
                 }
 
                 let group = try? await asset.loadMediaSelectionGroup(for: .audible)

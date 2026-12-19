@@ -101,6 +101,7 @@ public struct PersistedExportJobDescriptor: Codable, Equatable, Sendable {
     public let segmentFilenameTemplate: String?
     public var protectExistingDestination: Bool
     public let maxPartBytes: Int64?
+    public let audioConversion: AudioConversionSettings?
 
     public init(
         sourcePath: String,
@@ -125,7 +126,8 @@ public struct PersistedExportJobDescriptor: Codable, Equatable, Sendable {
         expectedOutputPaths: [String],
         segmentFilenameTemplate: String?,
         protectExistingDestination: Bool,
-        maxPartBytes: Int64? = nil
+        maxPartBytes: Int64? = nil,
+        audioConversion: AudioConversionSettings? = nil
     ) {
         self.sourcePath = sourcePath
         self.sourceIdentity = sourceIdentity
@@ -150,6 +152,7 @@ public struct PersistedExportJobDescriptor: Codable, Equatable, Sendable {
         self.segmentFilenameTemplate = segmentFilenameTemplate
         self.protectExistingDestination = protectExistingDestination
         self.maxPartBytes = maxPartBytes
+        self.audioConversion = audioConversion
     }
 
     public static func make(
@@ -227,7 +230,8 @@ public struct PersistedExportJobDescriptor: Codable, Equatable, Sendable {
             expectedOutputPaths: plan.outputFileURLs.map { $0.standardizedFileURL.path },
             segmentFilenameTemplate: segmentFilenameTemplate,
             protectExistingDestination: protectExistingDestination,
-            maxPartBytes: maxPartBytes
+            maxPartBytes: maxPartBytes,
+            audioConversion: plan.audioConversion
         )
     }
 

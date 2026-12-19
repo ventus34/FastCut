@@ -24,24 +24,38 @@ public final class StreamCopyMerger: Sendable {
         concatListURL: URL,
         outputURL: URL,
         containerExtension: String,
-        sourceVideo: VideoStreamInfo? = nil
+        sourceVideo: VideoStreamInfo? = nil,
+        isAudioOnly: Bool = false
     ) -> [String] {
         var args = [
             "-nostdin", "-hide_banner", "-y",
             "-f", "concat",
             "-safe", "0",
-            "-i", concatListURL.path,
-            "-map", "0:v:0",
-            "-map", "0:a?",
-            "-c", "copy",
-            "-map_metadata", "0"
+            "-i", concatListURL.path
         ]
+        if isAudioOnly {
+            args.append(contentsOf: ["-vn", "-map", "0:a"])
+        } else {
+            args.append(contentsOf: ["-map", "0:v:0", "-map", "0:a?"])
+        }
+        args.append(contentsOf: [
+            // Raw FLAC concat with -c copy keeps clip 1's STREAMINFO total_samples and
+            // resets frame sample numbers; lossless -c:a flac writes valid headers.
+            "-c", (isAudioOnly && containerExtension == "flac") ? "flac" : "copy",
+            "-map_metadata", "0"
+        ])
 
-        if containerExtension == "mp4" || containerExtension == "m4v" {
+        if containerExtension == "mp4" || containerExtension == "m4v" || containerExtension == "m4a" {
             args.append(contentsOf: ["-movflags", "+faststart"])
+        } else if containerExtension == "mp3" {
+            args.append(contentsOf: ["-id3v2_version", "3"])
+        } else if containerExtension == "aiff" || containerExtension == "aif" {
+            args.append(contentsOf: ["-write_id3v2", "1"])
         }
 
-        args += StreamCopyHDR.muxerArguments(container: containerExtension, video: sourceVideo)
+        if !isAudioOnly {
+            args += StreamCopyHDR.muxerArguments(container: containerExtension, video: sourceVideo)
+        }
         args.append(contentsOf: ["-progress", "pipe:1", "-nostats", outputURL.path])
         return args
     }
@@ -91,7 +105,8 @@ public final class StreamCopyMerger: Sendable {
             concatListURL: concatListURL,
             outputURL: tempFinalURL,
             containerExtension: ext,
-            sourceVideo: reference?.primaryVideo
+            sourceVideo: reference?.primaryVideo,
+            isAudioOnly: reference?.isAudioOnly == true
         )
 
         _ = try await runner.run(executableURL: ffmpeg, arguments: args, captureStdout: false) { line in
@@ -119,7 +134,9 @@ public final class StreamCopyMerger: Sendable {
         let verified: MediaInfo
         let fileSize: Int64
         if let reference {
-            try StreamCopyHDR.restoreMOVMetadata(in: tempFinalURL, video: reference.primaryVideo)
+            if !reference.isAudioOnly {
+                try StreamCopyHDR.restoreMOVMetadata(in: tempFinalURL, video: reference.primaryVideo)
+            }
             let report = try await verifier.verifyMerge(
                 tempURL: tempFinalURL,
                 reference: reference,
@@ -135,8 +152,8 @@ public final class StreamCopyMerger: Sendable {
             }
 
             verified = try await probe.probe(url: tempFinalURL)
-            guard verified.primaryVideo != nil else {
-                throw StreamCopyExportError.verificationFailed("Merged output contains no video stream.")
+            guard verified.primaryVideo != nil || verified.primaryAudio != nil else {
+                throw StreamCopyExportError.verificationFailed("Merged output contains no readable media stream.")
             }
         }
 
