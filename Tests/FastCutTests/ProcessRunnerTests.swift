@@ -34,6 +34,28 @@ struct ProcessRunnerTests {
     }
 
     @Test
+    func concurrentChildrenPreserveOutputWrittenNearPollTimeout() async throws {
+        try await withThrowingTaskGroup(of: ProcessOutput.self) { group in
+            for _ in 0..<16 {
+                group.addTask {
+                    try await ProcessRunner().run(
+                        executableURL: URL(fileURLWithPath: "/bin/sh"),
+                        arguments: ["-c", "/bin/sleep 0.2; printf 'last stdout'; printf 'last stderr' >&2"],
+                        timeout: 15
+                    )
+                }
+            }
+            var completed = 0
+            for try await output in group {
+                #expect(String(decoding: output.stdout, as: UTF8.self) == "last stdout")
+                #expect(output.stderr == "last stderr")
+                completed += 1
+            }
+            #expect(completed == 16)
+        }
+    }
+
+    @Test
     func streamsCompleteLinesWithoutAccumulatingStdout() async throws {
         let lines = Lines()
         let output = try await ProcessRunner().run(

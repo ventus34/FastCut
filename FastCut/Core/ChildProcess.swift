@@ -190,7 +190,8 @@ final class ChildProcess: @unchecked Sendable {
         var descriptor = pollfd(fd: handle.fileDescriptor, events: Int16(POLLIN), revents: 0)
         let started = SuspendingClock.now
         while !shouldStop() {
-            let ready = poll(&descriptor, 1, 200)
+            let running = isRunning
+            let ready = poll(&descriptor, 1, running ? 200 : 0)
             if ready > 0 {
                 return try Self.readAvailable(from: descriptor.fd, maxBytes: maxBytes)
             }
@@ -199,7 +200,10 @@ final class ChildProcess: @unchecked Sendable {
                 throw ProcessError.ioFailed(String(cString: strerror(errno)))
             }
             // A custom FFmpeg wrapper can exit with a descendant still holding a pipe.
-            if !isRunning { break }
+            if !running { break }
+            // Exit can race a poll timeout. Check for any buffered bytes
+            // once more before returning EOF.
+            if !isRunning { continue }
             if let inactivityTimeout, started.duration(to: .now) >= .seconds(inactivityTimeout) {
                 throw ProcessError.inactive(seconds: inactivityTimeout)
             }

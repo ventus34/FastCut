@@ -220,7 +220,7 @@ public final class ProcessRunner: Sendable {
         var lastActivity = started
         var lastIOCheck = started
         var lastFileIO = inactivityTimeout == nil ? nil : process.fileIOActivity()
-        var drainDeadline: SuspendingClock.Instant?
+        var drainedBytesAfterExit = 0
         let stderrLimit = max(1024, maxStderrBytes)
         let stdoutLimit = max(1, maxStdoutBytes)
         let lineLimit = min(stdoutLimit, 4 * 1024 * 1024)
@@ -274,12 +274,6 @@ public final class ProcessRunner: Sendable {
                 let now = clock.now
                 let running = process.isRunning
                 if descriptors.allSatisfy({ $0.fd < 0 }), !running { break }
-                if !running {
-                    if let drainDeadline, now >= drainDeadline {
-                        throw ProcessError.ioFailed("Output pipes stayed open after the process exited.")
-                    }
-                    if drainDeadline == nil { drainDeadline = now.advanced(by: .seconds(2)) }
-                }
                 if let timeout, timeout.isFinite, timeout > 0,
                    started.duration(to: now) >= .seconds(timeout), running {
                     state.stop(.timedOut(seconds: timeout))
@@ -301,13 +295,17 @@ public final class ProcessRunner: Sendable {
                     }
                 }
 
-                let ready = poll(&descriptors, nfds_t(descriptors.count), 200)
+                // Once the child has exited, drain all data already available,
+                // without waiting for any descendant that might retain a pipe.
+                let ready = poll(&descriptors, nfds_t(descriptors.count), running ? 200 : 0)
                 if ready < 0 {
                     if errno == EINTR { continue }
                     throw ProcessError.ioFailed(String(cString: strerror(errno)))
                 }
                 if ready == 0 {
-                    if !process.isRunning { break }
+                    // The child may have written its final bytes and exited
+                    // just after poll timed out. Poll again before declaring EOF.
+                    if !running { break }
                     continue
                 }
 
@@ -315,6 +313,14 @@ public final class ProcessRunner: Sendable {
                     guard let chunk = try ChildProcess.readAvailable(from: descriptors[index].fd) else {
                         descriptors[index].fd = -1
                         continue
+                    }
+                    if !running {
+                        drainedBytesAfterExit += chunk.count
+                        // Bound continuous writes by descendants without a
+                        // time limit that can expire while this thread is descheduled.
+                        if drainedBytesAfterExit > 8 * 1024 * 1024 {
+                            throw ProcessError.ioFailed("Output pipes stayed active after the process exited.")
+                        }
                     }
                     lastActivity = clock.now
                     if index == 0 {
