@@ -474,6 +474,12 @@ public final class PlaybackController {
             return
         }
 
+        if isSeeking || pendingSeekTime != nil {
+            pendingPlayAfterSeek = true
+            isPlaying = true
+            return
+        }
+
         player.playImmediately(atRate: playbackRate)
         isPlaying = true
     }

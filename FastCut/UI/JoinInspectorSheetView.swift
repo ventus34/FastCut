@@ -20,6 +20,7 @@ private final class JoinInspectorModel: ObservableObject {
 
     var encodedPlayer: AVPlayer?
     private var encodedLoopObserver: Any?
+    private var encodedLoopGeneration: Int = 0
     private var loadTask: Task<Void, Never>?
     private var stepBeforeTask: Task<Void, Never>?
     private var stepAfterTask: Task<Void, Never>?
@@ -55,16 +56,19 @@ private final class JoinInspectorModel: ObservableObject {
     }
 
     func stopEncodedLoop() {
+        encodedLoopGeneration += 1
         if let token = encodedLoopObserver, let player = encodedPlayer {
             player.removeTimeObserver(token)
             encodedLoopObserver = nil
         }
         encodedPlayer?.pause()
+        encodedPlayer = nil
         isLoopingInEncodedPlayer = false
     }
 
     func startEncodedLoop(url: URL, around outputJoinTime: CMTime) {
         stopEncodedLoop()
+        let generation = encodedLoopGeneration
         let item = AVPlayerItem(url: url)
         let player = AVPlayer(playerItem: item)
         encodedPlayer = player
@@ -74,7 +78,11 @@ private final class JoinInspectorModel: ObservableObject {
 
         player.seek(to: start, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak player] _ in
             Task { @MainActor [weak self, weak player] in
-                guard let self, let player, self.isLoopingInEncodedPlayer else { return }
+                guard let self,
+                      let player,
+                      self.isLoopingInEncodedPlayer,
+                      self.encodedLoopGeneration == generation,
+                      self.encodedPlayer === player else { return }
                 let interval = CMTime(value: 1, timescale: 30)
                 self.encodedLoopObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak player] time in
                     guard let player else { return }

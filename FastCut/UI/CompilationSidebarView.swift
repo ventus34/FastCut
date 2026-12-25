@@ -48,7 +48,7 @@ struct CompilationSidebarView: View {
 
             footer
         }
-        .frame(width: 280)
+        .frame(width: 310)
         .background(sidebarBackground)
         .overlay(alignment: .trailing) {
             Rectangle()
@@ -77,17 +77,17 @@ struct CompilationSidebarView: View {
     private var header: some View {
         HStack(spacing: 6) {
             Image(systemName: "film.stack")
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(.cyan)
 
             Text("Compilation")
-                .font(.system(size: 12, weight: .semibold))
+                .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(.white.opacity(0.92))
 
             Text("\(comp.includedClips.count)/\(comp.clips.count)")
-                .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                .foregroundStyle(.white.opacity(0.75))
-                .padding(.horizontal, 6)
+                .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                .foregroundStyle(.white.opacity(0.78))
+                .padding(.horizontal, 7)
                 .padding(.vertical, 2)
                 .background(Color.white.opacity(0.09), in: Capsule())
 
@@ -107,10 +107,11 @@ struct CompilationSidebarView: View {
                 }
             } label: {
                 Image(systemName: "plus")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.8))
-                    .frame(width: 22, height: 22)
-                    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 4))
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.84))
+                    .frame(width: 26, height: 26)
+                    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 5))
+                    .contentShape(RoundedRectangle(cornerRadius: 5))
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
@@ -120,9 +121,10 @@ struct CompilationSidebarView: View {
                 appState.closeCompilationWorkspace()
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.6))
-                    .frame(width: 22, height: 22)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.65))
+                    .frame(width: 26, height: 26)
+                    .contentShape(RoundedRectangle(cornerRadius: 5))
             }
             .buttonStyle(.plain)
             .help("Exit compilation mode")
@@ -144,22 +146,25 @@ struct CompilationSidebarView: View {
                             comp.filter = item
                         } label: {
                             Text(filterTitle(for: item))
-                                .font(.system(size: 10, weight: selected ? .semibold : .medium).monospacedDigit())
+                                .font(.system(size: 11.5, weight: selected ? .semibold : .medium).monospacedDigit())
+                                .lineLimit(1)
                                 .foregroundStyle(
                                     selected
-                                        ? (item == .incompatible ? Color.black : Color.black)
-                                        : (item == .incompatible ? Color.orange : Color.white.opacity(0.7))
+                                        ? Color.black
+                                        : (item == .incompatible ? Color.orange : Color.white.opacity(0.75))
                                 )
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 3)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
                                 .background(
                                     selected
                                         ? (item == .incompatible ? Color.orange : Color.white.opacity(0.88))
                                         : Color.white.opacity(0.06),
-                                    in: RoundedRectangle(cornerRadius: 4)
+                                    in: RoundedRectangle(cornerRadius: 5)
                                 )
+                                .contentShape(RoundedRectangle(cornerRadius: 5))
                         }
                         .buttonStyle(.plain)
+                        .fixedSize(horizontal: true, vertical: false)
                     }
                 }
                 Spacer(minLength: 0)
@@ -180,16 +185,18 @@ struct CompilationSidebarView: View {
                         }
                     }
                 } label: {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 5) {
                         Image(systemName: "arrow.up.arrow.down")
-                            .font(.system(size: 9))
+                            .font(.system(size: 10.5))
                         Text("Sort: \(comp.sortMode.shortLabel)")
-                            .font(.system(size: 10, weight: .medium))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .lineLimit(1)
                     }
-                    .foregroundStyle(.white.opacity(0.78))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 4))
+                    .foregroundStyle(.white.opacity(0.82))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 5))
+                    .contentShape(RoundedRectangle(cornerRadius: 5))
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
@@ -200,7 +207,7 @@ struct CompilationSidebarView: View {
                     ProgressView()
                         .controlSize(.mini)
                     Text("Scanning…")
-                        .font(.system(size: 9))
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
             }
@@ -225,7 +232,7 @@ struct CompilationSidebarView: View {
                 LazyVStack(spacing: 4) {
                     if items.isEmpty {
                         Text(comp.filter == .all ? "Drop clips or folders here." : "No clips match this filter.")
-                            .font(.system(size: 11))
+                            .font(.system(size: 12.5))
                             .foregroundStyle(.secondary)
                             .padding(.vertical, 24)
                     } else {
@@ -272,8 +279,10 @@ struct CompilationSidebarView: View {
                 comp.toggleIncluded(id: clip.id)
             } label: {
                 Image(systemName: clip.isIncluded ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 13))
-                    .foregroundStyle(clip.isIncluded ? keptAccent : Color.white.opacity(0.28))
+                    .font(.system(size: 15))
+                    .foregroundStyle(clip.isIncluded ? keptAccent : Color.white.opacity(0.32))
+                    .frame(width: 26, height: 26)
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .help(clip.isIncluded ? "Exclude clip from compilation (V)" : "Include clip in compilation (V)")
@@ -289,18 +298,18 @@ struct CompilationSidebarView: View {
                             .fill(Color.white.opacity(0.06))
                             .overlay {
                                 Image(systemName: clip.isAudioOnly ? "waveform" : "film")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.white.opacity(0.32))
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(.white.opacity(0.34))
                             }
                     }
                 }
-                .frame(width: 56, height: 34)
+                .frame(width: 68, height: 40)
                 .clipped()
                 .clipShape(RoundedRectangle(cornerRadius: 4))
 
                 if let num = includedNum {
                     Text("\(num)")
-                        .font(.system(size: 8, weight: .bold).monospacedDigit())
+                        .font(.system(size: 10, weight: .bold).monospacedDigit())
                         .foregroundStyle(.white)
                         .padding(.horizontal, 4)
                         .padding(.vertical, 1)
@@ -310,10 +319,10 @@ struct CompilationSidebarView: View {
             }
             .opacity(clip.isIncluded ? 1.0 : 0.45)
 
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 4) {
                     Text(clip.url.lastPathComponent)
-                        .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                        .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
                         .foregroundStyle(clip.isIncluded ? .white.opacity(0.92) : .white.opacity(0.45))
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -323,7 +332,7 @@ struct CompilationSidebarView: View {
                     if clip.isIncluded && clip.mediaInfo != nil {
                         Circle()
                             .fill(isCompatible ? keptAccent : Color.orange)
-                            .frame(width: 6, height: 6)
+                            .frame(width: 7, height: 7)
                             .help(
                                 isCompatible
                                     ? "Compatible for lossless Stream Copy"
@@ -331,7 +340,7 @@ struct CompilationSidebarView: View {
                             )
                     } else if clip.probeError != nil {
                         Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 9))
+                            .font(.system(size: 11))
                             .foregroundStyle(.red)
                             .help(clip.probeError ?? "Probe failed")
                     }
@@ -340,8 +349,8 @@ struct CompilationSidebarView: View {
                 HStack(spacing: 4) {
                     if let date = clip.displayDate {
                         Text(Self.dateFormatter.string(from: date))
-                            .font(.system(size: 9).monospacedDigit())
-                            .foregroundStyle(.white.opacity(0.45))
+                            .font(.system(size: 11).monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.48))
                             .lineLimit(1)
                     }
 
@@ -351,7 +360,7 @@ struct CompilationSidebarView: View {
                         durationBadge(for: clip)
                     } else if clip.probeError == nil {
                         Text("…")
-                            .font(.system(size: 9))
+                            .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -459,22 +468,22 @@ struct CompilationSidebarView: View {
         return Group {
             if changed {
                 Text("\(TimeFormatting.formatShortDuration(orig)) → \(TimeFormatting.formatShortDuration(eff))")
-                    .font(.system(size: 9, weight: .semibold).monospacedDigit())
+                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
                     .foregroundStyle(keptAccent)
             } else {
                 Text(TimeFormatting.formatShortDuration(eff))
-                    .font(.system(size: 9).monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.62))
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.65))
             }
         }
     }
 
     private func tagPill(_ text: String, color: Color) -> some View {
         Text(text)
-            .font(.system(size: 8.5, weight: .semibold))
+            .font(.system(size: 10.5, weight: .semibold))
             .foregroundStyle(color)
-            .padding(.horizontal, 4)
-            .padding(.vertical, 1)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1.5)
             .background(color.opacity(0.14), in: RoundedRectangle(cornerRadius: 3))
     }
 
@@ -482,43 +491,43 @@ struct CompilationSidebarView: View {
         let totalDur = comp.plan?.totalDuration ?? comp.totalOutputDuration
         let estBytes = comp.plan?.estimatedOutputBytes
         let incompatible = comp.incompatibleCount
-        return VStack(alignment: .leading, spacing: 7) {
+        return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("Total \(TimeFormatting.formatTimecode(totalDur))")
-                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.9))
+                    .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.92))
                 Spacer()
                 if let estBytes, estBytes > 0 {
                     Text("~\(Self.byteFormatter.string(fromByteCount: estBytes))")
-                        .font(.system(size: 10).monospacedDigit())
-                        .foregroundStyle(.white.opacity(0.55))
+                        .font(.system(size: 11.5).monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.58))
                 }
             }
 
             if incompatible > 0 && comp.exportMode == .streamCopy {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 10))
+                        .font(.system(size: 11.5))
                         .foregroundStyle(.orange)
                     Text("\(incompatible) clip\(incompatible == 1 ? "" : "s") differ for Stream Copy")
-                        .font(.system(size: 10))
+                        .font(.system(size: 11.5))
                         .foregroundStyle(.orange.opacity(0.95))
                         .lineLimit(1)
                     Spacer()
                     Button("Exclude") {
                         comp.excludeIncompatibleClips()
                     }
-                    .font(.system(size: 9, weight: .semibold))
-                    .controlSize(.mini)
+                    .font(.system(size: 11, weight: .semibold))
+                    .controlSize(.small)
                 }
             } else {
                 HStack(spacing: 5) {
                     Circle()
                         .fill(comp.exportMode == .streamCopy ? keptAccent : Color.cyan)
-                        .frame(width: 6, height: 6)
+                        .frame(width: 7, height: 7)
                     Text(comp.exportMode == .streamCopy ? "Stream Copy ready" : "Normalize (VideoToolbox)")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.white.opacity(0.65))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.white.opacity(0.68))
                 }
             }
 
@@ -527,17 +536,19 @@ struct CompilationSidebarView: View {
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "square.and.arrow.down")
-                        .font(.system(size: 11, weight: .medium))
+                        .font(.system(size: 13, weight: .medium))
                     Text("Export Compilation…")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .lineLimit(1)
                 }
                 .foregroundStyle(.white.opacity(comp.includedClips.isEmpty ? 0.45 : 0.96))
                 .frame(maxWidth: .infinity)
-                .frame(height: 28)
+                .frame(height: 34)
                 .background(
                     exportGreen.opacity(comp.includedClips.isEmpty ? 0.4 : 1.0),
                     in: RoundedRectangle(cornerRadius: 6)
                 )
+                .contentShape(RoundedRectangle(cornerRadius: 6))
             }
             .buttonStyle(.plain)
             .disabled(comp.includedClips.isEmpty)

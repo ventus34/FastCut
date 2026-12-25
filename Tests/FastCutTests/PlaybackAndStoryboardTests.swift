@@ -517,4 +517,64 @@ struct PlaybackAndStoryboardTests {
         let cue = try #require(cues.first)
         #expect(cue.text == "Zażółć gęślą jaźń")
     }
+
+    @Test @MainActor
+    func timelineScrubResumesOnlyWhenRequestedAndPreviouslyPlaying() async throws {
+        guard let ffmpeg = ToolLocator.locate("ffmpeg") else { return }
+        let tempDir = try Self.makeTempDir("fastcut-scrub-resume")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let srcURL = tempDir.appendingPathComponent("clip.mp4")
+        _ = try await ProcessRunner().run(executableURL: ffmpeg, arguments: [
+            "-nostdin", "-hide_banner", "-y",
+            "-f", "lavfi", "-i", "color=black:s=160x90:r=25:d=4",
+            "-f", "lavfi", "-i", "sine=f=440:r=48000:d=4",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "25",
+            "-c:a", "aac", "-b:a", "96k",
+            srcURL.path
+        ])
+
+        let suiteName = "FastCutScrubResume-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = AppState(
+            sessionStore: SessionPersistenceStore(userDefaults: defaults),
+            settings: AppSettings(userDefaults: defaults, diskCache: nil),
+            exportQueue: ExportJobQueue(storageURL: nil, diskCache: nil),
+            presetStore: PresetStore(storageURL: tempDir.appendingPathComponent("p.json")),
+            diskCache: nil
+        )
+        defer { state.shutdownResources() }
+
+        state.openVideo(url: srcURL)
+        for _ in 0..<100 {
+            if state.playbackController.status == .ready && state.mediaInfo != nil { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try #require(state.playbackController.status == .ready)
+
+        // 1. Paused before scrub -> remains paused after finishScrub()
+        state.playbackController.pause()
+        #expect(!state.playbackController.isPlaying)
+        state.beginScrub(resumeIfPlaying: true)
+        state.scrub(to: CMTime(seconds: 1.0, preferredTimescale: 600), coalescing: true)
+        state.finishScrub()
+        #expect(!state.playbackController.isPlaying)
+
+        // 2. Playing before scrub with resumeIfPlaying: true -> resumes after finishScrub()
+        state.playbackController.play()
+        #expect(state.playbackController.isPlaying)
+        state.beginScrub(resumeIfPlaying: true)
+        #expect(!state.playbackController.isPlaying)
+        state.scrub(to: CMTime(seconds: 2.0, preferredTimescale: 600), coalescing: true)
+        state.finishScrub()
+        #expect(state.playbackController.isPlaying)
+
+        // 3. Playing before handle drag (resumeIfPlaying: false) -> remains paused after finishScrub()
+        state.beginScrub(resumeIfPlaying: false)
+        state.scrub(to: CMTime(seconds: 1.5, preferredTimescale: 600), coalescing: true)
+        state.finishScrub()
+        #expect(!state.playbackController.isPlaying)
+    }
 }

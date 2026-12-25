@@ -194,6 +194,52 @@ public enum HDRFormat: String, Equatable, Hashable, Sendable {
     }
 }
 
+public struct HDRMetadata: Equatable, Sendable {
+    public let maxContentLightLevel: Int?
+    public let maxFrameAverageLightLevel: Int?
+    public let masteringDisplayMaxLuminance: Double?
+    public let masteringDisplayMinLuminance: Double?
+    public let isHDR10Plus: Bool
+
+    public init(
+        maxContentLightLevel: Int? = nil,
+        maxFrameAverageLightLevel: Int? = nil,
+        masteringDisplayMaxLuminance: Double? = nil,
+        masteringDisplayMinLuminance: Double? = nil,
+        isHDR10Plus: Bool = false
+    ) {
+        self.maxContentLightLevel = maxContentLightLevel.flatMap { $0 > 0 ? $0 : nil }
+        self.maxFrameAverageLightLevel = maxFrameAverageLightLevel.flatMap { $0 > 0 ? $0 : nil }
+        self.masteringDisplayMaxLuminance = masteringDisplayMaxLuminance.flatMap { $0 > 0 ? $0 : nil }
+        self.masteringDisplayMinLuminance = masteringDisplayMinLuminance.flatMap { $0 >= 0 ? $0 : nil }
+        self.isHDR10Plus = isHDR10Plus
+    }
+
+    public var hasLuminanceInfo: Bool {
+        maxContentLightLevel != nil || maxFrameAverageLightLevel != nil || masteringDisplayMaxLuminance != nil
+    }
+
+    public var peakBrightnessNits: Int? {
+        if let maxCLL = maxContentLightLevel, maxCLL > 0 {
+            return maxCLL
+        }
+        if let mdlMax = masteringDisplayMaxLuminance, mdlMax > 0 {
+            return Int(mdlMax.rounded())
+        }
+        return nil
+    }
+
+    public func merged(with fallback: HDRMetadata) -> HDRMetadata {
+        HDRMetadata(
+            maxContentLightLevel: maxContentLightLevel ?? fallback.maxContentLightLevel,
+            maxFrameAverageLightLevel: maxFrameAverageLightLevel ?? fallback.maxFrameAverageLightLevel,
+            masteringDisplayMaxLuminance: masteringDisplayMaxLuminance ?? fallback.masteringDisplayMaxLuminance,
+            masteringDisplayMinLuminance: masteringDisplayMinLuminance ?? fallback.masteringDisplayMinLuminance,
+            isHDR10Plus: isHDR10Plus || fallback.isHDR10Plus
+        )
+    }
+}
+
 public struct DolbyVisionConfiguration: Decodable, Equatable, Sendable {
     let versionMajor: UInt8
     let versionMinor: UInt8
@@ -252,6 +298,7 @@ public struct VideoStreamInfo: Equatable, Sendable {
     public let colorPrimaries: String?
     public let colorRange: String?
     public let hdrFormat: HDRFormat
+    public let hdrMetadata: HDRMetadata?
     public let dolbyVisionConfiguration: DolbyVisionConfiguration?
     public let ambientViewingEnvironment: AmbientViewingEnvironment?
     public let rotationDegrees: Int
@@ -281,6 +328,7 @@ public struct VideoStreamInfo: Equatable, Sendable {
         colorPrimaries: String? = nil,
         colorRange: String? = nil,
         hdrFormat: HDRFormat = .sdr,
+        hdrMetadata: HDRMetadata? = nil,
         dolbyVisionConfiguration: DolbyVisionConfiguration? = nil,
         ambientViewingEnvironment: AmbientViewingEnvironment? = nil,
         rotationDegrees: Int = 0,
@@ -309,12 +357,162 @@ public struct VideoStreamInfo: Equatable, Sendable {
         self.colorPrimaries = colorPrimaries
         self.colorRange = colorRange
         self.hdrFormat = hdrFormat
+        self.hdrMetadata = hdrMetadata
         self.dolbyVisionConfiguration = dolbyVisionConfiguration
         self.ambientViewingEnvironment = ambientViewingEnvironment
         self.rotationDegrees = rotationDegrees
         self.isVFR = isVFR
         self.hasBFrames = hasBFrames
         self.extradataHash = extradataHash
+    }
+
+    public func withHDRMetadata(_ metadata: HDRMetadata?, hdrFormat: HDRFormat? = nil) -> VideoStreamInfo {
+        VideoStreamInfo(
+            index: index,
+            codecName: codecName,
+            codecLongName: codecLongName,
+            codecTag: codecTag,
+            profile: profile,
+            level: level,
+            width: width,
+            height: height,
+            sampleAspectRatio: sampleAspectRatio,
+            pixelFormat: pixelFormat,
+            bitDepth: bitDepth,
+            rFrameRate: rFrameRate,
+            avgFrameRate: avgFrameRate,
+            timeBase: timeBase,
+            startTime: startTime,
+            duration: duration,
+            colorSpace: colorSpace,
+            colorTransfer: colorTransfer,
+            colorPrimaries: colorPrimaries,
+            colorRange: colorRange,
+            hdrFormat: hdrFormat ?? self.hdrFormat,
+            hdrMetadata: metadata,
+            dolbyVisionConfiguration: dolbyVisionConfiguration,
+            ambientViewingEnvironment: ambientViewingEnvironment,
+            rotationDegrees: rotationDegrees,
+            isVFR: isVFR,
+            hasBFrames: hasBFrames,
+            extradataHash: extradataHash
+        )
+    }
+
+    public var hdrDisplayLabel: String? {
+        switch hdrFormat {
+        case .sdr:
+            return nil
+        case .hlg:
+            return "HLG"
+        case .hdr10:
+            return hdrMetadata?.isHDR10Plus == true ? "HDR10+" : "HDR10"
+        case .dolbyVision:
+            if let dv = dolbyVisionConfiguration {
+                return "Dolby Vision P\(dv.profile)"
+            }
+            return "Dolby Vision"
+        }
+    }
+
+    public var colorTransferDisplayName: String? {
+        switch colorTransfer?.lowercased() {
+        case "smpte2084": return "PQ"
+        case "arib-std-b67": return "HLG"
+        default: return nil
+        }
+    }
+
+    public var colorPrimariesDisplayName: String? {
+        switch colorPrimaries?.lowercased() {
+        case "bt2020": return "BT.2020"
+        case "smpte432": return "Display P3"
+        case "smpte431": return "DCI-P3"
+        case "bt709": return "BT.709"
+        default: return nil
+        }
+    }
+
+    public var hdrStatusFullText: String? {
+        guard hdrFormat != .sdr, let label = hdrDisplayLabel else { return nil }
+        var parts = [label]
+        let hasLuminance = hdrMetadata?.hasLuminanceInfo == true
+
+        if let cll = hdrMetadata?.maxContentLightLevel, cll > 0 {
+            parts.append("Peak \(cll) nits")
+            if let fall = hdrMetadata?.maxFrameAverageLightLevel, fall > 0 {
+                parts.append("Avg \(fall) nits")
+            } else if let mdl = hdrMetadata?.masteringDisplayMaxLuminance, mdl > 0 {
+                let mdlInt = Int(mdl.rounded())
+                if mdlInt != cll {
+                    parts.append("Master \(mdlInt) nits")
+                }
+            }
+        } else if let mdl = hdrMetadata?.masteringDisplayMaxLuminance, mdl > 0 {
+            parts.append("Master \(Int(mdl.rounded())) nits")
+            if let fall = hdrMetadata?.maxFrameAverageLightLevel, fall > 0 {
+                parts.append("Avg \(fall) nits")
+            }
+        } else if let fall = hdrMetadata?.maxFrameAverageLightLevel, fall > 0 {
+            parts.append("Avg \(fall) nits")
+        }
+
+        if !hasLuminance && hdrFormat != .hlg, let transfer = colorTransferDisplayName {
+            parts.append(transfer)
+        }
+        if let primaries = colorPrimariesDisplayName {
+            parts.append(primaries)
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    public var hdrStatusCompactText: String? {
+        guard hdrFormat != .sdr, let label = hdrDisplayLabel else { return nil }
+        if let peak = hdrMetadata?.peakBrightnessNits {
+            return "\(label) · \(peak) nits"
+        }
+        if let primaries = colorPrimariesDisplayName {
+            return "\(label) · \(primaries)"
+        }
+        return label
+    }
+
+    public var hdrTooltipLines: [String] {
+        guard hdrFormat != .sdr else { return [] }
+        var lines: [String] = []
+        if let label = hdrDisplayLabel {
+            if hdrFormat == .dolbyVision, let dv = dolbyVisionConfiguration {
+                lines.append("HDR: \(label) (Level \(dv.level), Compatibility \(dv.compatibilityID))")
+            } else {
+                lines.append("HDR: \(label)")
+            }
+        }
+        if let cll = hdrMetadata?.maxContentLightLevel, cll > 0 {
+            lines.append("Peak Brightness (MaxCLL): \(cll) nits")
+        }
+        if let fall = hdrMetadata?.maxFrameAverageLightLevel, fall > 0 {
+            lines.append("Max Frame Average (MaxFALL): \(fall) nits")
+        }
+        if let mdlMax = hdrMetadata?.masteringDisplayMaxLuminance, mdlMax > 0 {
+            if let mdlMin = hdrMetadata?.masteringDisplayMinLuminance {
+                let minText = String(format: mdlMin < 0.01 && mdlMin > 0 ? "%.4f" : "%.2f", mdlMin)
+                let maxText = String(format: "%.0f", mdlMax.rounded())
+                lines.append("Mastering Display: \(minText)–\(maxText) nits")
+            } else {
+                lines.append("Mastering Display Peak: \(Int(mdlMax.rounded())) nits")
+            }
+        }
+        if let transfer = colorTransferDisplayName ?? colorTransfer {
+            lines.append("Transfer: \(transfer)")
+        }
+        if let primaries = colorPrimariesDisplayName ?? colorPrimaries {
+            if let space = colorSpace {
+                lines.append("Color: \(primaries) / \(space)")
+            } else {
+                lines.append("Color Primaries: \(primaries)")
+            }
+        }
+        return lines
     }
 
     public var nominalFPS: Double? {
@@ -538,7 +736,7 @@ public struct MediaInfo: Equatable, Sendable {
     public let startTime: CMTime
     public private(set) var duration: CMTime
     public let bitRate: Int64?
-    public let videoStreams: [VideoStreamInfo]
+    public private(set) var videoStreams: [VideoStreamInfo]
     public private(set) var audioStreams: [AudioStreamInfo]
     public let auxiliaryStreams: [AuxiliaryStreamInfo]
     public let chapters: [ChapterInfo]
@@ -595,6 +793,13 @@ public struct MediaInfo: Equatable, Sendable {
               let measured = index.mediaDuration(stream: primary.index, sourceStart: startTime) else { return }
         duration = measured
         audioStreams[0].duration = measured
+    }
+
+    mutating func applyPrimaryVideoHDRMetadata(_ metadata: HDRMetadata, hdrFormat: HDRFormat? = nil) {
+        guard !videoStreams.isEmpty else { return }
+        let current = videoStreams[0]
+        let mergedMetadata = current.hdrMetadata.map { $0.merged(with: metadata) } ?? metadata
+        videoStreams[0] = current.withHDRMetadata(mergedMetadata, hdrFormat: hdrFormat)
     }
 
     func withURL(_ url: URL) -> MediaInfo {
@@ -698,6 +903,24 @@ public struct MediaInfo: Equatable, Sendable {
         }
         if let hdr = v.hdrFormat.badgeText {
             parts.append(hdr)
+        }
+        if v.isVFR {
+            parts.append("VFR")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    public var statusBarSummaryWithoutHDRBadge: String {
+        if isAudioOnly {
+            return statusBarSummary
+        }
+        guard let v = primaryVideo else { return url.lastPathComponent }
+        var parts = [v.displayDimensions, v.displayCodecName]
+        if let fps = v.nominalFPS {
+            parts.append(TimeFormatting.formatFPS(fps))
+        }
+        if let depth = v.bitDepth, depth > 8 {
+            parts.append("\(depth)-bit")
         }
         if v.isVFR {
             parts.append("VFR")

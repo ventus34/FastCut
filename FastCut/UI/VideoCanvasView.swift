@@ -40,11 +40,11 @@ struct VideoCanvasView: View {
                     HStack {
                         HStack(spacing: 6) {
                             Image(systemName: "eye")
-                                .font(.system(size: 10))
+                                .font(.system(size: 11.5))
                             Text(isRemuxingPreview
                                  ? "Preparing Native \(containerName.uppercased()) Preview…"
                                  : "\(containerName.uppercased()) Frame Preview · Stream Copy Ready")
-                                .font(.system(size: 11, weight: .medium))
+                                .font(.system(size: 12.5, weight: .medium))
                             if isLoadingPreviewFrame || isRemuxingPreview {
                                 ProgressView()
                                     .controlSize(.mini)
@@ -71,10 +71,10 @@ struct VideoCanvasView: View {
                     HStack {
                         HStack(spacing: 6) {
                             Image(systemName: "play.tv")
-                                .font(.system(size: 10))
+                                .font(.system(size: 11.5))
                                 .foregroundStyle(.cyan)
                             Text("\(containerName.uppercased()) Continuous Engine · Source Untouched")
-                                .font(.system(size: 11, weight: .medium))
+                                .font(.system(size: 12.5, weight: .medium))
                         }
                         .foregroundStyle(.white.opacity(0.88))
                         .padding(.horizontal, 10)
@@ -98,7 +98,7 @@ struct VideoCanvasView: View {
                 VStack {
                     Spacer()
                     Text(subtitleText)
-                        .font(.system(size: 15, weight: .medium))
+                        .font(.system(size: 17, weight: .medium))
                         .foregroundStyle(.white)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 14)
@@ -178,7 +178,7 @@ struct VideoCanvasView: View {
                 .fill(program.mode == .exportPreview ? Color.cyan : Color(red: 114.0 / 255.0, green: 201.0 / 255.0, blue: 156.0 / 255.0))
                 .frame(width: 6, height: 6)
             Text(text)
-                .font(.system(size: 11, weight: .medium))
+                .font(.system(size: 12.5, weight: .medium))
                 .foregroundStyle(.white.opacity(0.9))
                 .lineLimit(1)
         }

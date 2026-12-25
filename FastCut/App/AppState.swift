@@ -190,6 +190,7 @@ public final class AppState {
     private var toastTask: Task<Void, Never>?
     private var compilationAutoPlayTask: Task<Void, Never>?
     private var isSwitchingCompilationClip: Bool = false
+    private var shouldResumePlaybackAfterScrub: Bool = false
     private var tempPreviewURL: URL?
     private var keyboardMonitor: KeyboardMonitor?
     @ObservationIgnored private nonisolated(unsafe) var windowCloseObserver: NSObjectProtocol?
@@ -648,10 +649,12 @@ public final class AppState {
         detection.reset()
         split.reset()
         cleanupTempPreview()
+        finishInteractiveDragIfNeeded()
         timeline.reset()
         export.resetLastExportedURL()
 
         auditioningSegmentID = nil
+        shouldResumePlaybackAfterScrub = false
         activeAudioStreamIndex = restoredActiveAudioStreamIndex
         isRemuxingPreview = false
         previewMode = .original
@@ -1134,6 +1137,11 @@ public final class AppState {
 
     // MARK: - Transport, Audio & Zoom
 
+    public func beginScrub(resumeIfPlaying: Bool = true) {
+        shouldResumePlaybackAfterScrub = resumeIfPlaying && playbackController.isPlaying && !playbackController.isPreviewOnly
+        playbackController.pause()
+    }
+
     public func scrub(to time: CMTime, coalescing: Bool = false) {
         playbackController.pause()
         playbackController.seek(to: time, exact: true, coalescing: coalescing)
@@ -1144,6 +1152,15 @@ public final class AppState {
 
     public func finishScrub() {
         playbackController.finishPendingScrub()
+        let shouldResume = shouldResumePlaybackAfterScrub
+        shouldResumePlaybackAfterScrub = false
+        if shouldResume {
+            let atEnd = duration.isValidNumeric && duration > .zero
+                && CMTimeCompare(currentTime, CMTimeSubtract(duration, CMTime(value: 50, timescale: 1000))) >= 0
+            if !atEnd {
+                playbackController.play()
+            }
+        }
     }
 
     public func setPreviewMode(_ mode: PlaybackPreviewMode) {
@@ -1362,7 +1379,8 @@ public final class AppState {
             viewportWidth: viewportWidth,
             url: sourceURL,
             duration: totalDur,
-            audioStreamIndex: mediaInfo.flatMap { resolvedActiveAudioStreamIndex(in: $0) }
+            audioStreamIndex: mediaInfo.flatMap { resolvedActiveAudioStreamIndex(in: $0) },
+            scrollOffsetX: scrollOffsetX
         )
     }
 
@@ -1503,6 +1521,26 @@ public final class AppState {
         history.record(previousSession: previousSession, actionDescription: actionDescription)
         persistCurrentSession()
         refreshActiveExportPlan()
+    }
+
+    public func finishInteractiveDragIfNeeded() {
+        guard let mode = timeline.activeDragMode else {
+            timeline.dragStartSession = nil
+            return
+        }
+        let prev = timeline.dragStartSession
+        timeline.activeDragMode = nil
+        timeline.dragStartSession = nil
+        finishScrub()
+        guard let prev else { return }
+        switch mode {
+        case .markA, .markB:
+            persistCurrentSession()
+        case .segmentStart, .segmentEnd:
+            commitInteractiveEdit(previousSession: prev, actionDescription: "Trim boundary")
+        case .scrub:
+            break
+        }
     }
 
     public func moveSegmentOrder(id: UUID, by delta: Int) {
@@ -2045,8 +2083,9 @@ public final class AppState {
         }
 
         var trimError: String? = nil
+        let range = currentSession.sourceRange
         if preset.operation != .remuxOnly && (preset.trimStartSeconds > 0 || preset.trimEndSeconds > 0) {
-            let totalSec = info.duration.seconds
+            let totalSec = range.duration.seconds
             let trimTotal = preset.trimStartSeconds + preset.trimEndSeconds
             if trimTotal >= totalSec - 0.05 {
                 trimError = String(
@@ -2076,12 +2115,13 @@ public final class AppState {
         currentSession.rotationDeltaDegrees = preset.rotationDeltaDegrees
 
         if preset.operation != .remuxOnly && (preset.trimStartSeconds > 0 || preset.trimEndSeconds > 0) {
-            let totalSec = info.duration.seconds
             if preset.trimStartSeconds > 0 {
-                _ = currentSession.trimStart(to: CMTime(seconds: preset.trimStartSeconds, preferredTimescale: 60_000))
+                let startTarget = CMTimeAdd(range.start, CMTime(seconds: preset.trimStartSeconds, preferredTimescale: 60_000))
+                _ = currentSession.trimStart(to: startTarget)
             }
             if preset.trimEndSeconds > 0 {
-                _ = currentSession.trimEnd(to: CMTime(seconds: totalSec - preset.trimEndSeconds, preferredTimescale: 60_000))
+                let endTarget = CMTimeSubtract(range.end, CMTime(seconds: preset.trimEndSeconds, preferredTimescale: 60_000))
+                _ = currentSession.trimEnd(to: endTarget)
             }
         }
 
@@ -2941,7 +2981,10 @@ public final class AppState {
         remuxTask?.cancel()
         coverArtTask?.cancel()
         audioPacketTask?.cancel()
+        toastTask?.cancel()
+        toastTask = nil
         compilationAutoPlayTask?.cancel()
+        finishInteractiveDragIfNeeded()
         compilation.shutdown()
         coverArtImage = nil
         detection.reset()

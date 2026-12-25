@@ -14,6 +14,7 @@ public final class ExportCoordinator {
         public let mediaInfo: MediaInfo
         public let keyframeIndex: KeyframeIndex?
         public let sourceRange: CMTimeRange
+        public let segmentFilenameTemplate: String?
         let onQueued: @MainActor @Sendable (String) -> Void
     }
 
@@ -236,6 +237,7 @@ public final class ExportCoordinator {
             onError(plan.blockingIssues.first?.message ?? "Export plan is blocked.")
             return
         }
+        let resolvedTemplate = segmentFilenameTemplateOverride ?? settings?.segmentFileTemplate
         if plan.impact.requiresQuickExportConfirmation {
             pendingQuickExport = PendingQuickExport(
                 plan: plan,
@@ -243,6 +245,7 @@ public final class ExportCoordinator {
                 mediaInfo: mediaInfo,
                 keyframeIndex: keyframeIndex,
                 sourceRange: session.sourceRange,
+                segmentFilenameTemplate: resolvedTemplate,
                 onQueued: onQueued
             )
             return
@@ -253,7 +256,7 @@ public final class ExportCoordinator {
             keyframeIndex: keyframeIndex,
             sourceRange: session.sourceRange,
             session: session,
-            segmentFilenameTemplate: segmentFilenameTemplateOverride ?? settings?.segmentFileTemplate,
+            segmentFilenameTemplate: resolvedTemplate,
             protectExistingDestination: true
         )
         onQueued("Queued quick export: \(plan.outputURL.lastPathComponent)")
@@ -268,7 +271,7 @@ public final class ExportCoordinator {
             keyframeIndex: pending.keyframeIndex,
             sourceRange: pending.sourceRange,
             session: pending.session,
-            segmentFilenameTemplate: segmentFilenameTemplateOverride,
+            segmentFilenameTemplate: pending.segmentFilenameTemplate,
             protectExistingDestination: true
         )
         pending.onQueued("Queued quick export: \(pending.plan.outputURL.lastPathComponent)")

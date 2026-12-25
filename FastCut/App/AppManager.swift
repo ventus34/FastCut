@@ -19,6 +19,7 @@ public final class AppManager {
     }
 
     private var windowRefs: [WeakWindowRef] = []
+    private var pendingOpenURLs: [URL] = []
 
     public init(
         settings: AppSettings? = nil,
@@ -71,6 +72,7 @@ public final class AppManager {
         )
         pruneWindows()
         windowRefs.append(WeakWindowRef(state))
+        flushPendingOpenURLsIfNeeded(to: state)
         return state
     }
 
@@ -79,11 +81,43 @@ public final class AppManager {
         if !windowRefs.contains(where: { $0.state === state }) {
             windowRefs.append(WeakWindowRef(state))
         }
+        flushPendingOpenURLsIfNeeded(to: state)
+    }
+
+    public func handleOpenURLs(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        if let target = activeWindowState {
+            deliverOpenURLs(urls, to: target)
+        } else {
+            pendingOpenURLs.append(contentsOf: urls)
+        }
+    }
+
+    private func deliverOpenURLs(_ urls: [URL], to target: AppState) {
+        if urls.count >= 2 {
+            target.pendingMultiFileURLs = urls
+        } else if let first = urls.first {
+            if first.pathExtension.lowercased() == "fastcut" {
+                _ = target.openProject(url: first)
+            } else {
+                target.openVideo(url: first)
+            }
+        }
+    }
+
+    private func flushPendingOpenURLsIfNeeded(to state: AppState) {
+        guard !pendingOpenURLs.isEmpty else { return }
+        let queued = pendingOpenURLs
+        pendingOpenURLs.removeAll()
+        Task { @MainActor [weak self, weak state] in
+            guard let self, let state else { return }
+            self.deliverOpenURLs(queued, to: state)
+        }
     }
 
     public var activeWindowState: AppState? {
         pruneWindows()
-        if let keyWindow = NSApp.keyWindow,
+        if let keyWindow = NSApp?.keyWindow,
            let matched = windowRefs.compactMap(\.state).first(where: { $0.attachedWindow === keyWindow }) {
             return matched
         }

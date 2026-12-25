@@ -14,11 +14,11 @@ struct SegmentListPopoverView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("Kept Segments")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 14.5, weight: .semibold))
                 Spacer()
                 if let session = appState.session, session.hasCustomOrder {
                     Text("Custom order")
-                        .font(.system(size: 10, weight: .medium))
+                        .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(.cyan)
                 }
             }
@@ -33,9 +33,10 @@ struct SegmentListPopoverView: View {
                                     appState.scrub(to: seg.start)
                                 } label: {
                                     Text("#\(index + 1)")
-                                        .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                                        .font(.system(size: 12, weight: .semibold).monospacedDigit())
                                         .foregroundStyle(.secondary)
-                                        .frame(width: 24, alignment: .leading)
+                                        .frame(width: 28, height: 28, alignment: .leading)
+                                        .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
                                 .help("Jump to segment start")
@@ -49,13 +50,13 @@ struct SegmentListPopoverView: View {
                                         )
                                     )
                                     .textFieldStyle(.roundedBorder)
-                                    .font(.system(size: 11))
+                                    .font(.system(size: 12.5))
                                     .onSubmit {
                                         appState.setSegmentLabel(model.editingLabels[seg.id] ?? seg.label, for: seg.id)
                                     }
 
                                     Text("\(TimeFormatting.formatTimecode(seg.start)) → \(TimeFormatting.formatTimecode(seg.end)) (\(TimeFormatting.formatTimecode(seg.duration)))")
-                                        .font(.system(size: 10).monospacedDigit())
+                                        .font(.system(size: 11.5).monospacedDigit())
                                         .foregroundStyle(.secondary)
                                 }
 
@@ -63,7 +64,9 @@ struct SegmentListPopoverView: View {
                                     appState.moveSegmentOrder(id: seg.id, by: -1)
                                 } label: {
                                     Image(systemName: "chevron.up")
-                                        .font(.system(size: 10))
+                                        .font(.system(size: 11.5))
+                                        .frame(width: 24, height: 24)
+                                        .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.borderless)
                                 .disabled(index == 0)
@@ -73,7 +76,9 @@ struct SegmentListPopoverView: View {
                                     appState.moveSegmentOrder(id: seg.id, by: 1)
                                 } label: {
                                     Image(systemName: "chevron.down")
-                                        .font(.system(size: 10))
+                                        .font(.system(size: 11.5))
+                                        .frame(width: 24, height: 24)
+                                        .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.borderless)
                                 .disabled(index == ordered.count - 1)
@@ -83,18 +88,20 @@ struct SegmentListPopoverView: View {
                                     appState.removeSegment(id: seg.id)
                                 } label: {
                                     Image(systemName: "trash")
-                                        .font(.system(size: 10))
+                                        .font(.system(size: 11.5))
                                         .foregroundStyle(.red.opacity(0.8))
+                                        .frame(width: 24, height: 24)
+                                        .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.borderless)
                                 .help("Remove segment")
                             }
-                            .padding(6)
+                            .padding(7)
                             .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
                         }
                     }
                 }
-                .frame(maxHeight: 260)
+                .frame(maxHeight: 280)
 
                 HStack {
                     Button("Copy YT Chapters") {
@@ -105,7 +112,7 @@ struct SegmentListPopoverView: View {
                         }
                         appState.copyYouTubeChapters()
                     }
-                    .font(.system(size: 11))
+                    .font(.system(size: 12.5))
 
                     Spacer()
 
@@ -116,18 +123,18 @@ struct SegmentListPopoverView: View {
                             }
                         }
                     }
-                    .font(.system(size: 11))
+                    .font(.system(size: 12.5))
                     .disabled(model.editingLabels.isEmpty)
                 }
             } else {
                 Text("No kept segments remaining.")
-                    .font(.system(size: 12))
+                    .font(.system(size: 13.5))
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 12)
             }
         }
         .padding(14)
-        .frame(width: 390)
+        .frame(width: 430)
         .preferredColorScheme(.dark)
     }
 }

@@ -50,6 +50,29 @@ public final class MediaProbe: Sendable {
 
         let output = try await runner.run(executableURL: binary, arguments: args, timeout: 60)
         var info = try Self.parse(jsonData: output.stdout, url: url)
+        if let primary = info.primaryVideo,
+           primary.hdrFormat != .sdr,
+           primary.hdrMetadata?.hasLuminanceInfo != true {
+            let frameArgs = [
+                "-v", "error",
+                "-select_streams", "v:0",
+                "-read_intervals", "%+#1",
+                "-show_frames",
+                "-show_entries", "frame=side_data_list",
+                "-print_format", "json",
+                url.path
+            ]
+            if let frameOutput = try? await runner.run(executableURL: binary, arguments: frameArgs, timeout: 10) {
+                let parsed = Self.parseFirstFrameHDRSideData(jsonData: frameOutput.stdout)
+                let resolvedFormat: HDRFormat? = (parsed.hasDolbyVision && primary.hdrFormat != .dolbyVision) ? .dolbyVision : nil
+                if let meta = parsed.hdrMetadata {
+                    info.applyPrimaryVideoHDRMetadata(meta, hdrFormat: resolvedFormat)
+                } else if let resolvedFormat {
+                    info.applyPrimaryVideoHDRMetadata(HDRMetadata(), hdrFormat: resolvedFormat)
+                }
+            }
+            try Task.checkCancellation()
+        }
         if info.needsPacketDuration || (includeAudioPackets ?? info.isAudioOnly) {
             // Metadata and editing remain available if packet timestamps cannot be read.
             // A trimmed Stream Copy export will require a verified packet scan before writing.
@@ -300,6 +323,7 @@ public final class MediaProbe: Sendable {
             colorTransfer: raw.colorTransfer,
             sideDataList: raw.sideDataList
         )
+        let hdrMetadata = parseHDRMetadata(from: raw.sideDataList)
         let rotation = inferRotation(sideDataList: raw.sideDataList, tags: raw.tags)
         let isVFR = inferIsVFR(rFrameRate: rFrame, avgFrameRate: avgFrame)
 
@@ -325,6 +349,7 @@ public final class MediaProbe: Sendable {
             colorPrimaries: raw.colorPrimaries,
             colorRange: raw.colorRange,
             hdrFormat: hdrFormat,
+            hdrMetadata: hdrMetadata,
             dolbyVisionConfiguration: raw.sideDataList?.compactMap(\.dolbyVisionConfiguration).first,
             ambientViewingEnvironment: raw.sideDataList?.compactMap(\.ambientViewingEnvironment).first,
             rotationDegrees: rotation,
@@ -404,6 +429,70 @@ public final class MediaProbe: Sendable {
         default:
             return .sdr
         }
+    }
+
+    public static func parseFirstFrameHDRSideData(jsonData: Data) -> (hdrMetadata: HDRMetadata?, hasDolbyVision: Bool) {
+        guard let decoded = try? JSONDecoder().decode(RawFrameSideDataOutput.self, from: jsonData),
+              let sideDataList = decoded.frames?.first?.sideDataList else {
+            return (nil, false)
+        }
+        let hasDolbyVision = sideDataList.contains { item in
+            let typeLower = (item.sideDataType ?? "").lowercased()
+            return typeLower.contains("dovi") || typeLower.contains("dolby vision")
+        }
+        return (parseHDRMetadata(from: sideDataList), hasDolbyVision)
+    }
+
+    private static func parseHDRMetadata(from sideDataList: [RawSideData]?) -> HDRMetadata? {
+        guard let sideDataList, !sideDataList.isEmpty else { return nil }
+        var maxCLL: Int?
+        var maxFALL: Int?
+        var mdlMax: Double?
+        var mdlMin: Double?
+        var isHDR10Plus = false
+
+        for item in sideDataList {
+            let typeLower = (item.sideDataType ?? "").lowercased()
+            if typeLower.contains("content light level") {
+                if let cll = item.maxContent, cll > 0 {
+                    maxCLL = cll
+                }
+                if let fall = item.maxAverage, fall > 0 {
+                    maxFALL = fall
+                }
+            } else if typeLower.contains("mastering display") {
+                if let rawMax = item.maxLuminance,
+                   let parsed = parseLuminanceValue(rawMax),
+                   parsed > 0 {
+                    mdlMax = parsed
+                }
+                if let rawMin = item.minLuminance,
+                   let parsed = parseLuminanceValue(rawMin),
+                   parsed >= 0 {
+                    mdlMin = parsed
+                }
+            } else if typeLower.contains("hdr10+") || typeLower.contains("smpte2094-40") {
+                isHDR10Plus = true
+            }
+        }
+
+        let meta = HDRMetadata(
+            maxContentLightLevel: maxCLL,
+            maxFrameAverageLightLevel: maxFALL,
+            masteringDisplayMaxLuminance: mdlMax,
+            masteringDisplayMinLuminance: mdlMin,
+            isHDR10Plus: isHDR10Plus
+        )
+        return (meta.hasLuminanceInfo || meta.isHDR10Plus) ? meta : nil
+    }
+
+    private static func parseLuminanceValue(_ raw: String) -> Double? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let rational = Rational(parsing: trimmed), rational.denominator != 0 {
+            return rational.doubleValue
+        }
+        return Double(trimmed)
     }
 
     private static func inferRotation(sideDataList: [RawSideData]?, tags: RawTags?) -> Int {
@@ -590,21 +679,45 @@ private struct RawTags: Decodable {
     }
 }
 
+private struct RawFrameSideDataOutput: Decodable {
+    struct Frame: Decodable {
+        let sideDataList: [RawSideData]?
+
+        enum CodingKeys: String, CodingKey {
+            case sideDataList = "side_data_list"
+        }
+    }
+
+    let frames: [Frame]?
+}
+
 private struct RawSideData: Decodable {
     let sideDataType: String?
     let rotation: Int?
+    let maxContent: Int?
+    let maxAverage: Int?
+    let maxLuminance: String?
+    let minLuminance: String?
     let dolbyVisionConfiguration: DolbyVisionConfiguration?
     let ambientViewingEnvironment: AmbientViewingEnvironment?
 
     enum CodingKeys: String, CodingKey {
         case sideDataType = "side_data_type"
         case rotation
+        case maxContent = "max_content"
+        case maxAverage = "max_average"
+        case maxLuminance = "max_luminance"
+        case minLuminance = "min_luminance"
     }
 
     init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
         sideDataType = try fields.decodeIfPresent(String.self, forKey: .sideDataType)
         rotation = try fields.decodeIfPresent(Int.self, forKey: .rotation)
+        maxContent = try fields.decodeIfPresent(Int.self, forKey: .maxContent)
+        maxAverage = try fields.decodeIfPresent(Int.self, forKey: .maxAverage)
+        maxLuminance = try fields.decodeIfPresent(String.self, forKey: .maxLuminance)
+        minLuminance = try fields.decodeIfPresent(String.self, forKey: .minLuminance)
 
         switch sideDataType?.lowercased() {
         case "dovi configuration record", "dolby vision configuration record":

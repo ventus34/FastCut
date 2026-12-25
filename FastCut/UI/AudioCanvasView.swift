@@ -1,8 +1,14 @@
 import CoreMedia
 import SwiftUI
 
+@MainActor
+private final class AudioCanvasScrubModel: ObservableObject {
+    var isScrubbingWaveform = false
+}
+
 struct AudioCanvasView: View {
     let appState: AppState
+    @StateObject private var scrubModel = AudioCanvasScrubModel()
 
     private let keptColor = Color(red: 62.0 / 255.0, green: 109.0 / 255.0, blue: 88.0 / 255.0)
     private let removedColor = Color(red: 118.0 / 255.0, green: 59.0 / 255.0, blue: 65.0 / 255.0)
@@ -266,11 +272,18 @@ struct AudioCanvasView: View {
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
+                        if !scrubModel.isScrubbingWaveform {
+                            scrubModel.isScrubbingWaveform = true
+                            appState.beginScrub(resumeIfPlaying: true)
+                        }
                         let fraction = max(0.0, min(1.0, Double(value.location.x / width)))
                         let targetSec = startOffset + fraction * totalSeconds
                         appState.scrub(to: CMTime(seconds: targetSec, preferredTimescale: 60_000), coalescing: true)
                     }
-                    .onEnded { _ in appState.finishScrub() }
+                    .onEnded { _ in
+                        scrubModel.isScrubbingWaveform = false
+                        appState.finishScrub()
+                    }
             )
         }
         .frame(maxWidth: 960, minHeight: 150, maxHeight: 210)

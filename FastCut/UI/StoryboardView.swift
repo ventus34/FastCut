@@ -22,28 +22,28 @@ struct StoryboardView: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 10) {
                     Image(systemName: "rectangle.grid.2x2")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(.cyan)
                     Text("Storyboard · \(ordered.count) Segment(s)")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 12.5, weight: .semibold))
 
                     if session.hasCustomOrder {
                         Text("Custom Order")
-                            .font(.system(size: 9, weight: .semibold))
+                            .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(.cyan)
-                            .padding(.horizontal, 6)
+                            .padding(.horizontal, 7)
                             .padding(.vertical, 2)
                             .background(Color.cyan.opacity(0.15), in: Capsule())
 
                         Button("Reset Order") {
                             appState.resetSegmentOrder()
                         }
-                        .font(.system(size: 10))
-                        .controlSize(.mini)
+                        .font(.system(size: 11.5))
+                        .controlSize(.small)
                     }
 
                     Text("Drag or ⌘[ / ⌘] to reorder · ←/→ select · Space audition · Del remove")
-                        .font(.system(size: 10))
+                        .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
 
@@ -53,7 +53,9 @@ struct StoryboardView: View {
                         model.isGridExpanded.toggle()
                     } label: {
                         Image(systemName: model.isGridExpanded ? "rectangle.split.3x1" : "square.grid.2x2")
-                            .font(.system(size: 11))
+                            .font(.system(size: 12.5))
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)
                     .help(model.isGridExpanded ? "Collapse to strip" : "Expand to grid")
@@ -62,7 +64,9 @@ struct StoryboardView: View {
                         appState.isShowingStoryboard = false
                     } label: {
                         Image(systemName: "xmark")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)
                     .help("Hide Storyboard (⌘B)")
@@ -71,14 +75,14 @@ struct StoryboardView: View {
 
                 if ordered.isEmpty {
                     Text("No kept segments remaining.")
-                        .font(.system(size: 11))
+                        .font(.system(size: 12.5))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 12)
                 } else if model.isGridExpanded {
                     ScrollView {
                         LazyVGrid(
-                            columns: [GridItem(.adaptive(minimum: 175, maximum: 210), spacing: 10)],
+                            columns: [GridItem(.adaptive(minimum: 196, maximum: 230), spacing: 10)],
                             spacing: 10
                         ) {
                             ForEach(Array(ordered.enumerated()), id: \.element.id) { index, seg in
@@ -88,7 +92,7 @@ struct StoryboardView: View {
                         .padding(.horizontal, 16)
                         .padding(.vertical, 4)
                     }
-                    .frame(height: 220)
+                    .frame(height: 250)
                 } else {
                     ScrollView(.horizontal, showsIndicators: true) {
                         LazyHStack(spacing: 10) {
@@ -99,7 +103,7 @@ struct StoryboardView: View {
                         .padding(.horizontal, 16)
                         .padding(.vertical, 4)
                     }
-                    .frame(height: 158)
+                    .frame(height: 184)
                 }
             }
             .padding(.top, 8)
@@ -185,24 +189,24 @@ struct StoryboardView: View {
                             }
                     }
                 }
-                .frame(width: 164, height: 82)
+                .frame(width: 184, height: 96)
                 .clipped()
                 .clipShape(RoundedRectangle(cornerRadius: 5))
 
                 HStack {
                     Text("#\(index + 1)")
-                        .font(.system(size: 10, weight: .bold).monospacedDigit())
+                        .font(.system(size: 11.5, weight: .bold).monospacedDigit())
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 5)
+                        .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(Color.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 4))
 
                     Spacer()
 
                     Text(TimeFormatting.formatTimecode(seg.duration))
-                        .font(.system(size: 9, weight: .medium).monospacedDigit())
+                        .font(.system(size: 11, weight: .medium).monospacedDigit())
                         .foregroundStyle(.white.opacity(0.92))
-                        .padding(.horizontal, 5)
+                        .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(Color.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 4))
                 }
@@ -216,10 +220,11 @@ struct StoryboardView: View {
                             appState.auditionSegment(id: seg.id)
                         } label: {
                             Image(systemName: isAuditioning ? "stop.fill" : "play.fill")
-                                .font(.system(size: 9, weight: .bold))
+                                .font(.system(size: 11, weight: .bold))
                                 .foregroundStyle(.white)
-                                .frame(width: 22, height: 22)
-                                .background(Color.black.opacity(0.75), in: Circle())
+                                .frame(width: 28, height: 28)
+                                .background(Color.black.opacity(0.78), in: Circle())
+                                .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
                         .disabled(appState.playbackController.isPreviewOnly)
@@ -238,7 +243,7 @@ struct StoryboardView: View {
                     )
                 )
                 .textFieldStyle(.roundedBorder)
-                .font(.system(size: 10))
+                .font(.system(size: 12))
                 .focused($focusedLabelID, equals: seg.id)
                 .onSubmit {
                     let draft = model.editingLabels.removeValue(forKey: seg.id) ?? seg.label
@@ -247,20 +252,22 @@ struct StoryboardView: View {
                 }
             }
 
-            HStack(spacing: 4) {
+            HStack(spacing: 2) {
                 Text("\(TimeFormatting.formatTimecode(seg.start)) → \(TimeFormatting.formatTimecode(seg.end))")
-                    .font(.system(size: 9).monospacedDigit())
+                    .font(.system(size: 10.5).monospacedDigit())
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.tail)
 
-                Spacer()
+                Spacer(minLength: 2)
 
                 Button {
                     appState.moveSegmentOrder(id: seg.id, by: -1)
                 } label: {
                     Image(systemName: "chevron.left")
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold))
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
                 .disabled(index == 0)
@@ -270,7 +277,9 @@ struct StoryboardView: View {
                     appState.moveSegmentOrder(id: seg.id, by: 1)
                 } label: {
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold))
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
                 .disabled(index >= total - 1)
@@ -280,15 +289,17 @@ struct StoryboardView: View {
                     appState.removeSegment(id: seg.id)
                 } label: {
                     Image(systemName: "trash")
-                        .font(.system(size: 9))
+                        .font(.system(size: 11))
                         .foregroundStyle(.red.opacity(0.85))
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
                 .help("Remove segment")
             }
         }
-        .padding(7)
-        .frame(width: 178)
+        .padding(8)
+        .frame(width: 200)
         .background(
             isSelected ? Color.cyan.opacity(0.14) : Color.white.opacity(0.05),
             in: RoundedRectangle(cornerRadius: 7)

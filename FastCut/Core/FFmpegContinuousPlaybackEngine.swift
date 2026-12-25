@@ -75,27 +75,18 @@ public final class FFmpegContinuousPlaybackEngine: PlaybackBackend {
     private var audioRendererDetached = false
     private var audioReadyGeneration: Int?
 
-    private static func makeAudioRendererIfAvailable() -> AVSampleBufferAudioRenderer? {
-        let candidate = AVSampleBufferAudioRenderer()
-        guard unsafeBitCast(candidate, to: UnsafeRawPointer?.self) != nil else { return nil }
-        return candidate
-    }
-
     public init(
         ffmpegURLProvider: @escaping @Sendable () -> URL? = { ToolLocator.locate("ffmpeg") },
         decodeTimeout: TimeInterval = 30
     ) {
         self.ffmpegURLProvider = ffmpegURLProvider
         self.decodeTimeout = max(0.1, decodeTimeout)
-        self.audioRenderer = Self.makeAudioRendererIfAvailable()
+        let renderer = AVSampleBufferAudioRenderer()
+        self.audioRenderer = renderer
         displayLayer.videoGravity = .resizeAspect
         synchronizer.addRenderer(displayLayer.sampleBufferRenderer)
-        if let audioRenderer {
-            audioRenderer.audioTimePitchAlgorithm = .timeDomain
-            synchronizer.addRenderer(audioRenderer)
-        } else {
-            audioRendererDetached = true
-        }
+        renderer.audioTimePitchAlgorithm = .timeDomain
+        synchronizer.addRenderer(renderer)
         synchronizer.rate = 0.0
         installTimeObserver()
     }

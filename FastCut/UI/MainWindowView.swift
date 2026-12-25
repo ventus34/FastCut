@@ -183,11 +183,11 @@ struct MainWindowView: View {
                     if let banner = appState.projectWarningBanner {
                         HStack(spacing: 8) {
                             Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.system(size: 11))
+                                .font(.system(size: 12.5))
                                 .foregroundStyle(.orange)
                             Text(banner)
-                                .font(.system(size: 11))
-                                .foregroundStyle(.white.opacity(0.9))
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(.white.opacity(0.92))
                                 .lineLimit(2)
                             Spacer()
                             Button("Dismiss") {
@@ -196,7 +196,7 @@ struct MainWindowView: View {
                             .controlSize(.small)
                         }
                         .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
+                        .padding(.vertical, 7)
                         .background(Color.orange.opacity(0.16))
                     }
 
@@ -234,23 +234,30 @@ struct MainWindowView: View {
                     }
                     .background(deckBackground)
                 }
+                .coordinateSpace(name: "editorArea")
+                .overlay(alignment: .topLeading) {
+                    TimelineHoverPreviewPopup(
+                        timeline: appState.timeline,
+                        isAudioOnly: appState.mediaInfo?.isAudioOnly == true
+                    )
+                }
             }
         }
     }
 
     private var emptyState: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 14) {
             Image(systemName: "waveform.and.film")
-                .font(.system(size: 38, weight: .light))
+                .font(.system(size: 44, weight: .light))
                 .foregroundStyle(.white.opacity(0.35))
 
             Text("Drop video, audio, or a folder here or press ⌘O to open")
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(.white.opacity(0.75))
+                .font(.system(size: 17, weight: .medium))
+                .foregroundStyle(.white.opacity(0.8))
 
             Text("Lossless Stream Copy & Audio Conversion · MP4, MOV, MKV, WebM, TS, MP3, M4A, FLAC, WAV, OGG, Opus, AIFF")
-                .font(.system(size: 12))
-                .foregroundStyle(.white.opacity(0.45))
+                .font(.system(size: 13.5))
+                .foregroundStyle(.white.opacity(0.5))
 
             HStack(spacing: 10) {
                 Button("Open Media…") {
@@ -285,50 +292,54 @@ struct MainWindowView: View {
     private var recentSessionsList: some View {
         let recent = Array(appManager.recentSessions.prefix(5))
         if !recent.isEmpty {
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 6) {
                 Text("Recent Sessions")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.5))
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.55))
 
                 ForEach(recent) { saved in
                     HStack(spacing: 8) {
                         Button {
                             appState.resumeSavedSession(saved)
                         } label: {
-                            HStack(spacing: 6) {
+                            HStack(spacing: 7) {
                                 Image(systemName: "clock.arrow.circlepath")
-                                    .font(.system(size: 10))
+                                    .font(.system(size: 12))
                                     .foregroundStyle(.white.opacity(0.55))
                                 Text(saved.sourceURL.lastPathComponent)
-                                    .font(.system(size: 11, weight: .medium))
+                                    .font(.system(size: 12.5, weight: .medium))
                                     .lineLimit(1)
                                     .truncationMode(.middle)
                                 Text("· \(saved.segments.count) seg")
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(.white.opacity(0.5))
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.white.opacity(0.52))
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .help(saved.sourcePath)
 
-                        Spacer()
+                        Spacer(minLength: 4)
 
                         Button {
                             appManager.removeRecentSession(path: saved.sourcePath)
                         } label: {
                             Image(systemName: "xmark")
-                                .font(.system(size: 9))
-                                .foregroundStyle(.white.opacity(0.45))
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.white.opacity(0.5))
+                                .frame(width: 24, height: 24)
+                                .contentShape(Circle())
                         }
                         .buttonStyle(.borderless)
                         .help("Remove from recent sessions")
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 5))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
                 }
             }
-            .frame(width: 340)
+            .frame(width: 390)
             .padding(.top, 8)
         }
     }
@@ -352,7 +363,9 @@ struct MainWindowView: View {
                         appState.dismissResumePrompt()
                     } label: {
                         Image(systemName: "xmark")
-                            .font(.system(size: 10))
+                            .font(.system(size: 11))
+                            .frame(width: 24, height: 24)
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.borderless)
                     .help("Dismiss saved session")
@@ -363,7 +376,7 @@ struct MainWindowView: View {
         case .sourceModified(let saved):
             HStack(spacing: 8) {
                 Text("Source modified since last session: \(saved.sourceURL.lastPathComponent)")
-                    .font(.system(size: 11))
+                    .font(.system(size: 12.5))
                     .foregroundStyle(.orange)
                 Button("Resume Anyway") {
                     appState.resumeLastSession()
@@ -379,8 +392,8 @@ struct MainWindowView: View {
         case .sourceMissing(let saved):
             HStack(spacing: 8) {
                 Text("Last file unavailable: \(saved.sourceURL.lastPathComponent)")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.white.opacity(0.45))
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.white.opacity(0.5))
                 Button("Dismiss") {
                     appState.dismissResumePrompt()
                 }
@@ -394,13 +407,23 @@ struct MainWindowView: View {
     }
 
     private var actionBar: some View {
+        ViewThatFits(in: .horizontal) {
+            actionBarContent(spacing: 8, horizontalPadding: 11)
+            actionBarContent(spacing: 5, horizontalPadding: 8)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+        .padding(.bottom, 14)
+    }
+
+    private func actionBarContent(spacing: CGFloat, horizontalPadding: CGFloat) -> some View {
         let addsToExistingSegments = appState.session.map { $0.hasEdits && !$0.segments.isEmpty } == true
-        return HStack(spacing: 7) {
-            deckButton(title: "[ Start", help: "Trim Start to Playhead ([)") {
+        return HStack(spacing: spacing) {
+            deckButton(title: "[ Start", horizontalPadding: horizontalPadding, help: "Trim Start to Playhead ([)") {
                 appState.trimStartToPlayhead()
             }
 
-            deckButton(title: "End ]", help: "Trim End to Playhead (])") {
+            deckButton(title: "End ]", horizontalPadding: horizontalPadding, help: "Trim End to Playhead (])") {
                 appState.trimEndToPlayhead()
             }
 
@@ -410,20 +433,21 @@ struct MainWindowView: View {
 
             Rectangle()
                 .fill(Color.white.opacity(0.1))
-                .frame(width: 1, height: 18)
+                .frame(width: 1, height: 22)
                 .padding(.horizontal, 1)
 
-            deckButton(title: "A · Start", help: "Mark Selection Start at Playhead (A)") {
+            deckButton(title: "A · Start", horizontalPadding: horizontalPadding, help: "Mark Selection Start at Playhead (A)") {
                 appState.setMarkA()
             }
 
-            deckButton(title: "B · End", help: "Mark Selection End at Playhead (B)") {
+            deckButton(title: "B · End", horizontalPadding: horizontalPadding, help: "Mark Selection End at Playhead (B)") {
                 appState.setMarkB()
             }
 
             deckButton(
                 title: addsToExistingSegments ? "Add Segment" : "Keep Segment",
                 disabled: !appState.canRemoveOrKeep,
+                horizontalPadding: horizontalPadding,
                 help: addsToExistingSegments ? "Add selected range to the output (K)" : "Keep selected range for export (K)"
             ) {
                 appState.keepSelection()
@@ -432,6 +456,7 @@ struct MainWindowView: View {
             deckButton(
                 title: "Remove",
                 disabled: !appState.canRemoveOrKeep,
+                horizontalPadding: horizontalPadding,
                 help: "Remove Selected Range (D / Delete)"
             ) {
                 appState.removeSelection()
@@ -445,7 +470,7 @@ struct MainWindowView: View {
 
             Rectangle()
                 .fill(Color.white.opacity(0.1))
-                .frame(width: 1, height: 18)
+                .frame(width: 1, height: 22)
                 .padding(.horizontal, 1)
 
             deckIconButton(
@@ -464,7 +489,7 @@ struct MainWindowView: View {
                 appState.redo()
             }
 
-            Spacer()
+            Spacer(minLength: 8)
 
             deckToggleIconButton(
                 systemName: "sidebar.left",
@@ -484,7 +509,7 @@ struct MainWindowView: View {
                 }
             }
 
-            toolsMenu
+            toolsMenu(horizontalPadding: horizontalPadding)
 
             HStack(spacing: 4) {
                 deckIconButton(
@@ -521,28 +546,29 @@ struct MainWindowView: View {
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "square.and.arrow.down")
-                        .font(.system(size: 11, weight: .medium))
+                        .font(.system(size: 13, weight: .medium))
                     Text(appState.compilation.isActive ? "Export Compilation" : "Export")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
-                .foregroundStyle(.white.opacity(appState.session != nil ? 0.95 : 0.4))
-                .padding(.horizontal, 14)
-                .frame(height: 28)
+                .foregroundStyle(.white.opacity(appState.session != nil ? 0.96 : 0.4))
+                .padding(.horizontal, 16)
+                .frame(height: 34)
                 .background(
                     exportGreen.opacity(appState.session != nil ? 1.0 : 0.4),
                     in: RoundedRectangle(cornerRadius: 6)
                 )
+                .contentShape(RoundedRectangle(cornerRadius: 6))
             }
             .buttonStyle(.plain)
+            .fixedSize(horizontal: true, vertical: false)
             .disabled(appState.session == nil)
             .help(appState.compilation.isActive ? "Export Compilation (⌘S)" : "Review Export Plan & Export (⌘S) · Quick Export (⇧⌘S)")
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 8)
-        .padding(.bottom, 12)
     }
 
-    private var toolsMenu: some View {
+    private func toolsMenu(horizontalPadding: CGFloat = 11) -> some View {
         let isAudioOnly = appState.mediaInfo?.isAudioOnly == true
         return Menu {
             Button(isAudioOnly ? "Auto-Detect Silence…" : "Auto-Detect Silence / Black / Scenes…") {
@@ -598,17 +624,19 @@ struct MainWindowView: View {
                 appState.importCutList()
             }
         } label: {
-            HStack(spacing: 4) {
+            HStack(spacing: 5) {
                 Image(systemName: "wrench.and.screwdriver")
-                    .font(.system(size: 10, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                 Text("Tools")
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: 13, weight: .medium))
+                    .lineLimit(1)
             }
-            .foregroundStyle(.white.opacity(0.85))
-            .padding(.horizontal, 9)
-            .frame(height: 28)
+            .foregroundStyle(.white.opacity(0.88))
+            .padding(.horizontal, horizontalPadding)
+            .frame(height: 34)
             .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
             .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+            .contentShape(RoundedRectangle(cornerRadius: 6))
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
@@ -618,15 +646,18 @@ struct MainWindowView: View {
     private func deckButton(
         title: String,
         disabled: Bool = false,
+        horizontalPadding: CGFloat = 11,
         help: String,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.white.opacity(disabled ? 0.32 : 0.88))
-                .padding(.horizontal, 9)
-                .frame(height: 28)
+                .font(.system(size: 13, weight: .medium))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .foregroundStyle(.white.opacity(disabled ? 0.32 : 0.9))
+                .padding(.horizontal, horizontalPadding)
+                .frame(height: 34)
                 .background(
                     Color.white.opacity(disabled ? 0.03 : 0.06),
                     in: RoundedRectangle(cornerRadius: 6)
@@ -635,8 +666,10 @@ struct MainWindowView: View {
                     RoundedRectangle(cornerRadius: 6)
                         .strokeBorder(Color.white.opacity(disabled ? 0.06 : 0.14), lineWidth: 1)
                 )
+                .contentShape(RoundedRectangle(cornerRadius: 6))
         }
         .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
         .disabled(disabled)
         .help(help)
     }
@@ -649,9 +682,9 @@ struct MainWindowView: View {
     ) -> some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(isActive ? Color.cyan : .white.opacity(0.85))
-                .frame(width: 28, height: 28)
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(isActive ? Color.cyan : .white.opacity(0.88))
+                .frame(width: 34, height: 34)
                 .background(
                     isActive ? Color.cyan.opacity(0.16) : Color.white.opacity(0.06),
                     in: RoundedRectangle(cornerRadius: 6)
@@ -660,6 +693,7 @@ struct MainWindowView: View {
                     RoundedRectangle(cornerRadius: 6)
                         .strokeBorder(isActive ? Color.cyan.opacity(0.55) : Color.white.opacity(0.14), lineWidth: 1)
                 )
+                .contentShape(RoundedRectangle(cornerRadius: 6))
         }
         .buttonStyle(.plain)
         .help(help)
@@ -673,9 +707,9 @@ struct MainWindowView: View {
     ) -> some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.white.opacity(disabled ? 0.28 : 0.85))
-                .frame(width: 28, height: 28)
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(.white.opacity(disabled ? 0.28 : 0.88))
+                .frame(width: 34, height: 34)
                 .background(
                     Color.white.opacity(disabled ? 0.03 : 0.06),
                     in: RoundedRectangle(cornerRadius: 6)
@@ -684,6 +718,7 @@ struct MainWindowView: View {
                     RoundedRectangle(cornerRadius: 6)
                         .strokeBorder(Color.white.opacity(disabled ? 0.06 : 0.14), lineWidth: 1)
                 )
+                .contentShape(RoundedRectangle(cornerRadius: 6))
         }
         .buttonStyle(.plain)
         .disabled(disabled)
@@ -692,10 +727,10 @@ struct MainWindowView: View {
 
     private func toastPill(_ toast: ToastMessage) -> some View {
         Text(toast.text)
-            .font(.system(size: 12, weight: .medium))
+            .font(.system(size: 13, weight: .medium))
             .foregroundStyle(.white)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 7)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
             .background(
                 Capsule()
                     .fill(toast.isError ? Color.red.opacity(0.86) : Color.black.opacity(0.78))

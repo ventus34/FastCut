@@ -70,6 +70,9 @@ public final class BatchCoordinator {
     }
 
     public func addFiles(urls: [URL]) {
+        planningTask?.cancel()
+        planningTask = nil
+        isPlanning = false
         var existing = Set(sourceURLs.map { $0.standardizedFileURL.path })
         for url in urls {
             let std = url.standardizedFileURL
@@ -82,6 +85,7 @@ public final class BatchCoordinator {
 
     public func clearFiles() {
         planningTask?.cancel()
+        planningTask = nil
         isPlanning = false
         sourceURLs.removeAll()
         plan = nil
@@ -89,6 +93,9 @@ public final class BatchCoordinator {
     }
 
     public func removeFile(at url: URL) {
+        planningTask?.cancel()
+        planningTask = nil
+        isPlanning = false
         let std = url.standardizedFileURL.path
         sourceURLs.removeAll { $0.standardizedFileURL.path == std }
         plan = nil

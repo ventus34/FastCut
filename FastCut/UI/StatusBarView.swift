@@ -12,16 +12,18 @@ struct StatusBarView: View {
         return formatter
     }()
 
+    private let hdrAccent = Color(red: 245.0 / 255.0, green: 196.0 / 255.0, blue: 88.0 / 255.0)
+
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 12) {
             leftInfo
                 .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
             rightInfo
                 .fixedSize()
         }
-        .padding(.horizontal, 12)
-        .frame(height: 30)
+        .padding(.horizontal, 14)
+        .frame(height: 36)
         .background(Color.black.opacity(0.68))
         .overlay(alignment: .top) {
             Rectangle()
@@ -31,15 +33,16 @@ struct StatusBarView: View {
     }
 
     private var leftInfo: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 10) {
             Button {
                 appState.openVideoPicker()
             } label: {
                 Image(systemName: "folder")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.85))
-                    .frame(width: 22, height: 18)
-                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.88))
+                    .frame(width: 28, height: 24)
+                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 5))
+                    .contentShape(RoundedRectangle(cornerRadius: 5))
             }
             .buttonStyle(.plain)
             .help("Open Media (⌘O)")
@@ -50,55 +53,120 @@ struct StatusBarView: View {
                     .help(buildTooltip(for: info))
             } else if appState.isProbing {
                 Text("Analyzing media…")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.white.opacity(0.55))
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.white.opacity(0.6))
             } else if let url = appState.sourceURL {
                 Text(url.lastPathComponent)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.white.opacity(0.65))
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.white.opacity(0.7))
                     .lineLimit(1)
             } else {
                 Text("No media open")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.white.opacity(0.45))
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.white.opacity(0.5))
             }
         }
     }
 
+    @ViewBuilder
     private func responsiveMediaDetails(_ info: MediaInfo) -> some View {
         let sizeText = info.fileSize.flatMap { $0 > 0 ? Self.byteFormatter.string(fromByteCount: $0) : nil }
-        let fullText = [info.statusBarSummary, sizeText].compactMap { $0 }.joined(separator: " · ")
 
-        return ViewThatFits(in: .horizontal) {
-            Text(fullText)
-                .font(.system(size: 11).monospacedDigit())
-                .foregroundStyle(.white.opacity(0.75))
-                .lineLimit(1)
+        if let video = info.primaryVideo, video.hdrFormat != .sdr,
+           let hdrFull = video.hdrStatusFullText,
+           let hdrCompact = video.hdrStatusCompactText {
+            let baseSummary = info.statusBarSummaryWithoutHDRBadge
+            let baseWithSize = [baseSummary, sizeText].compactMap { $0 }.joined(separator: " · ")
 
-            Text(info.statusBarSummary)
-                .font(.system(size: 11).monospacedDigit())
-                .foregroundStyle(.white.opacity(0.75))
-                .lineLimit(1)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    Text(baseWithSize)
+                        .font(.system(size: 12.5).monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.8))
+                        .lineLimit(1)
+                    hdrPill(hdrFull)
+                }
 
-            if let v = info.primaryVideo {
-                Text("\(v.displayDimensions) · \(v.displayCodecName)")
-                    .font(.system(size: 11).monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.75))
+                HStack(spacing: 8) {
+                    Text(baseSummary)
+                        .font(.system(size: 12.5).monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.8))
+                        .lineLimit(1)
+                    hdrPill(hdrFull)
+                }
+
+                HStack(spacing: 8) {
+                    Text(baseSummary)
+                        .font(.system(size: 12.5).monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.8))
+                        .lineLimit(1)
+                    hdrPill(hdrCompact)
+                }
+
+                HStack(spacing: 8) {
+                    Text("\(video.displayDimensions) · \(video.displayCodecName)")
+                        .font(.system(size: 12.5).monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.8))
+                        .lineLimit(1)
+                    hdrPill(hdrCompact)
+                }
+
+                Text("\(video.displayDimensions) · \(video.displayCodecName)")
+                    .font(.system(size: 12.5).monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.8))
                     .lineLimit(1)
             }
+        } else {
+            let fullText = [info.statusBarSummary, sizeText].compactMap { $0 }.joined(separator: " · ")
+
+            ViewThatFits(in: .horizontal) {
+                Text(fullText)
+                    .font(.system(size: 12.5).monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.8))
+                    .lineLimit(1)
+
+                Text(info.statusBarSummary)
+                    .font(.system(size: 12.5).monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.8))
+                    .lineLimit(1)
+
+                if let v = info.primaryVideo {
+                    Text("\(v.displayDimensions) · \(v.displayCodecName)")
+                        .font(.system(size: 12.5).monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.8))
+                        .lineLimit(1)
+                }
+            }
         }
+    }
+
+    private func hdrPill(_ text: String) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: "sun.max.fill")
+                .font(.system(size: 10.5, weight: .semibold))
+            Text(text)
+                .font(.system(size: 12, weight: .medium).monospacedDigit())
+                .lineLimit(1)
+        }
+        .foregroundStyle(hdrAccent)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(hdrAccent.opacity(0.14), in: RoundedRectangle(cornerRadius: 5))
+        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(hdrAccent.opacity(0.32), lineWidth: 1))
+        .fixedSize(horizontal: true, vertical: false)
     }
 
     private var rightInfo: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 10) {
             if !appState.exportQueue.jobs.isEmpty {
                 queueBadge
             }
 
             if let info = appState.mediaInfo {
                 Text(info.audioSummary)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.white.opacity(0.62))
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.white.opacity(0.68))
+                    .lineLimit(1)
             }
 
             streamCopyStatusBadge
@@ -107,10 +175,11 @@ struct StatusBarView: View {
                 appState.isShowingShortcutsSheet = true
             } label: {
                 Text("?")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.75))
-                    .frame(width: 18, height: 18)
-                    .background(Color.white.opacity(0.08), in: Circle())
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .frame(width: 24, height: 24)
+                    .background(Color.white.opacity(0.10), in: Circle())
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .help("Keyboard Shortcuts (?)")
@@ -149,28 +218,31 @@ struct StatusBarView: View {
 
         let badgeColor: Color = activeCount > 0
             ? Color.cyan
-            : (attentionCount > 0 ? Color.orange : .white.opacity(0.8))
+            : (attentionCount > 0 ? Color.orange : .white.opacity(0.84))
 
         return Button {
             appState.isShowingQueuePopover.toggle()
         } label: {
-            HStack(spacing: 4) {
+            HStack(spacing: 5) {
                 if activeCount > 0 {
                     ProgressView()
                         .controlSize(.mini)
                 } else {
                     Image(systemName: attentionCount > 0 ? "exclamationmark.triangle.fill" : "tray.full")
-                        .font(.system(size: 9))
+                        .font(.system(size: 11))
                 }
                 Text(label)
-                    .font(.system(size: 10, weight: .medium).monospacedDigit())
+                    .font(.system(size: 12, weight: .medium).monospacedDigit())
+                    .lineLimit(1)
             }
             .foregroundStyle(badgeColor)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 5))
+            .contentShape(RoundedRectangle(cornerRadius: 5))
         }
         .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
         .help("View background export queue")
         .popover(isPresented: Binding(
             get: { appState.isShowingQueuePopover },
@@ -188,16 +260,22 @@ struct StatusBarView: View {
                 openSettings()
             } label: {
                 Text("FFmpeg Missing · Configure")
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(Color.red.opacity(0.95))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .contentShape(RoundedRectangle(cornerRadius: 5))
             }
             .buttonStyle(.plain)
+            .fixedSize(horizontal: true, vertical: false)
             .help("Click to configure FFmpeg path in Settings (⌘,), or run: brew install ffmpeg")
         } else {
             let badge = streamCopyBadgeMetadata(plan: plan)
             Text(badge.text)
-                .font(.system(size: 11, weight: .medium))
+                .font(.system(size: 12.5, weight: .medium))
                 .foregroundStyle(badge.color)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .help(badge.helpText)
         }
     }
@@ -241,6 +319,10 @@ struct StatusBarView: View {
         if let v = info.primaryVideo {
             if let pix = v.pixelFormat {
                 lines.append("Pixel Format: \(pix)")
+            }
+            let hdrLines = v.hdrTooltipLines
+            if !hdrLines.isEmpty {
+                lines.append(contentsOf: hdrLines)
             }
             if v.rotationDegrees != 0 {
                 lines.append("Rotation: \(v.rotationDegrees)°")

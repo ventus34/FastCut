@@ -18,6 +18,9 @@ public final class TimelineCoordinator {
     public var zoom: Double = 1.0
     public var hoverX: CGFloat?
     public var hoverTime: CMTime?
+    public var hoverEditorAnchorX: CGFloat?
+    public var hoverEditorAnchorY: CGFloat?
+    public var hoverEditorBounds: CGRect?
     public var magnifyBaseZoom: Double = 1.0
     public var pinchStartZoom: Double?
     public var activeDragMode: TimelineDragMode?
@@ -39,6 +42,7 @@ public final class TimelineCoordinator {
     public private(set) var hoverPreviewImage: NSImage?
     public private(set) var visibleRange: CMTimeRange = .zero
     public private(set) var viewportWidth: CGFloat = 800
+    public private(set) var scrollOffsetX: CGFloat = 0
 
     private let thumbnailGenerator: ThumbnailGenerator
     private let waveformGenerator: WaveformGenerator
@@ -62,7 +66,9 @@ public final class TimelineCoordinator {
     private var waveformTask: Task<Void, Never>?
     private var detailWaveformTask: Task<Void, Never>?
     private var previewFrameTask: Task<Void, Never>?
-    private var hoverPreviewTask: Task<Void, Never>?
+    private var hoverDecodeTask: Task<Void, Never>?
+    private var pendingHoverRequest: (url: URL, time: CMTime, isNativelyPlayable: Bool)?
+    private var lastDecodedHoverTime: CMTime?
     private var waveformPyramid: WaveformPyramid?
     private var cachedDetailSlice: WaveformWindowSlice?
     private var detailWaveformRequest: (range: CMTimeRange, buckets: Int)?
@@ -91,11 +97,21 @@ public final class TimelineCoordinator {
         waveformTask?.cancel()
         detailWaveformTask?.cancel()
         previewFrameTask?.cancel()
-        hoverPreviewTask?.cancel()
+        hoverDecodeTask?.cancel()
+        hoverDecodeTask = nil
+        pendingHoverRequest = nil
+        lastDecodedHoverTime = nil
         zoom = 1.0
         magnifyBaseZoom = 1.0
+        pinchStartZoom = nil
+        activeDragMode = nil
+        dragStartSession = nil
         hoverX = nil
         hoverTime = nil
+        hoverEditorAnchorX = nil
+        hoverEditorAnchorY = nil
+        hoverEditorBounds = nil
+        scrollOffsetX = 0
         thumbnails = []
         overviewThumbnails = []
         detailThumbnails = []
@@ -150,6 +166,7 @@ public final class TimelineCoordinator {
 
         if clamped <= 1.02 {
             visibleRange = CMTimeRange(start: .zero, duration: duration)
+            scrollOffsetX = 0
             detailThumbnailGeneration += 1
             detailThumbnailTask?.cancel()
             detailThumbnailRequest = nil
@@ -255,8 +272,12 @@ public final class TimelineCoordinator {
         url: URL?,
         duration: CMTime,
         audioStreamIndex: Int?,
+        scrollOffsetX newScrollOffsetX: CGFloat? = nil,
         forceRefresh: Bool = false
     ) {
+        if let newScrollOffsetX, newScrollOffsetX.isFinite {
+            scrollOffsetX = max(0, newScrollOffsetX)
+        }
         let clampedWidth = max(200, newWidth.isFinite ? newWidth : viewportWidth)
         let fullRange = CMTimeRange(start: .zero, duration: duration)
         let intersected = CMTimeRangeGetIntersection(newVisible, otherRange: fullRange)
@@ -523,46 +544,98 @@ public final class TimelineCoordinator {
         }
     }
 
-    public func scheduleHoverPreview(for url: URL?, at time: CMTime?, isNativelyPlayable: Bool) {
-        hoverPreviewTask?.cancel()
-        guard let url, let time else {
+    public func scheduleHoverPreview(
+        for url: URL?,
+        at time: CMTime?,
+        isNativelyPlayable: Bool,
+        isAudioOnly: Bool = false
+    ) {
+        guard let url, let time, !isAudioOnly else {
+            pendingHoverRequest = nil
+            hoverDecodeTask?.cancel()
+            hoverDecodeTask = nil
+            lastDecodedHoverTime = nil
             hoverPreviewImage = nil
             return
         }
 
-        if !isNativelyPlayable {
-            // Use nearest already-extracted thumbnail (preferring high-detail viewport tile if available).
-            let pool = detailThumbnails.isEmpty ? overviewThumbnails : detailThumbnails
-            if let nearest = pool.min(by: { abs($0.time.seconds - time.seconds) < abs($1.time.seconds - time.seconds) }) {
-                hoverPreviewImage = NSImage(cgImage: nearest.image, size: NSSize(width: nearest.image.width, height: nearest.image.height))
+        // Immediately show the nearest already-extracted thumbnail when there is no fresh frame nearby.
+        let pool = detailThumbnails.isEmpty ? overviewThumbnails : detailThumbnails
+        if let nearest = pool.min(by: { abs($0.time.seconds - time.seconds) < abs($1.time.seconds - time.seconds) }) {
+            let needsImmediateFallback: Bool
+            if hoverPreviewImage == nil || !isNativelyPlayable {
+                needsImmediateFallback = true
+            } else if let last = lastDecodedHoverTime {
+                let distToLast = abs(last.seconds - time.seconds)
+                let distToNearest = abs(nearest.time.seconds - time.seconds)
+                needsImmediateFallback = distToLast > 1.5 && distToNearest < distToLast
+            } else {
+                needsImmediateFallback = true
             }
-            return
+            if needsImmediateFallback {
+                hoverPreviewImage = NSImage(
+                    cgImage: nearest.image,
+                    size: NSSize(width: nearest.image.width, height: nearest.image.height)
+                )
+            }
         }
+
+        pendingHoverRequest = (url: url, time: time, isNativelyPlayable: isNativelyPlayable)
+
+        guard hoverDecodeTask == nil else { return }
 
         let activeGeneration = generation
-        let standardized = url.standardizedFileURL
-        if cachedHoverAssetURL != standardized || cachedHoverGenerator == nil {
-            let asset = AVURLAsset(url: standardized)
-            let gen = AVAssetImageGenerator(asset: asset)
-            gen.appliesPreferredTrackTransform = true
-            gen.maximumSize = CGSize(width: 220, height: 124)
-            gen.requestedTimeToleranceBefore = CMTime(seconds: 0.15, preferredTimescale: 600)
-            gen.requestedTimeToleranceAfter = CMTime(seconds: 0.15, preferredTimescale: 600)
-            cachedHoverAssetURL = standardized
-            cachedHoverGenerator = gen
-        }
-        guard let generator = cachedHoverGenerator else { return }
+        hoverDecodeTask = Task { [weak self] in
+            defer {
+                Task { @MainActor [weak self] in
+                    guard let self, self.generation == activeGeneration else { return }
+                    self.hoverDecodeTask = nil
+                }
+            }
+            while !Task.isCancelled {
+                guard let self, self.generation == activeGeneration else { return }
+                guard let request = self.pendingHoverRequest else { return }
+                self.pendingHoverRequest = nil
 
-        hoverPreviewTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(75))
-            guard let self, !Task.isCancelled, self.generation == activeGeneration else { return }
-            if let (cgImage, _) = try? await generator.image(at: time) {
+                let image = await self.decodeHoverFrame(
+                    url: request.url,
+                    at: request.time,
+                    isNativelyPlayable: request.isNativelyPlayable
+                )
                 guard !Task.isCancelled, self.generation == activeGeneration else { return }
-                self.hoverPreviewImage = NSImage(
+                if let image {
+                    self.hoverPreviewImage = image
+                    self.lastDecodedHoverTime = request.time
+                }
+                if self.pendingHoverRequest != nil {
+                    try? await Task.sleep(for: .milliseconds(20))
+                }
+            }
+        }
+    }
+
+    private func decodeHoverFrame(url: URL, at time: CMTime, isNativelyPlayable: Bool) async -> NSImage? {
+        if isNativelyPlayable {
+            let standardized = url.standardizedFileURL
+            if cachedHoverAssetURL != standardized || cachedHoverGenerator == nil {
+                let asset = AVURLAsset(url: standardized)
+                let gen = AVAssetImageGenerator(asset: asset)
+                gen.appliesPreferredTrackTransform = true
+                gen.maximumSize = CGSize(width: 352, height: 198)
+                gen.requestedTimeToleranceBefore = CMTime(seconds: 0.25, preferredTimescale: 600)
+                gen.requestedTimeToleranceAfter = CMTime(seconds: 0.25, preferredTimescale: 600)
+                cachedHoverAssetURL = standardized
+                cachedHoverGenerator = gen
+            }
+            if let generator = cachedHoverGenerator,
+               let (cgImage, _) = try? await generator.image(at: time) {
+                return NSImage(
                     cgImage: cgImage,
                     size: NSSize(width: cgImage.width, height: cgImage.height)
                 )
             }
         }
+
+        return try? await framePreviewExtractor.extractNSImage(url: url, at: time, maxWidth: 352)
     }
 }

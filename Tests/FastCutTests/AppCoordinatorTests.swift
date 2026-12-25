@@ -454,4 +454,181 @@ struct AppCoordinatorTests {
         #expect(coordinator.mode == .smartCutExperimental)
         #expect(coordinator.selectedOutputContainer == .mkv)
     }
+
+    @Test
+    @MainActor
+    func confirmPendingQuickExportPreservesCapturedSegmentTemplate() async throws {
+        let suiteName = "FastCutQuickTemplateTest-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let src = FileManager.default.temporaryDirectory.appendingPathComponent("\(suiteName).mp4")
+        try Data("dummy".utf8).write(to: src)
+        defer { try? FileManager.default.removeItem(at: src) }
+
+        let video = VideoStreamInfo(
+            index: 0, codecName: "h264", width: 1920, height: 1080,
+            timeBase: Rational(numerator: 1, denominator: 1000)
+        )
+        let info = MediaInfo(url: src, formatName: "mp4", duration: t(10), videoStreams: [video], audioStreams: [])
+        let keyframes = KeyframeIndex(
+            points: [0.0, 4.0, 8.0].map { AccessPoint(pts: t($0)) },
+            timeBase: Rational(numerator: 1, denominator: 1000)
+        )
+        let queue = ExportJobQueue(storageURL: nil, diskCache: nil)
+        let coordinator = ExportCoordinator(ffmpegAvailableProvider: { true })
+        let settings = AppSettings(userDefaults: defaults, diskCache: nil)
+        settings.segmentFileTemplate = "{name}_seg_{index}"
+        coordinator.segmentFilenameTemplateOverride = nil
+
+        var gapSession = EditSession(sourceURL: src, duration: t(10))
+        let removedGap = gapSession.removeRange(CMTimeRange(start: t(4.5), end: t(5.5)))
+        #expect(removedGap)
+
+        var queuedMessages: [String] = []
+        coordinator.quickExport(
+            session: gapSession,
+            mediaInfo: info,
+            keyframeIndex: keyframes,
+            settings: settings,
+            exportQueue: queue,
+            onQueued: { queuedMessages.append($0) },
+            onError: { Issue.record("Unexpected error: \($0)") }
+        )
+        #expect(coordinator.pendingQuickExport?.segmentFilenameTemplate == "{name}_seg_{index}")
+
+        // Mutate settings after creation to confirm the captured snapshot is used.
+        settings.segmentFileTemplate = "{name}_later_{index}"
+        coordinator.confirmPendingQuickExport(exportQueue: queue)
+
+        #expect(coordinator.pendingQuickExport == nil)
+        #expect(queue.jobs.count == 1)
+        if case .export(let desc) = queue.jobs[0].descriptor {
+            #expect(desc.segmentFilenameTemplate == "{name}_seg_{index}")
+        } else {
+            Issue.record("Expected export job descriptor")
+        }
+        #expect(queuedMessages.count == 1)
+        await queue.cancelAllAndWait()
+    }
+
+    @Test
+    @MainActor
+    func timelineCoordinatorResetClearsPinchAndDragState() {
+        let coordinator = TimelineCoordinator(diskCache: nil)
+        let dummyURL = URL(fileURLWithPath: "/tmp/timeline-reset.mp4")
+        let session = EditSession(sourceURL: dummyURL, duration: t(10))
+
+        coordinator.zoom = 3.0
+        coordinator.magnifyBaseZoom = 2.5
+        coordinator.pinchStartZoom = 2.0
+        coordinator.activeDragMode = .segmentEnd(session.segments[0].id)
+        coordinator.dragStartSession = session
+
+        coordinator.reset()
+
+        #expect(coordinator.zoom == 1.0)
+        #expect(coordinator.magnifyBaseZoom == 1.0)
+        #expect(coordinator.pinchStartZoom == nil)
+        #expect(coordinator.activeDragMode == nil)
+        #expect(coordinator.dragStartSession == nil)
+    }
+
+    @Test
+    @MainActor
+    func finishInteractiveDragIfNeededCommitsInterruptedTrimUndoHistory() throws {
+        let suiteName = "FastCutDragUndoTest-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let source = FileManager.default.temporaryDirectory.appendingPathComponent("\(suiteName).mp4")
+        try Data("video".utf8).write(to: source)
+        defer { try? FileManager.default.removeItem(at: source) }
+
+        let store = SessionPersistenceStore(userDefaults: defaults)
+        store.save(session: EditSession(sourceURL: source, duration: t(10)), playheadTime: .zero)
+        let saved = try #require(store.savedSession(for: source))
+        let appState = AppState(
+            sessionStore: store,
+            settings: AppSettings(userDefaults: defaults, diskCache: nil),
+            diskCache: nil,
+            ffmpegAvailableProvider: { false }
+        )
+        defer { appState.shutdownResources() }
+        appState.resumeSavedSession(saved)
+
+        let originalSession = try #require(appState.session)
+        let segID = originalSession.segments[0].id
+        appState.timeline.dragStartSession = originalSession
+        appState.timeline.activeDragMode = .segmentEnd(segID)
+        appState.updateSegmentRangeInteractive(id: segID, start: t(0), end: t(6))
+
+        #expect(appState.history.undoStack.isEmpty)
+        appState.finishInteractiveDragIfNeeded()
+
+        #expect(appState.timeline.activeDragMode == nil)
+        #expect(appState.timeline.dragStartSession == nil)
+        #expect(appState.history.nextUndoDescription == "Trim boundary")
+        #expect(appState.session?.segments[0].end == t(6))
+
+        appState.undo()
+        #expect(appState.session?.segments[0].end == t(10))
+    }
+
+    @Test
+    @MainActor
+    func batchCoordinatorMutationsCancelInFlightPlanningTask() async {
+        let coordinator = BatchCoordinator(diskCache: nil, ffmpegAvailableProvider: { false })
+        let urlA = URL(fileURLWithPath: "/tmp/batch-a-\(UUID().uuidString).mp4")
+        let urlB = URL(fileURLWithPath: "/tmp/batch-b-\(UUID().uuidString).mp4")
+
+        coordinator.addFiles(urls: [urlA])
+        coordinator.buildPlan()
+        #expect(coordinator.isPlanning)
+
+        coordinator.addFiles(urls: [urlB])
+        #expect(!coordinator.isPlanning)
+        #expect(coordinator.plan == nil)
+
+        coordinator.buildPlan()
+        #expect(coordinator.isPlanning)
+
+        coordinator.removeFile(at: urlA)
+        #expect(!coordinator.isPlanning)
+        #expect(coordinator.plan == nil)
+        #expect(coordinator.sourceURLs == [urlB.standardizedFileURL])
+
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(coordinator.plan == nil)
+        #expect(!coordinator.isPlanning)
+    }
+
+    @Test
+    @MainActor
+    func appManagerBuffersColdLaunchOpenURLsUntilWindowCreated() async throws {
+        let suiteName = "FastCutColdLaunchTest-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let manager = AppManager(
+            settings: AppSettings(userDefaults: defaults, diskCache: nil),
+            exportQueue: ExportJobQueue(storageURL: nil, diskCache: nil),
+            presetStore: PresetStore(storageURL: nil),
+            sessionStore: SessionPersistenceStore(userDefaults: defaults)
+        )
+        let url1 = URL(fileURLWithPath: "/tmp/cold-launch-1.mp4")
+        let url2 = URL(fileURLWithPath: "/tmp/cold-launch-2.mp4")
+
+        #expect(manager.activeWindowState == nil)
+        manager.handleOpenURLs([url1, url2])
+
+        let windowState = manager.makeWindowState()
+        defer { windowState.shutdownResources() }
+
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while windowState.pendingMultiFileURLs == nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(windowState.pendingMultiFileURLs == [url1, url2])
+    }
 }

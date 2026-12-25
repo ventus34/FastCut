@@ -24,26 +24,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func application(_ sender: NSApplication, openFile filename: String) -> Bool {
-        let url = URL(fileURLWithPath: filename)
-        if url.pathExtension.lowercased() == "fastcut" {
-            _ = AppManager.shared.activeWindowState?.openProject(url: url)
-        } else {
-            AppManager.shared.activeWindowState?.openVideo(url: url)
-        }
+        AppManager.shared.handleOpenURLs([URL(fileURLWithPath: filename)])
         return true
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        guard let target = AppManager.shared.activeWindowState else { return }
-        if urls.count >= 2 {
-            target.pendingMultiFileURLs = urls
-        } else if let first = urls.first {
-            if first.pathExtension.lowercased() == "fastcut" {
-                _ = target.openProject(url: first)
-            } else {
-                target.openVideo(url: first)
-            }
-        }
+        AppManager.shared.handleOpenURLs(urls)
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -63,10 +49,10 @@ struct FastCutApp: App {
     var body: some Scene {
         WindowGroup(id: "main") {
             WindowRootView(appManager: appManager)
-                .frame(minWidth: 780, minHeight: 540)
+                .frame(minWidth: 920, minHeight: 600)
                 .preferredColorScheme(.dark)
         }
-        .defaultSize(width: 1280, height: 840)
+        .defaultSize(width: 1360, height: 880)
         .commands {
             let isBusy = focusedAppState?.isModalOrBusy == true
             let hasSession = focusedAppState?.session != nil
